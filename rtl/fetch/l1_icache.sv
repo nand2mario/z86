@@ -1,0 +1,364 @@
+// L1 instruction cache: US5721855 Fig. 4 instruction cache 420 with snoop
+// logic 455; C7 §7.3.1/Fig. 7.6 (stage 11 next-IP selection, 12-13 cache
+// access). P6: 8 KiB, 4-way, 32-byte lines, virtually indexed and
+// physically tagged (Gwennap 1995 Table 2), non-blocking. z86 v16 M2
+// (doc/specification/cache.md): 8 KiB, 4-way, 16-byte lines, 128 sets, VIPT,
+// blocking. One way is 2 KiB, inside a page, so the stage-11 linear index is
+// also the physical one.
+//
+// Stage 11 (lookup) reads all four ways' tags and data with page-offset
+// bits. Stage 12 (commit) compares the physical tag from the ITLB with each
+// way and the current valid bits; a hit's line is registered for stage 13.
+// A miss, or any uncacheable fetch, sends one 16-byte line read to the EBL
+// and blocks further commits until the line returns. Cacheable fills install
+// into the first invalid way, else the pseudo-LRU victim.
+//
+// Coherence: invalidate_valid names a physical line written by the CPU or a
+// platform master (bbl.sv). A duplicate tag array (snoop logic 455) is read
+// on arrival and matching ways are cleared on the next clock; a matching
+// pending fill is poisoned (returned, not installed). A stage-11 sample that
+// an install or snoop to its set may have outdated is marked stale; its
+// commit re-reads the set (one replay clock) instead of trusting it.
+module l1_icache
+    import z86_pkg::*;
+#(
+    parameter int          SIZE_KIB        = L1I_KIB,
+    parameter logic [31:0] CACHEABLE_LIMIT = 32'h0800_0000
+) (
+    input  logic         clk,
+    input  logic         reset_n,
+    input  logic         lookup_valid,
+    input  logic [31:0]  lookup_linear,
+    input  logic         req_valid,
+    output logic         req_ready,
+    input  logic [31:0]  req_addr,
+    input  logic [31:0]  req_id,
+    output logic         resp_valid,
+    input  logic         resp_ready,
+    output logic [31:0]  resp_id,
+    output logic [127:0] resp_data,
+    output ild_byte_pre_t [15:0] resp_pre,
+    input  logic         invalidate_all,
+    input  logic         invalidate_valid,
+    input  logic [31:0]  invalidate_addr,
+    output logic         mem_valid,
+    input  logic         mem_ready,
+    output logic [31:0]  mem_addr,
+    output logic [31:0]  mem_data,
+    output logic [3:0]   mem_be,
+    output logic         mem_write,
+    output logic         mem_line,
+    output logic         mem_io,
+    input  logic         mem_resp_valid,
+    input  logic [127:0] mem_resp_data,
+    output logic [31:0]  hits,
+    output logic [31:0]  misses,
+    output logic [31:0]  merges,         // replays of an outdated stage-11 sample
+    // Self-modifying-code snoop (US5721855 Fig. 4 snoop 455 / US5434987):
+    // read-only tag probe for STA and SAB set-conflict stall for stage 11/12.
+    input  logic         smc_probe_valid = 1'b0,
+    input  logic [31:0]  smc_probe_addr  = 32'd0,
+    output logic         smc_l1_hit,
+    output logic         snoop_busy,
+    input  sb_sab_t      sb_sab          = '0,
+    input  logic         dcu_store_valid = 1'b0,
+    input  logic [27:0]  dcu_store_set   = 28'd0
+);
+    localparam int WAYS = (SIZE_KIB <= 8) ? 2 : 4;
+    localparam int WAY_BITS = $clog2(WAYS);
+    localparam int SET_BITS = 8, TAG_BITS = 32 - SET_BITS - 4;
+    typedef logic [SET_BITS-1:0] set_t;
+    typedef logic [TAG_BITS-1:0] tag_t;
+    function automatic set_t set_of(input logic [31:0] a);
+        return a[SET_BITS+3:4];
+    endfunction
+    function automatic tag_t tag_of(input logic [31:0] a);
+        return a[31:SET_BITS+4];
+    endfunction
+
+    logic [WAYS-1:0] valid [1<<SET_BITS];
+    (* ram_style = "distributed" *) logic plru0_ram [1<<SET_BITS];
+    logic plru_fill_b0, plru_fill_b1, plru_fill_b2;
+    initial begin
+        for (int s = 0; s < (1 << SET_BITS); s++) plru0_ram[s] = 1'b0;
+    end
+    logic sample_valid, sample_stale;
+    set_t sample_set;
+    logic miss_active, miss_sent, miss_cacheable, miss_poisoned;
+    logic [31:0] miss_line, miss_id;
+    logic snoop_s2;
+    set_t snoop_set;
+    tag_t snoop_tag;
+    sb_sab_t      sb_sab_local_q;
+    logic [27:0]  sb_sab_line1_q[NST];
+    logic         dcu_store_valid_local_q;
+    logic [27:0]  dcu_store_set_local_q;
+    logic smc_s2_valid_q, smc_s2_t1_hit_q;
+    logic [31:4] smc_s2_line_q;
+    localparam int PRE_BITS = $bits(ild_byte_pre_t) * 16;
+    localparam int LINE_WORD_BITS = 128 + PRE_BITS;
+    logic [LINE_WORD_BITS-1:0] way_word [WAYS];
+    tag_t way_tag [WAYS], snoop_way_tag [WAYS], smc_way_tag [WAYS];
+    ild_byte_pre_t [15:0] fill_pre;
+    assign fill_pre = ild_predecode_line(mem_resp_data);
+
+    // 12: tag compare against the stage-11 sample and the current valid bits.
+    // Pre-match 8-bit page-offset line index (`req_addr[11:4]`, invariant across ITLB)
+    // before qualifying with ITLB physical tag `[31:12]`, keeping `sab_conflict` local.
+    logic replay, cacheable, accept, hit, fresh_nosab;
+    (* keep = "true" *) logic sab_conflict, fresh;
+    logic [WAYS-1:0]     hit_way;
+    logic [WAY_BITS-1:0] hit_way_idx;
+    logic [LINE_WORD_BITS-1:0] hit_word;
+    logic [NST-1:0] sab_lo_match, sab_hi_match;
+    logic dcu_lo_match;
+    // 12: compare pre-registered SAB line0/line1 against ITLB physical address (zero adders in Stage 12).
+    always_comb begin : stage12_sab_prematch
+        for (int r = 0; r < NST; r++) begin
+            logic lo0, lo1;
+            lo0 = sb_sab_local_q[r].valid && (sb_sab_local_q[r].line0[7:0] == req_addr[11:4]);
+            lo1 = sb_sab_local_q[r].valid && sb_sab_local_q[r].crosses_16b && (sb_sab_line1_q[r][7:0] == req_addr[11:4]);
+            sab_lo_match[r] = lo0 || lo1;
+            sab_hi_match[r] = (lo0 && (sb_sab_local_q[r].line0[27:8] == req_addr[31:12])) ||
+                              (lo1 && (sb_sab_line1_q[r][27:8] == req_addr[31:12]));
+        end
+        dcu_lo_match = dcu_store_valid_local_q && (dcu_store_set_local_q[7:0] == req_addr[11:4]);
+    end
+    always_comb begin : stage12_compare
+        cacheable = l2_cacheable(req_addr, CACHEABLE_LIMIT);
+        sab_conflict = req_valid && ((|(sab_lo_match & sab_hi_match)) ||
+            (dcu_lo_match && (dcu_store_set_local_q[27:8] == req_addr[31:12])));
+        fresh_nosab = sample_valid && !sample_stale && sample_set == set_of(req_addr) &&
+                      !(snoop_s2 && snoop_set == set_of(req_addr));
+        fresh = fresh_nosab && !sab_conflict;
+        hit_way_idx = '0;
+        for (int w = 0; w < WAYS; w++) begin
+            hit_way[w] = valid[set_of(req_addr)][w] && way_tag[w] == tag_of(req_addr);
+            if (hit_way[w]) hit_way_idx = WAY_BITS'(w);
+        end
+        // Binary-encoded 4:1 mux (LUT6F7) for 240-bit {predecode, line_data} instead of 4-way OR.
+        hit_word = way_word[hit_way_idx];
+        hit = cacheable && fresh && |hit_way;
+        req_ready = reset_n && !invalidate_all && !miss_active && (!resp_valid || resp_ready) &&
+                    !sab_conflict && (!cacheable || fresh);
+        accept = req_valid && req_ready;
+        replay = req_valid && cacheable && !fresh_nosab && !miss_active && !invalidate_all;
+    end
+
+    // 11 (lookup) or a stage-12 replay: one read of every way's arrays.
+    // Keep physical URAM/BRAM read ports enabled every cycle (`ram_read_en = 1'b1`) and select
+    // `req_addr` on any stalled/replaying Stage-12 request else `lookup_linear`, completely
+    // severing 33-level `cs_base -> ISB -> lookup_valid` from URAM `EN_A`.
+    wire read_enable     = lookup_valid || replay;
+    wire hold_req_sample = req_valid && !accept && sample_valid;
+    wire set_t read_set  = replay ? set_of(req_addr) : set_of(lookup_linear);
+    wire set_t ram_read_set = (replay || hold_req_sample) ? set_of(req_addr) : set_of(lookup_linear);
+    wire ram_read_en     = 1'b1;
+    assign snoop_busy = invalidate_valid || snoop_s2;
+
+    // SMC probe stage 2 (US5721855 Fig. 4 snoop 455): compare registered SMC
+    // tag copy against the probed line plus any matching in-flight fill/request.
+    always_comb begin : smc_tag_compare
+        set_t p_set;
+        tag_t p_tag;
+        p_set = smc_s2_line_q[SET_BITS+3:4];
+        p_tag = smc_s2_line_q[31:SET_BITS+4];
+        smc_l1_hit = smc_s2_valid_q && (smc_s2_t1_hit_q ||
+            (miss_active && miss_line[31:4] == smc_s2_line_q) ||
+            (req_valid && req_addr[31:4] == smc_s2_line_q));
+        if (smc_s2_valid_q) begin
+            for (int w = 0; w < WAYS; w++)
+                if (valid[p_set][w] && smc_way_tag[w] == p_tag)
+                    smc_l1_hit = 1'b1;
+        end
+    end
+
+    // Fill: install into the first invalid way, else the pseudo-LRU victim.
+    wire set_t fill_set = set_of(miss_line);
+    wire fill_line_snooped = invalidate_all ||
+        (invalidate_valid && invalidate_addr[31:4] == miss_line[31:4]);
+    wire install = miss_active && mem_resp_valid && miss_cacheable && !miss_poisoned &&
+                   !fill_line_snooped;
+    logic [WAY_BITS-1:0] victim;
+    assign plru_fill_b0 = plru0_ram[fill_set];
+    generate
+        if (WAYS > 2) begin : gen_plru_4way
+            (* ram_style = "distributed" *) logic plru1_ram [1<<SET_BITS];
+            (* ram_style = "distributed" *) logic plru2_ram [1<<SET_BITS];
+            initial begin
+                for (int s = 0; s < (1 << SET_BITS); s++) begin
+                    plru1_ram[s] = 1'b0;
+                    plru2_ram[s] = 1'b0;
+                end
+            end
+            assign plru_fill_b1 = plru1_ram[fill_set];
+            assign plru_fill_b2 = plru2_ram[fill_set];
+            // 12/fill: update 4-way PLRU sub-trees in distributed 256x1 LUTRAMs (accept && hit and install are mutually exclusive).
+            always_ff @(posedge clk) begin : update_plru_12
+                if (accept && hit) begin
+                    if (hit_way[0] || hit_way[1]) plru1_ram[set_of(req_addr)] <= hit_way[0];
+                    if (hit_way[2] || hit_way[3]) plru2_ram[set_of(req_addr)] <= hit_way[2];
+                end else if (install) begin
+                    if (!victim[1]) plru1_ram[fill_set] <= !victim[0];
+                    else            plru2_ram[fill_set] <= !victim[0];
+                end
+            end
+        end else begin : gen_plru_2way
+            assign plru_fill_b1 = 1'b0;
+            assign plru_fill_b2 = 1'b0;
+        end
+    endgenerate
+    // 12/fill: update root PLRU bit in distributed 256x1 LUTRAM.
+    always_ff @(posedge clk) begin : update_plru_0
+        if (accept && hit) begin
+            if (WAYS == 2) plru0_ram[set_of(req_addr)] <= hit_way[0];
+            else           plru0_ram[set_of(req_addr)] <= (hit_way[0] || hit_way[1]);
+        end else if (install) begin
+            if (WAYS == 2) plru0_ram[fill_set] <= !victim[0];
+            else           plru0_ram[fill_set] <= !victim[(WAYS > 2) ? 1 : 0];
+        end
+    end
+    // Fill: select invalid way first, else distributed-LUTRAM PLRU victim.
+    always_comb begin
+        if (WAYS == 2)
+            victim = WAY_BITS'(plru_fill_b0);
+        else
+            victim = WAY_BITS'(!plru_fill_b0 ? {1'b0, plru_fill_b1} : {1'b1, plru_fill_b2});
+        for (int w = WAYS - 1; w >= 0; w--) if (!valid[fill_set][w]) victim = WAY_BITS'(w);
+    end
+
+    generate
+        for (genvar w = 0; w < WAYS; w++) begin : way
+            wire write = install && victim == WAY_BITS'(w);
+            sdp_ram #(.WIDTH(LINE_WORD_BITS), .ADDR_BITS(SET_BITS), .STYLE("block")) data (
+                .clk, .write_enable(write), .write_address(fill_set), .write_data({fill_pre, mem_resp_data}),
+                .read_enable(ram_read_en), .read_address(ram_read_set), .read_data(way_word[w]));
+            sdp_ram #(.WIDTH(TAG_BITS), .ADDR_BITS(SET_BITS), .STYLE("block")) tag (
+                .clk, .write_enable(write), .write_address(fill_set), .write_data(tag_of(miss_line)),
+                .read_enable(ram_read_en), .read_address(ram_read_set), .read_data(way_tag[w]));
+            // Snoop logic 455's copy, read when an invalidation arrives.
+            sdp_ram #(.WIDTH(TAG_BITS), .ADDR_BITS(SET_BITS), .STYLE("block")) snoop_tag_copy (
+                .clk, .write_enable(write), .write_address(fill_set), .write_data(tag_of(miss_line)),
+                .read_enable(invalidate_valid), .read_address(set_of(invalidate_addr)),
+                .read_data(snoop_way_tag[w]));
+            // Snoop logic 455's read-only STA SMC probe copy.
+            sdp_ram #(.WIDTH(TAG_BITS), .ADDR_BITS(SET_BITS), .STYLE("block")) smc_tag_copy (
+                .clk, .write_enable(write), .write_address(fill_set), .write_data(tag_of(miss_line)),
+                .read_enable(smc_probe_valid), .read_address(set_of(smc_probe_addr)),
+                .read_data(smc_way_tag[w]));
+        end
+    endgenerate
+
+    assign mem_valid = miss_active && !miss_sent;
+    assign mem_addr = miss_line;
+    assign mem_data = 0;
+    assign mem_be = 4'hf;
+    assign mem_write = 0;
+    assign mem_line = 1;
+    assign mem_io = 0;
+
+    // 11 sample ownership, 12 commit, 13 response, and the miss, fill,
+    // snoop and replacement state they share.
+    always_ff @(posedge clk) begin
+        if (!reset_n) begin
+            for (int s = 0; s < (1 << SET_BITS); s++) begin
+                valid[s] <= 0;
+            end
+            sample_valid <= 0; sample_stale <= 0; sample_set <= 0;
+            miss_active <= 0; miss_sent <= 0; miss_cacheable <= 0; miss_poisoned <= 0;
+            miss_line <= 0; miss_id <= 0;
+            snoop_s2 <= 0; snoop_set <= 0; snoop_tag <= 0;
+            sb_sab_local_q <= '0;
+            for (int r = 0; r < NST; r++) sb_sab_line1_q[r] <= 28'd0;
+            dcu_store_valid_local_q <= 1'b0;
+            dcu_store_set_local_q <= 28'd0;
+            smc_s2_valid_q <= 0; smc_s2_t1_hit_q <= 0; smc_s2_line_q <= 0;
+            resp_valid <= 0; resp_id <= 0; resp_data <= 0; resp_pre <= '0;
+            hits <= 0; misses <= 0; merges <= 0;
+        end else begin
+            // 13: the registered response is held until consumed.
+            if (resp_valid && resp_ready) resp_valid <= 0;
+            // 11: a lookup or replay samples its set; idle cycles with no stalled req drop sample_valid
+            // so the unconditional URAM read never exposes an unowned set.
+            if (read_enable) begin
+                sample_valid <= 1;
+                sample_stale <= 0;
+                sample_set <= read_set;
+            end else if (accept || !req_valid) begin
+                sample_valid <= 0;
+            end
+            // Local FF copy of MOB/DCU store set filters (US5434987) — breaks cross-chip path.
+            sb_sab_local_q          <= sb_sab;
+            for (int r = 0; r < NST; r++) sb_sab_line1_q[r] <= sb_sab[r].line0 + 28'd1;
+            dcu_store_valid_local_q <= dcu_store_valid;
+            dcu_store_set_local_q   <= dcu_store_set;
+            // An install, an arriving snoop, or an overlapping SAB/DCU store in the sampled set outdates it.
+            if ((install && fill_set == (read_enable ? read_set : sample_set)) ||
+                (invalidate_valid && set_of(invalidate_addr) == (read_enable ? read_set : sample_set)) ||
+                (sample_valid && !read_enable && sab_conflict))
+                sample_stale <= 1;
+            if (replay) merges <= merges + 1;
+            // 12: a hit answers at 13; a miss owns the single fill.
+            if (accept) begin
+                if (hit) begin
+                    hits <= hits + 1;
+                    resp_valid <= 1;
+                    resp_id <= req_id;
+                    {resp_pre, resp_data} <= hit_word;
+                end else begin
+                    misses <= misses + 1;
+                    miss_active <= 1;
+                    miss_sent <= 0;
+                    miss_cacheable <= cacheable;
+                    miss_poisoned <= 0;
+                    miss_line <= {req_addr[31:4], 4'b0};
+                    miss_id <= req_id;
+                end
+            end
+            if (mem_valid && mem_ready) miss_sent <= 1;
+            // Fill return: answer the owner; install unless poisoned.
+            if (miss_active && mem_resp_valid) begin
+                miss_active <= 0;
+                resp_valid <= 1;
+                resp_id <= miss_id;
+                resp_data <= mem_resp_data;
+                resp_pre <= fill_pre;
+            end
+            // Snoop logic 455: poison a matching pending fill on arrival,
+            // clear matching resident ways on the next clock.
+            if (miss_active && fill_line_snooped && !(mem_resp_valid)) miss_poisoned <= 1;
+            snoop_s2 <= invalidate_valid;
+            snoop_set <= set_of(invalidate_addr);
+            snoop_tag <= tag_of(invalidate_addr);
+            smc_s2_valid_q  <= smc_probe_valid;
+            smc_s2_line_q   <= smc_probe_addr[31:4];
+            smc_s2_t1_hit_q <= smc_probe_valid &&
+                ((miss_active && miss_line[31:4] == smc_probe_addr[31:4]) ||
+                 (req_valid && req_addr[31:4] == smc_probe_addr[31:4]));
+            if (snoop_s2)
+                for (int w = 0; w < WAYS; w++)
+                    if (snoop_way_tag[w] == snoop_tag) valid[snoop_set][w] <= 0;
+            if (install) begin
+                valid[fill_set][victim] <= 1;
+            end
+            if (invalidate_all) begin
+                for (int s = 0; s < (1 << SET_BITS); s++) valid[s] <= 0;
+                sample_stale <= 1;
+                snoop_s2 <= 0;
+            end
+        end
+    end
+
+`ifndef SYNTHESIS
+    // Simulation checks: a replay never coincides with a new stage-11
+    // lookup (the frontend holds both while a commit waits), and a fill
+    // answers only an owned miss.
+    always_ff @(posedge clk) if (reset_n) begin
+        assert (!(replay && lookup_valid)) else $fatal(1, "I-cache replay overlaps a lookup");
+        assert (!mem_resp_valid || (miss_active && (miss_sent || (mem_valid && mem_ready))))
+        else $fatal(1, "Unowned I-cache fill");
+        assert (!(miss_active && mem_resp_valid && resp_valid && !resp_ready))
+        else $fatal(1, "I-cache fill would overwrite a held response");
+    end
+`endif
+endmodule

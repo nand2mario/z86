@@ -1,0 +1,9 @@
+.build/
+__pycache__/
+# Vivado droppings when a tool runs outside .build/
+.Xil/
+vivado*.log
+vivado*.jou
+clockInfo.txt
+cong/
+iter_*_CongestedCLBsAndNets.txt

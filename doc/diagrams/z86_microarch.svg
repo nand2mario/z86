@@ -1,0 +1,266 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 880" width="1160" height="880" font-family="Arial, Helvetica, 'Liberation Sans', sans-serif">
+  <defs>
+    <style>
+      .title { fill: #111111; font-size: 24px; font-weight: 700; }
+      .section-label { fill: #111111; font-size: 23px; font-weight: 700; }
+      .box-text { fill: #111111; font-size: 13.5px; font-weight: 400; text-anchor: middle; }
+      .box-bold { fill: #111111; font-size: 13.5px; font-weight: 700; text-anchor: middle; }
+      .box-small { fill: #222222; font-size: 12px; font-weight: 400; text-anchor: middle; }
+      .port-tag { fill: #444444; font-size: 11.5px; font-weight: 700; text-anchor: middle; }
+      .bus-label { fill: #111111; font-size: 13px; font-weight: 400; }
+      .arrow { stroke: #1a1a1a; stroke-width: 1.3; fill: none; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#1a1a1a"/>
+    </marker>
+  </defs>
+
+  <!-- White Canvas -->
+  <rect x="0" y="0" width="1160" height="880" fill="#ffffff"/>
+
+  <!-- ==================== REGION BACKGROUNDS (X2 ELITE PASTEL LAYOUT) ==================== -->
+  <!-- Frontend (Soft Cream) -->
+  <rect x="104" y="38" width="882" height="250" fill="#fef7dc"/>
+  <!-- Execution Engine (Soft Mint) -->
+  <rect x="0" y="288" width="986" height="404" fill="#d9fae5"/>
+  <!-- Memory Subsystem (Soft Lavender, L-shape: bottom + right column) -->
+  <polygon points="986,430 1150,430 1150,880 274,880 274,692 986,692" fill="#e6dbfc"/>
+
+  <!-- Section Labels -->
+  <text class="title" x="108" y="28">z86 Out-of-Order x86 + x87 Core (3-Wide Full Profile)</text>
+  <text class="section-label" x="122" y="276">Frontend</text>
+  <text class="section-label" x="12" y="678">Execution Engine</text>
+  <text class="section-label" x="302" y="838">Memory</text>
+  <text class="section-label" x="284" y="864">Subsystem</text>
+
+  <!-- ==================== THICK PERIWINKLE L1 <-> L2 BUS PIPE ==================== -->
+  <!-- L1I -> L2 pipe -->
+  <polyline points="622,68 1084,68 1084,492" fill="none" stroke="#9aa4ff" stroke-width="20" stroke-linejoin="miter"/>
+  <!-- L2 -> L1D pipe -->
+  <polyline points="1084,664 1084,840 752,840" fill="none" stroke="#9aa4ff" stroke-width="20" stroke-linejoin="miter"/>
+  <text class="bus-label" x="980" y="96" text-anchor="end">16B/Cycle</text>
+  <text class="bus-label" x="1064" y="802" text-anchor="end">32B line fill / WB</text>
+  <text class="bus-label" x="1064" y="819" text-anchor="end">10c L2 hit</text>
+
+  <!-- ==================== FRONTEND ==================== -->
+  <!-- Branch Predictor Outer Box (Peach) -->
+  <rect x="124" y="50" width="168" height="148" fill="#ffc9a3" stroke="#9b6640" stroke-width="1"/>
+  <text class="box-text" x="208" y="68">Branch Predictor</text>
+  <!-- BTB -->
+  <rect x="134" y="76" width="148" height="35" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="208" y="91">Branch Target Buffer</text>
+  <text class="box-small" x="208" y="105">2048-entry 4-way</text>
+  <!-- Gshare / Tournament -->
+  <rect x="134" y="116" width="148" height="35" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="208" y="131">Gshare / Tournament</text>
+  <text class="box-small" x="208" y="145">8K-entry · 11b GHR</text>
+  <!-- Loop Pred + RSB -->
+  <rect x="134" y="156" width="148" height="35" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="208" y="171">Loop Pred (8-entry)</text>
+  <text class="box-small" x="208" y="185">Return Stack (16-entry)</text>
+
+  <!-- ITLB (Peach, tucked cleanly below left edge of L1I, zero overlap) -->
+  <rect x="360" y="88" width="138" height="34" fill="#ffc9a3" stroke="#9b6640" stroke-width="1"/>
+  <text class="box-small" x="429" y="102">ITLB</text>
+  <text class="box-small" x="429" y="116">64-ent 4-way + 8 PSE</text>
+
+  <!-- L1 Instruction Cache (Pink) -->
+  <rect x="446" y="48" width="196" height="40" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-text" x="544" y="65">L1 Instruction Cache</text>
+  <text class="box-small" x="544" y="81">16 KB 4-way + 7b Predecode</text>
+
+  <!-- Branch Predictor -> L1I arrow -->
+  <line class="arrow" x1="292" y1="68" x2="443" y2="68" marker-end="url(#arr)"/>
+
+  <!-- L1I -> Decode arrow -->
+  <line class="arrow" x1="544" y1="88" x2="544" y2="127" marker-end="url(#arr)"/>
+  <text class="bus-label" x="556" y="112">16 Bytes/Cycle (48B ISB · 16B/c ILD)</text>
+
+  <!-- 4-1-1 Decode Container (Cream + Gold border) -->
+  <rect x="314" y="130" width="460" height="68" fill="#fff2cc" stroke="#d49a00" stroke-width="1.1"/>
+  <text class="box-text" x="544" y="148">4-1-1 Superscalar Decode</text>
+  <rect x="328" y="156" width="154" height="34" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="405" y="171">D0 Complex Decoder</text>
+  <text class="box-small" x="405" y="185">Up to 4 µops / MSROM</text>
+  <rect x="492" y="156" width="130" height="34" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="557" y="171">D1 Simple Decoder</text>
+  <text class="box-small" x="557" y="185">1 µop</text>
+  <rect x="632" y="156" width="130" height="34" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="697" y="171">D2 Simple Decoder</text>
+  <text class="box-small" x="697" y="185">1 µop</text>
+
+  <!-- Decode -> Rename/IDQ arrow -->
+  <line class="arrow" x1="544" y1="198" x2="544" y2="217" marker-end="url(#arr)"/>
+
+  <!-- IDQ + 3-Wide Rename / Allocate + Microcode -->
+  <rect x="304" y="220" width="96" height="38" fill="#fff2cc" stroke="#d49a00" stroke-width="1.1"/>
+  <text class="box-small" x="352" y="236">IDQ (6-entry)</text>
+  <text class="box-small" x="352" y="250">+ SIMM</text>
+  <rect x="400" y="220" width="206" height="38" fill="#fff2cc" stroke="#d49a00" stroke-width="1.1"/>
+  <text class="box-text" x="503" y="244">3-Wide Rename / Allocate</text>
+  <rect x="606" y="220" width="174" height="38" fill="#fff2cc" stroke="#d49a00" stroke-width="1.1"/>
+  <text class="box-small" x="693" y="236">Open Microcode</text>
+  <text class="box-small" x="693" y="250">2K MSROM · CROM · FPROM</text>
+
+  <!-- Register Alias Tables (Pink, right of Rename, just like X2 Elite) -->
+  <rect x="798" y="218" width="154" height="44" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-text" x="875" y="237">Register Alias Tables</text>
+  <text class="box-small" x="875" y="253">CF/OSZAP · x87 TOP</text>
+
+  <!-- Rename -> ROB arrow -->
+  <line class="arrow" x1="503" y1="258" x2="503" y2="296" marker-end="url(#arr)"/>
+  <!-- ROB -> RAT Retire arrow -->
+  <line class="arrow" x1="875" y1="299" x2="875" y2="265" marker-end="url(#arr)"/>
+  <text class="bus-label" x="883" y="284">Retire: 3 µops/c</text>
+
+  <!-- ==================== EXECUTION ENGINE ==================== -->
+  <!-- Reorder Buffer (Pink, full width) -->
+  <rect x="14" y="299" width="958" height="38" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-text" x="493" y="315">Reorder Buffer</text>
+  <text class="box-small" x="493" y="330">(40-entry · 86-bit packets · 3-wide cross-macro retirement)</text>
+
+  <!-- Multi-lane downward arrows: ROB -> Register Files -->
+  <line class="arrow" x1="76"  y1="337" x2="76"  y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="168" y1="337" x2="168" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="264" y1="337" x2="264" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="364" y1="337" x2="364" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="464" y1="337" x2="464" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="564" y1="337" x2="564" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="664" y1="337" x2="664" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="764" y1="337" x2="764" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="864" y1="337" x2="864" y2="371" marker-end="url(#arr)"/>
+  <line class="arrow" x1="936" y1="337" x2="936" y2="371" marker-end="url(#arr)"/>
+
+  <!-- Register Files / Forwarding Network Container (Cream + Gold border) -->
+  <rect x="14" y="374" width="958" height="76" fill="#fff2cc" stroke="#d49a00" stroke-width="1.1"/>
+  <text class="box-text" x="493" y="392">Register Files / Forwarding Network</text>
+  <!-- Sub-boxes inside RRF / Forwarding -->
+  <rect x="24" y="399" width="150" height="42" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="99" y="416">Flag Registers</text>
+  <text class="box-small" x="99" y="432">(Split CF / OSZAP)</text>
+
+  <rect x="174" y="399" width="286" height="42" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="317" y="416">Integer RRF</text>
+  <text class="box-small" x="317" y="432">(EAX–EDI, TMP0–15)</text>
+
+  <rect x="460" y="399" width="246" height="42" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="583" y="416">x87 Floating-Point RRF</text>
+  <text class="box-small" x="583" y="432">(8× 86-bit ST0–7 · Zero-Exec FXCH)</text>
+
+  <rect x="706" y="399" width="256" height="42" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="834" y="416">Writeback &amp; Bypass Network</text>
+  <text class="box-small" x="834" y="432">(3× 86-bit WB Buses + EU Bypass)</text>
+
+  <!-- Arrows: Register Files -> Unified Reservation Station -->
+  <line class="arrow" x1="116" y1="450" x2="116" y2="480" marker-end="url(#arr)"/>
+  <line class="arrow" x1="252" y1="450" x2="252" y2="480" marker-end="url(#arr)"/>
+  <line class="arrow" x1="398" y1="450" x2="398" y2="480" marker-end="url(#arr)"/>
+  <line class="arrow" x1="538" y1="450" x2="538" y2="480" marker-end="url(#arr)"/>
+  <line class="arrow" x1="658" y1="450" x2="658" y2="480" marker-end="url(#arr)"/>
+  <line class="arrow" x1="794" y1="450" x2="794" y2="480" marker-end="url(#arr)"/>
+  <line class="arrow" x1="904" y1="450" x2="904" y2="480" marker-end="url(#arr)"/>
+
+  <!-- Unified Reservation Station (Pink, authentic P6 unified 16-entry 5-port RS) -->
+  <rect x="14" y="483" width="958" height="44" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-text" x="493" y="502">Unified Reservation Station (16-entry)</text>
+  <text class="box-small" x="493" y="518">5-Port Out-of-Order Oldest-First Scheduler · 1-Cycle Early Wakeup</text>
+
+  <!-- Port Dispatch Arrows: RS -> Ports P0..P4 -->
+  <!-- Port 0 (Primary Int + Mul/Div + x87 FPU) -->
+  <line class="arrow" x1="108" y1="527" x2="108" y2="564" marker-end="url(#arr)"/>
+  <line class="arrow" x1="244" y1="527" x2="244" y2="564" marker-end="url(#arr)"/>
+  <!-- Port 1 (ALU1 + JEU) -->
+  <line class="arrow" x1="398" y1="527" x2="398" y2="564" marker-end="url(#arr)"/>
+  <!-- Port 2 (Load AGU) -->
+  <line class="arrow" x1="546" y1="527" x2="546" y2="564" marker-end="url(#arr)"/>
+  <!-- Port 3 (Store AGU) -->
+  <line class="arrow" x1="684" y1="527" x2="684" y2="564" marker-end="url(#arr)"/>
+  <!-- Port 4 (Store Data) -->
+  <line class="arrow" x1="822" y1="527" x2="822" y2="564" marker-end="url(#arr)"/>
+
+  <!-- Port Labels (positioned cleanly beside arrows, never crossed) -->
+  <text class="port-tag" x="176" y="553">Port 0 (Int + x87)</text>
+  <text class="port-tag" x="406" y="553" style="text-anchor: start;">Port 1</text>
+  <text class="port-tag" x="554" y="553" style="text-anchor: start;">Port 2</text>
+  <text class="port-tag" x="692" y="553" style="text-anchor: start;">Port 3</text>
+  <text class="port-tag" x="830" y="553" style="text-anchor: start;">Port 4</text>
+
+  <!-- Port 0 Left Stack (Integer) -->
+  <rect x="44" y="567" width="128" height="26" fill="#d2e5ff" stroke="#5a87c5" stroke-width="1"/>
+  <text class="box-small" x="108" y="584">ALU0 / Funnel Shift</text>
+  <rect x="44" y="593" width="128" height="26" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="108" y="610">Int MUL (4-DSP)</text>
+  <rect x="44" y="619" width="128" height="26" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="108" y="636">Int DIV (Radix-16)</text>
+
+  <!-- Port 0 Right Stack (86-bit x87 FPU) -->
+  <rect x="180" y="567" width="132" height="26" fill="#d2e5ff" stroke="#5a87c5" stroke-width="1"/>
+  <text class="box-small" x="246" y="584">x87 FADD / FMUL (5c)</text>
+  <rect x="180" y="593" width="132" height="26" fill="#d2e5ff" stroke="#5a87c5" stroke-width="1"/>
+  <text class="box-small" x="246" y="610">x87 FDIV (Radix-128)</text>
+  <rect x="180" y="619" width="132" height="26" fill="#d2e5ff" stroke="#5a87c5" stroke-width="1"/>
+  <text class="box-small" x="246" y="636">x87 FSQRT (Radix-4)</text>
+
+  <!-- Port 1 Stack (Secondary ALU + Branch JEU) -->
+  <rect x="336" y="567" width="124" height="26" fill="#d2e5ff" stroke="#5a87c5" stroke-width="1"/>
+  <text class="box-small" x="398" y="584">ALU1</text>
+  <rect x="336" y="593" width="124" height="26" fill="#e4d2f4" stroke="#8e6bbf" stroke-width="1"/>
+  <text class="box-small" x="398" y="610">Branch (JEU)</text>
+
+  <!-- Port 2 (Load AGU) -->
+  <rect x="484" y="567" width="124" height="28" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="546" y="585">Load AGU</text>
+
+  <!-- Port 3 (Store AGU) -->
+  <rect x="622" y="567" width="124" height="28" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="684" y="585">Store AGU</text>
+
+  <!-- Port 4 (Store Data) -->
+  <rect x="760" y="567" width="124" height="28" fill="#cdeccf" stroke="#6aa84f" stroke-width="1"/>
+  <text class="box-small" x="822" y="585">Store Data (STD)</text>
+
+  <!-- ==================== MEMORY SUBSYSTEM ==================== -->
+  <!-- Arrows from AGUs & STD down to MOB -->
+  <line class="arrow" x1="546" y1="595" x2="546" y2="700" marker-end="url(#arr)"/>
+  <line class="arrow" x1="684" y1="595" x2="684" y2="700" marker-end="url(#arr)"/>
+  <line class="arrow" x1="822" y1="595" x2="822" y2="700" marker-end="url(#arr)"/>
+
+  <!-- Memory Order Buffer (Cream + Gold border) -->
+  <rect x="448" y="703" width="404" height="74" fill="#fff2cc" stroke="#d49a00" stroke-width="1.1"/>
+  <text class="box-text" x="650" y="721">Memory Order Buffer (MOB)</text>
+  <rect x="460" y="729" width="182" height="39" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="551" y="745">Load Buffer</text>
+  <text class="box-small" x="551" y="760">(16-entry · OOO issue)</text>
+  <rect x="658" y="729" width="182" height="39" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-small" x="749" y="745">Store Buffer</text>
+  <text class="box-small" x="749" y="760">(12-entry · 8B fwd · SAB)</text>
+
+  <!-- Arrows between MOB and L1D/DTLB -->
+  <line class="arrow" x1="556" y1="780" x2="556" y2="813" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line class="arrow" x1="584" y1="780" x2="584" y2="813" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line class="arrow" x1="612" y1="780" x2="612" y2="813" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <text class="bus-label" x="546" y="795" text-anchor="end">3c Load hit · 8B fwd</text>
+  <text class="bus-label" x="546" y="811" text-anchor="end">32B fast strings</text>
+
+  <!-- DTLB (Peach) + L1 Data Cache (Pink) -->
+  <rect x="430" y="816" width="142" height="44" fill="#ffc9a3" stroke="#9b6640" stroke-width="1"/>
+  <text class="box-small" x="501" y="834">DTLB</text>
+  <text class="box-small" x="501" y="849">64-ent 4-way + 8 PSE</text>
+
+  <rect x="572" y="816" width="234" height="44" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-text" x="689" y="835">L1 Data Cache</text>
+  <text class="box-small" x="689" y="851">16 KB 4-way VIPT WB · 4 FBs</text>
+
+  <!-- Shared L2 Cache (Pink, right column) -->
+  <rect x="1020" y="492" width="122" height="122" fill="#f9ccd0" stroke="#7a4c50" stroke-width="1"/>
+  <text class="box-text" x="1081" y="534">Shared L2</text>
+  <text class="box-small" x="1081" y="553">512 KB 4-way</text>
+  <text class="box-small" x="1081" y="569">URAM · 4 MSHRs</text>
+  <text class="box-small" x="1081" y="585">Stride Prefetch</text>
+
+  <!-- L2 TLB + PMH (Peach, attached directly under L2) -->
+  <rect x="1020" y="614" width="122" height="52" fill="#ffc9a3" stroke="#9b6640" stroke-width="1"/>
+  <text class="box-small" x="1081" y="633">L2 TLB &amp; PMH</text>
+  <text class="box-small" x="1081" y="648">1024-ent BRAM</text>
+  <text class="box-small" x="1081" y="661">HW Page Walker</text>
+</svg>

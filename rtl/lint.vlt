@@ -1,0 +1,5 @@
+`verilator_config
+// The z386-derived multiplier sign-extends cross products to 66 bits, then intentionally
+// keeps the low 64. Independently checked at all operand widths.
+lint_off -rule WIDTHEXPAND -file "*execution/dsp_mul.sv"
+lint_off -rule WIDTHTRUNC -file "*execution/dsp_mul.sv"

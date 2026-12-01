@@ -1,0 +1,309 @@
+// ROB event detection: US5721855 Fig. 16 block 1640, stage 93.
+// A retiring µop with a recorded fault, a software-event marker, a
+// mispredicted branch inside the retiring macro, or a serial far control
+// transfer produces the RO nuke/clear that discards younger work, and a
+// fault/software event is signalled to the MS through event_control (Shen &
+// Lipasti §7.5.1.1; US5586278 Figs. 3A–4B). recovery (the JEU cutoff) and
+// event_control (MS/INTA sequencing) are sibling owners in rob.sv.
+//
+// Signal map: "Retire event" → queued_fault (registered scanner head) and
+// software_marker; "RO Clear/RO Nuke" → clear; "Event signalling" →
+// fault_request/software_request/requested_vector to event_control; redirect →
+// the RO clear that also restarts fetch at ip_calculation's next_ip.
+// Registers (halted, faulted, fault_vector, debug trap, TF and REP flag
+// snapshot) follow retire_commit's edge qualifiers in the original order.
+module event_detection
+    import z86_pkg::*;
+(
+    input  logic                clk,
+    input  logic                reset_n,
+    input  logic                init_valid,
+    input  logic                diagnostic_events,
+    input  logic                single_step,
+    input  logic [31:0]         architectural_flags,
+    input  logic                next_tf,
+
+    // Event control state for this edge.
+    input  logic                event_running,
+    input  logic                event_software,
+    input  logic                event_hold,
+    input  logic                event_flush,
+    input  logic                taking_debug,
+
+    // Retirement head and fault capture (retirement control 1620).
+    input  logic [4:0]          commit_left,
+    input  logic                queued_valid,
+    input  macro_descriptor_t   queued_macro,
+    input  uop_tag_t            queued_tag,
+    input  logic [4:0]          queued_count,
+    input  logic [7:0]          queued_fault,
+    input  logic                fault_ready,
+    input  macro_descriptor_t   oldest,
+    input  uop_tag_t            oldest_tag,
+    input  uop_tag_t            oldest_macro_tag,
+    input  macro_descriptor_t   context_macro,
+    input  retirement_payload_t payload0,
+    input  retirement_payload_t payload1,
+    input  retirement_payload_t payload2,
+    input  logic                accept1,
+    input  logic                accept2,
+    input  logic                same_macro1,
+    input  logic                same_macro2,
+    input  logic                software_marker,
+    input  logic                stop_retired,
+    input  logic                checkpoint,
+    input  logic                checkpoint_continue_in,
+    input  logic                eom,
+    input  logic                finish_ready,
+    input  logic                pair_ok,
+    input  logic                pair_macro,
+    input  logic                triple_ok = 1'b0,
+    input  logic                triple_macro = 1'b0,
+    input  logic                branch_in_macro,
+    input  logic                younger_has_recovery,
+    input  logic                branch_in_younger,
+    input  logic                younger2_has_recovery = 1'b0,
+    input  logic                branch_in_younger2 = 1'b0,
+    input  logic                publish,
+    input  logic                retire_accept,
+    input  logic                retire_publish,
+    input  logic                context_start,
+
+    // Debug-shadow, BTF, execute-BP and data/IO watchpoint state.
+    input  logic                debug_shadow,
+    input  logic                debug_shadow_requested,
+    input  logic                debug_shadow_result,
+    input  logic                debugctl_btf,
+    input  logic                altdr6_bt_armed,
+    input  logic                event_entry_btf,
+    input  logic                rep_in_progress,
+    input  logic                sig_e7_retired,
+    input  logic                post_commit_active,
+    input  logic [3:0]          fetch_inst_bp_hits,
+    input  logic [3:0]          enabled_wp_mask,
+    input  logic [3:0]          retire_wp_hits0,
+    input  logic [3:0]          retire_wp_hits1,
+    input  logic [3:0]          retire_wp_hits2,
+
+    // Decisions for this edge.
+    output logic                retirement_enabled,
+    output logic                inst_bp_fault,
+    output logic                fault_event,
+    output logic                fault_request,
+    output logic                assist_request,
+    output logic                replay_request,
+    output logic                software_request,
+    output logic [7:0]          requested_vector,
+    output logic [4:0]          software_length,
+    output logic [4:0]          assist_length,
+    output logic                clear,
+    output logic                redirect,
+    output logic                segment_discard,
+    output logic                restore_repeat_flags,
+    output logic [31:0]         repeat_flags,
+    output logic                publish_prefix,
+
+    // Event state.
+    output logic                halted,
+    output logic                faulted,
+    output logic [7:0]          fault_vector,
+    output logic                debug_trap,
+    output logic [15:0]         debug_trap_conditions,
+    output logic                tf_active,
+    output logic                fe_sync_pending
+);
+    logic fault_ready_local, inst_bp_ready;
+    logic instruction_tf, instruction_btf, instruction_tf_loaded;
+    logic repeat_flags_saved, repeat_comparing, macro_flags_loaded;
+    logic [31:0] repeat_flags_q, macro_flags_q;
+    logic fe_sync_now, fe_sync_seen_q;
+    logic branch_taken_seen_q, branch_taken_now;
+    logic [3:0] macro_wp_hits_q, delayed_wp_hits_q, step_wp_hits;
+
+    assign fe_sync_now = payload0.u.kind == U_SYSTEM &&
+        payload0.u.op inside {SYSTEM_FE_SYNC, SYSTEM_SET_NEXT_IP};
+    assign tf_active = architectural_flags[8] || (instruction_tf_loaded && instruction_tf);
+    assign fe_sync_pending = fe_sync_seen_q || fe_sync_now;
+    assign branch_taken_now = sig_e7_retired ||
+        (payload0.u.kind == U_BR && payload0.data[32]) ||
+        (accept1 && same_macro1 && payload1.u.kind == U_BR && payload1.data[32]) ||
+        (accept2 && same_macro2 && payload2.u.kind == U_BR && payload2.data[32]);
+    assign step_wp_hits = retire_wp_hits0 |
+        ((accept1 && same_macro1) ? retire_wp_hits1 : 4'd0) |
+        ((accept2 && same_macro2) ? retire_wp_hits2 : 4'd0);
+
+    // 93: qualify the held retirement transaction before applying the local
+    // event decision. Keep event_flush out of the payload/count/tag cones;
+    // it cancels the accepted prefix and dominates clear on this same edge.
+    assign retirement_enabled = !init_valid && !faulted && !event_hold;
+    assign inst_bp_ready = !halted && commit_left == 0 && !rep_in_progress &&
+        !architectural_flags[16] && !debug_shadow && !event_running &&
+        fetch_inst_bp_hits != 4'd0 &&
+        queued_valid && oldest_tag != 0 && queued_macro.valid &&
+        queued_tag == oldest_tag &&
+        (queued_macro.streaming ? queued_count >= 5'd1 :
+            (queued_macro.closed && queued_count == queued_macro.count));
+    assign inst_bp_fault = retirement_enabled && !event_flush && inst_bp_ready;
+    // 93: stage 92 already captured the checked fault context. Qualify it
+    // against the registered ROB head identity.
+    assign fault_ready_local = !halted &&
+        commit_left == 0 && queued_valid && fault_ready &&
+        oldest_tag != 0 && queued_macro.valid &&
+        queued_tag == oldest_tag &&
+        (queued_macro.streaming ? queued_count == 5'd1 :
+            queued_macro.closed && queued_count == queued_macro.count) &&
+        queued_fault != 0;
+    assign assist_request = retirement_enabled && !event_flush && !inst_bp_ready && fault_ready_local &&
+        (queued_fault inside {FAULT_ASSIST, FAULT_DESC_ASSIST, FAULT_FP_ASSIST});
+    assign replay_request = retirement_enabled && !event_flush && !inst_bp_ready && fault_ready_local &&
+        (queued_fault == FAULT_REPLAY);
+    assign fault_event = retirement_enabled && !event_flush &&
+        (inst_bp_ready || (fault_ready_local && !(queued_fault inside {FAULT_ASSIST, FAULT_DESC_ASSIST, FAULT_FP_ASSIST, FAULT_REPLAY})));
+    assign fault_request = fault_event && !diagnostic_events && (inst_bp_ready || queued_fault != 255);
+    assign software_request = retirement_enabled && !event_flush && software_marker;
+    assign requested_vector = software_request ? payload0.data[7:0] :
+        inst_bp_ready ? 8'd1 :
+        (queued_fault inside {FAULT_ASSIST, FAULT_DESC_ASSIST, FAULT_FP_ASSIST}) ? queued_fault : (queued_fault - 8'd1);
+    assign software_length = context_macro.length;
+    assign assist_length = queued_macro.length;
+    // 93 -> speculative owners: async clear must not traverse acceptance,
+    // pairing and finish before returning to this OR. Cross-macro pairing is
+    // inhibited while `recovery_active`, so `pair_ok`/`triple_ok` never feed `clear`.
+    assign clear = event_flush || (retirement_enabled &&
+        (inst_bp_ready || fault_ready_local || software_marker ||
+         (finish_ready && (branch_in_macro ||
+             ((!context_macro.streaming || eom) && (fe_sync_seen_q || fe_sync_now))))));
+    // Redirect remains for mispredicts, FE_SYNC/SET_NEXT_IP, and serial far control.
+    assign redirect = publish && (branch_in_macro || fe_sync_seen_q || (retire_accept && fe_sync_now) ||
+        (context_macro.serial && context_macro.branch) ||
+        (pair_macro && queued_macro.serial && queued_macro.branch));
+    assign segment_discard = event_flush ||
+        (retirement_enabled && (inst_bp_ready ||
+                                (fault_ready_local && !(queued_fault inside {FAULT_ASSIST, FAULT_FP_ASSIST})) ||
+                                software_marker));
+    assign restore_repeat_flags = (fault_event || replay_request) && !inst_bp_ready && !post_commit_active &&
+        ((repeat_flags_saved && repeat_comparing) ||
+         (macro_flags_loaded && !(queued_macro.streaming && queued_macro.string_bytes != 3'd0)));
+    assign repeat_flags = (repeat_flags_saved && repeat_comparing) ? repeat_flags_q : macro_flags_q;
+    assign publish_prefix = fault_event && !inst_bp_ready && queued_macro.fault_prefix && queued_fault == 8'd13;
+
+    // 93: halt/fault state, debug trap/conditions, TF/BTF sample and REP flag snapshot.
+    always_ff @(posedge clk) begin
+        if (!reset_n || init_valid) begin
+            halted <= 0;
+            faulted <= 0;
+            fault_vector <= 0;
+            debug_trap <= 0;
+            debug_trap_conditions <= 16'd0;
+            instruction_tf <= 0;
+            instruction_btf <= 0;
+            instruction_tf_loaded <= 0;
+            repeat_flags_saved <= 0;
+            repeat_comparing <= 0;
+            repeat_flags_q <= 0;
+            macro_flags_loaded <= 0;
+            macro_flags_q <= 0;
+            fe_sync_seen_q <= 0;
+            branch_taken_seen_q <= 0;
+            macro_wp_hits_q <= 4'd0;
+            delayed_wp_hits_q <= 4'd0;
+        end else begin
+            // Hold a pending boundary #DB trap until event_control actually accepts it
+            // (`taking_debug`) so a concurrent `smc_busy` / senior-store wait cannot drop it.
+            if (taking_debug || diagnostic_events || debug_shadow)
+                debug_trap <= 0;
+            if (event_flush || software_request || assist_request || replay_request) begin
+                halted <= 0;
+                instruction_tf_loaded <= 0;
+                fe_sync_seen_q <= 0;
+                branch_taken_seen_q <= 0;
+                macro_wp_hits_q <= 4'd0;
+                if (replay_request) macro_flags_loaded <= 0;
+                if (event_flush || software_request) delayed_wp_hits_q <= 4'd0;
+            end else if (fault_event) begin
+                assert (inst_bp_ready || queued_macro.tag == oldest_macro_tag)
+                    else $fatal(1, "Captured fault changed ROB macro ownership");
+                assert (oldest.valid && oldest.tag == queued_macro.tag &&
+                    (oldest.streaming || (oldest.closed && oldest.count == queued_count)))
+                    else $fatal(1, "Captured fault lost its reserved macro context");
+                faulted <= !fault_request;
+                fault_vector <= inst_bp_ready ? 8'd1 :
+                    (queued_fault == 255 ? 8'd255 : queued_fault - 8'd1);
+                instruction_tf_loaded <= 0;
+                fe_sync_seen_q <= 0;
+                macro_flags_loaded <= 0;
+                branch_taken_seen_q <= 0;
+                macro_wp_hits_q <= 4'd0;
+                delayed_wp_hits_q <= 4'd0;
+            end
+            if (retire_accept) begin
+                automatic logic start_tf, start_btf, stepping, tf_cond, bt_cond;
+                automatic logic [3:0] comb_wp, ready_wp;
+                start_tf = instruction_tf_loaded ? instruction_tf : architectural_flags[8];
+                start_btf = instruction_tf_loaded ? instruction_btf : debugctl_btf;
+                stepping = start_tf && !start_btf;
+                comb_wp = macro_wp_hits_q | step_wp_hits;
+                if (fe_sync_now) fe_sync_seen_q <= 1;
+                if (branch_taken_now) branch_taken_seen_q <= 1;
+                macro_wp_hits_q <= comb_wp;
+                if ((payload0.u.kind == U_SYSTEM && payload0.u.op == SYSTEM_ELEMENT_BEGIN ||
+                     context_macro.rep_compare != 2'd0) && !repeat_flags_saved) begin
+                    repeat_flags_saved <= 1;
+                    repeat_flags_q <= architectural_flags;
+                end
+                if (!macro_flags_loaded) begin
+                    macro_flags_loaded <= 1;
+                    macro_flags_q <= architectural_flags;
+                end
+                if (!instruction_tf_loaded) begin
+                    instruction_tf <= architectural_flags[8];
+                    instruction_btf <= debugctl_btf;
+                    instruction_tf_loaded <= 1;
+                end
+                if (checkpoint) begin
+                    repeat_comparing <= context_macro.rep_compare != 2'd0;
+                    ready_wp = (delayed_wp_hits_q | comb_wp) & enabled_wp_mask;
+                    if (checkpoint_continue_in) begin
+                        delayed_wp_hits_q <= 4'd0;
+                        if (!debug_shadow && !event_running &&
+                            (stepping || ready_wp != 4'd0)) begin
+                            debug_trap <= 1'b1;
+                            debug_trap_conditions <= {1'b0, stepping, 10'd0, ready_wp};
+                        end
+                    end else begin
+                        delayed_wp_hits_q <= delayed_wp_hits_q | comb_wp;
+                    end
+                    macro_wp_hits_q <= 4'd0;
+                end
+                if (stop_retired) halted <= 1;
+                if (retire_publish) begin
+                    fe_sync_seen_q <= 0;
+                    macro_flags_loaded <= 0;
+                    branch_taken_seen_q <= 0;
+                    macro_wp_hits_q <= 4'd0;
+                    delayed_wp_hits_q <= 4'd0;
+                    ready_wp = (!event_running && !debug_shadow_requested && !debug_shadow_result) ?
+                        ((delayed_wp_hits_q | comb_wp) & enabled_wp_mask) : 4'd0;
+                    tf_cond = !debug_shadow_requested && !debug_shadow_result && (
+                        event_running ? (event_entry_btf && debugctl_btf) :
+                        start_btf ? (start_tf && (branch_taken_seen_q || branch_taken_now) && debugctl_btf) :
+                        (start_tf && next_tf));
+                    bt_cond = altdr6_bt_armed && !debug_shadow_requested && !debug_shadow_result;
+                    if (bt_cond || tf_cond || ready_wp != 4'd0) begin
+                        debug_trap <= 1'b1;
+                        debug_trap_conditions <= {bt_cond, tf_cond, 10'd0, ready_wp};
+                    end
+                    if (single_step && (!event_running || event_software)) halted <= 1;
+                end
+            end
+            if (context_start) begin
+                repeat_flags_saved <= 0;
+                repeat_comparing <= 0;
+                instruction_tf_loaded <= 0;
+                fe_sync_seen_q <= 0;
+                branch_taken_seen_q <= 0;
+                macro_wp_hits_q <= 4'd0;
+            end
+        end
+    end
+endmodule

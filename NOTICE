@@ -1,0 +1,12 @@
+z86 — Superscalar Out-of-Order 32-bit IA-32 Processor in SystemVerilog
+Copyright 2026 nand2mario
+
+This product includes clean-room SystemVerilog RTL (`rtl/`), clean-room
+open-source microcode, assembler, and minimax x87 polynomial tables
+(`microcode/`), and independent verification tooling (`tests/`, `tools/`),
+all authored from scratch and licensed under the Apache License, Version 2.0.
+
+x86, IA-32, Pentium, and Pentium Pro are trademarks of Intel Corporation.
+This project is an independent clean-room implementation and is not
+affiliated with, endorsed by, or derived from proprietary Intel microcode
+or RTL.
