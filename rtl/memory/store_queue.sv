@@ -12,6 +12,7 @@ module store_queue
     parameter bit PIPELINE_STORES = 1'b0,
     parameter bit USE_RAW_DATA_VALID = 1'b0,
     parameter bit SINGLE_ROTATOR  = 1'b0,
+    parameter bit USE_DATA_RAM    = (STORES > 4),
     parameter int INDEX_BITS      = $clog2(STORES),
     parameter int COUNT_BITS      = $clog2(STORES + 1),
     parameter int ACCEPT_BITS     = DATA_BYTES > 4 ? 4 : 3
@@ -73,8 +74,15 @@ module store_queue
     output store_entry_t          entries[STORES],
     output logic [COUNT_BITS-1:0] used,
     output logic [COUNT_BITS-1:0] senior_count,
+    output logic                  has_senior,
+    output logic                  any_cm_senior,
+    output logic                  any_cm_spec,
+    output uop_tag_t              oldest_cm_tag,
     output logic [INDEX_BITS-1:0] head,
     output logic [INDEX_BITS-1:0] issue_index,
+    output logic [31:0]           head_data_out,
+    input  logic [7:0][INDEX_BITS-1:0] fwd_bank_idx = '0,
+    output logic [7:0][7:0]       fwd_bank_byte,
     output logic [3:0]            commit_store_id_next,
     output logic [3:0]            commit_store_id_out,
     output logic                  fragment_valid,
@@ -122,6 +130,10 @@ module store_queue
     store_entry_t entries_d[STORES], head_entry, issue_entry;
     logic [INDEX_BITS-1:0] tail, commit_cursor, issue_cursor, head_d, tail_d, commit_cursor_d, issue_cursor_d;
     logic [COUNT_BITS-1:0] senior_used, issued_count, used_d, senior_used_d, issued_count_d;
+    logic has_senior_q, any_cm_senior_q, any_cm_spec_q;
+    uop_tag_t oldest_cm_tag_q;
+    logic [63:0] issue_data_ram, sta_raw_data_ram;
+    logic [7:0][7:0] fwd_bank_byte_ram;
     logic [STORES-1:0] resp_done, resp_done_d;
     logic [3:0] commit_store_id, commit_store_id_d;
     logic [3:0] pending_bytes, pending_bytes_d, response_bytes;
@@ -149,8 +161,14 @@ module store_queue
         end
         if (!PIPELINE_STORES) issue_entry = head_entry;
     end
-    assign issue_index  = issue_cursor;
-    assign senior_count = senior_used;
+    assign issue_index   = issue_cursor;
+    assign senior_count  = senior_used;
+    assign has_senior    = has_senior_q;
+    assign any_cm_senior = any_cm_senior_q;
+    assign any_cm_spec   = any_cm_spec_q;
+    assign oldest_cm_tag = oldest_cm_tag_q;
+    assign head_data_out = USE_DATA_RAM ? issue_data_ram[31:0] : head_entry.data[31:0];
+    assign fwd_bank_byte = fwd_bank_byte_ram;
     assign reserve_ready = used < COUNT_BITS'(STORES);
     assign reserving = reserve_valid && reserve_ready && !clear;
     // Stage 93: a successful macro (or multi-macro group) promotes its complete consecutive
@@ -187,13 +205,54 @@ module store_queue
         // Direct inverse-index lookup avoids a 12-stage variable-index scatter chain.
         assign commit_rows[s] = commit_valid && prefix_raw[sb_sub_wrap(INDEX_BITS'(s), commit_cursor)];
     end
+    // Stage 93: precompute per-quad local leading-ones counts and candidate next
+    // cursors/counts from registered state so `commit_cursor_d`/`senior_used_d`/
+    // `commit_store_id_d`/`tail_d` need only a 2-level mux after `elig_rot`.
+    logic [2:0]            commit_quad_lead [COMMIT_QUADS];
+    logic [INDEX_BITS-1:0] commit_cursor_committing;
+    logic [COUNT_BITS-1:0] senior_used_committing;
+    logic [3:0]            commit_store_id_committing;
     always_comb begin : commit_prefix_calc
+        logic [INDEX_BITS-1:0] q_cursor [COMMIT_QUADS];
+        logic [COUNT_BITS-1:0] q_senior [COMMIT_QUADS];
+        logic [3:0]            q_sid    [COMMIT_QUADS];
         logic [COUNT_BITS-1:0] count_raw;
         count_raw = '0;
-        for (int offset = 0; offset < STORES; offset++) begin
-            logic last_one;
-            last_one = prefix_raw[offset] && ((offset == STORES - 1) || !prefix_raw[offset + 1]);
-            count_raw |= {COUNT_BITS{last_one}} & COUNT_BITS'(offset + 1);
+        for (int q = 0; q < COMMIT_QUADS; q++) begin
+            int qlo;
+            logic [3:0] qe;
+            qlo = q * 4;
+            for (int j = 0; j < 4; j++)
+                qe[j] = ((qlo + j) < STORES) ? elig_rot[qlo + j] : 1'b0;
+            if (!qe[0])      commit_quad_lead[q] = 3'd0;
+            else if (!qe[1]) commit_quad_lead[q] = 3'd1;
+            else if (!qe[2]) commit_quad_lead[q] = 3'd2;
+            else if (!qe[3]) commit_quad_lead[q] = 3'd3;
+            else             commit_quad_lead[q] = 3'd4;
+
+            q_cursor[q] = '0;
+            q_senior[q] = '0;
+            q_sid[q]    = '0;
+            for (int j = 0; j < 4; j++) begin
+                if (commit_quad_lead[q][1:0] == 2'(j)) begin
+                    q_cursor[q] = sb_add_wrap(commit_cursor, qlo + j);
+                    q_senior[q] = senior_used + COUNT_BITS'(qlo + j);
+                    q_sid[q]    = commit_store_id + 4'(qlo + j);
+                end
+            end
+        end
+        // Select first incomplete quad; if all quads are full, advance by STORES.
+        commit_cursor_committing   = commit_cursor;
+        senior_used_committing     = senior_used + COUNT_BITS'(STORES);
+        commit_store_id_committing = commit_store_id + 4'(STORES);
+        count_raw                  = COUNT_BITS'(STORES);
+        for (int q = COMMIT_QUADS - 1; q >= 0; q--) begin
+            if (!commit_quad_all[q]) begin
+                commit_cursor_committing   = q_cursor[q];
+                senior_used_committing     = q_senior[q];
+                commit_store_id_committing = q_sid[q];
+                count_raw                  = COUNT_BITS'(q * 4) + COUNT_BITS'(commit_quad_lead[q]);
+            end
         end
         commit_count = commit_valid ? count_raw : '0;
     end
@@ -294,7 +353,8 @@ module store_queue
                 source_byte[lane] = 4'(lane) + issue_entry.progress - {1'b0, linear[2:0]};
                 if (lane >= int'(linear[2:0]) && source_byte[lane] < issue_total_bytes) begin
                     fragment_be[lane] = 1'b1;
-                    fragment_data[lane*8+:8] = issue_entry.data[lane*8+:8];
+                    fragment_data[lane*8+:8] = USE_DATA_RAM ?
+                        issue_data_ram[lane*8+:8] : issue_entry.data[lane*8+:8];
                 end
             end
         end else begin
@@ -303,8 +363,8 @@ module store_queue
                 if (lane >= int'(linear[1:0]) && source_byte[lane] < issue_total_bytes) begin
                     fragment_be[lane] = 1'b1;
                     fragment_data[lane*8+:8] = linear[2] ?
-                        issue_entry.data[(lane + 4)*8+:8] :
-                        issue_entry.data[lane*8+:8];
+                        (USE_DATA_RAM ? issue_data_ram[(lane + 4)*8+:8] : issue_entry.data[(lane + 4)*8+:8]) :
+                        (USE_DATA_RAM ? issue_data_ram[lane*8+:8]       : issue_entry.data[lane*8+:8]);
                 end
             end
         end
@@ -372,9 +432,9 @@ module store_queue
             resp_done_d[tail] = 1'b0;
         end
         if (committing) begin
-            commit_cursor_d = sb_add_wrap(commit_cursor, int'(commit_count));
-            senior_used_d = senior_used + commit_count;
-            commit_store_id_d = commit_store_id_d + 4'(commit_count);
+            commit_cursor_d = commit_cursor_committing;
+            senior_used_d = senior_used_committing;
+            commit_store_id_d = commit_store_id_committing;
         end else if (spill_committing) begin
             commit_cursor_d = sb_add_wrap(commit_cursor, 1);
             senior_used_d = senior_used + 1'b1;
@@ -521,7 +581,70 @@ module store_queue
     assign commit_store_id_next = commit_store_id_d;
     assign commit_store_id_out  = commit_store_id;
 
-    // Stages 21/4x/93: commit queue cursors and occupancy together.
+    // Stages 41/93: pre-summarize live cache-maintenance entries for mob_translation
+    // directly from registered row state + arriving STA/commit/pop controls (decoupled
+    // from `entries_d`/`sb_discard`/`direct_valid`). Because speculative SB rows sit in
+    // strict program order from `commit_cursor`, FIFO first-set-bit finds the minimum
+    // `sta_tag` with zero 16-bit comparators.
+    logic              next_cm_senior, next_cm_spec;
+    uop_tag_t          next_cm_tag;
+    always_comb begin : cache_maint_summary
+        logic [STORES-1:0]       cm_live_n, cm_senior_n, cm_spec_n, cm_spec_rot, cm_oldest_rot;
+        logic [COMMIT_QUADS-1:0] cm_quad_any;
+        uop_tag_t                cm_row_tag [STORES];
+        for (int row = 0; row < STORES; row++) begin
+            logic row_addr_hit_cm, row_senior_n;
+            row_addr_hit_cm = address_valid && row_addr_match_vec[row];
+            cm_live_n[row] = entries[row].valid &&
+                !((head == INDEX_BITS'(row)) && (fence_senior_popping || output_releasing)) &&
+                !(data_hit_vec[row] && data_canceled) &&
+                (row_addr_hit_cm
+                    ? (address_fence && address_cache_maint && !address_canceled && !entries[row].canceled)
+                    : (entries[row].ar && !entries[row].canceled && entries[row].cache_maint));
+            row_senior_n = entries[row].senior || commit_rows[row] ||
+                (spill_committing && head == INDEX_BITS'(row));
+            cm_senior_n[row] = cm_live_n[row] && row_senior_n;
+            cm_spec_n[row]   = !clear && cm_live_n[row] && !row_senior_n;
+            cm_row_tag[row]  = restart_identity ? 16'd0 :
+                (row_addr_hit_cm ? address_tag : entries[row].sta_tag);
+        end
+        for (int k = 0; k < STORES; k++) begin
+            cm_spec_rot[k] = cm_spec_n[sb_add_wrap(commit_cursor, k)];
+        end
+        for (int q = 0; q < COMMIT_QUADS; q++) begin
+            cm_quad_any[q] = 1'b0;
+            for (int j = 0; j < 4; j++) begin
+                if (q * 4 + j < STORES && cm_spec_rot[q * 4 + j])
+                    cm_quad_any[q] = 1'b1;
+            end
+        end
+        cm_oldest_rot = '0;
+        for (int k = 0; k < STORES; k++) begin
+            logic earlier_quad, earlier_in_quad;
+            int q, j;
+            q = k / 4;
+            j = k % 4;
+            earlier_quad = 1'b0;
+            for (int pq = 0; pq < COMMIT_QUADS; pq++) begin
+                if (pq < q && cm_quad_any[pq]) earlier_quad = 1'b1;
+            end
+            earlier_in_quad = 1'b0;
+            for (int pj = 0; pj < 4; pj++) begin
+                if (pj < j && cm_spec_rot[q * 4 + pj]) earlier_in_quad = 1'b1;
+            end
+            cm_oldest_rot[k] = cm_spec_rot[k] && !earlier_quad && !earlier_in_quad;
+        end
+        next_cm_senior = |cm_senior_n;
+        next_cm_spec   = |cm_quad_any;
+        next_cm_tag    = 16'd0;
+        for (int k = 0; k < STORES; k++) begin
+            if (cm_oldest_rot[k])
+                next_cm_tag |= cm_row_tag[sb_add_wrap(commit_cursor, k)];
+        end
+        if (!next_cm_spec) next_cm_tag = 16'hffff;
+    end
+
+    // Stages 21/4x/93: commit queue cursors, occupancy, and registered status summaries together.
     always_ff @(posedge clk) begin
         if (!reset_n) begin
             head <= 0;
@@ -530,6 +653,10 @@ module store_queue
             issue_cursor <= 0;
             used <= 0;
             senior_used <= 0;
+            has_senior_q <= 1'b0;
+            any_cm_senior_q <= 1'b0;
+            any_cm_spec_q <= 1'b0;
+            oldest_cm_tag_q <= 16'hffff;
             issued_count <= 0;
             resp_done <= '0;
             pending_bytes <= 0;
@@ -538,6 +665,38 @@ module store_queue
 `ifndef SYNTHESIS
             assert (!(commit_valid && commit_range && commit_bound == 16'hffff))
                 else $fatal(1, "store_queue commit_bound reached 16'hffff");
+            if (committing) begin
+                assert (commit_cursor_committing == sb_add_wrap(commit_cursor, int'(commit_count)))
+                    else $fatal(1, "store_queue quad commit_cursor mismatch");
+                assert (senior_used_committing == senior_used + commit_count)
+                    else $fatal(1, "store_queue quad senior_used mismatch");
+                assert (commit_store_id_committing == commit_store_id + 4'(commit_count))
+                    else $fatal(1, "store_queue quad commit_store_id mismatch");
+            end
+            begin
+                logic     ref_cm_senior, ref_cm_spec;
+                uop_tag_t ref_cm_tag;
+                ref_cm_senior = 1'b0;
+                ref_cm_spec   = 1'b0;
+                ref_cm_tag    = 16'hffff;
+                for (int row = 0; row < STORES; row++) begin
+                    if (entries_d[row].valid && !entries_d[row].canceled &&
+                        entries_d[row].ar && entries_d[row].cache_maint) begin
+                        if (entries_d[row].senior) begin
+                            ref_cm_senior = 1'b1;
+                        end else begin
+                            if (!ref_cm_spec || (entries_d[row].sta_tag < ref_cm_tag))
+                                ref_cm_tag = entries_d[row].sta_tag;
+                            ref_cm_spec = 1'b1;
+                        end
+                    end
+                end
+                assert (next_cm_senior == ref_cm_senior && next_cm_spec == ref_cm_spec &&
+                        (!ref_cm_spec || next_cm_tag == ref_cm_tag))
+                    else $fatal(1, "store_queue cache_maint_summary mismatch: got (%0b,%0b,%04x) ref (%0b,%0b,%04x)",
+                                next_cm_senior, next_cm_spec, next_cm_tag,
+                                ref_cm_senior, ref_cm_spec, ref_cm_tag);
+            end
 `endif
             head <= head_d;
             tail <= tail_d;
@@ -545,6 +704,10 @@ module store_queue
             issue_cursor <= issue_cursor_d;
             used <= used_d;
             senior_used <= senior_used_d;
+            has_senior_q <= (senior_used_d != '0);
+            any_cm_senior_q <= next_cm_senior;
+            any_cm_spec_q <= next_cm_spec;
+            oldest_cm_tag_q <= next_cm_tag;
             issued_count <= issued_count_d;
             resp_done <= resp_done_d;
             pending_bytes <= pending_bytes_d;
@@ -570,6 +733,111 @@ module store_queue
     (* keep = "true" *) logic [63:0] std_aligned_data;
     (* keep = "true" *) logic [63:0] sta_aligned_data;
     assign sta_rot_busy = SINGLE_ROTATOR && (|sta_data_rot_fast_vec);
+    // Stage 41/42: 2-bank per-byte distributed LUTRAM storage (`std_ram` + `sta_ram` +
+    // 1-bit `data_from_sta_q`) when USE_DATA_RAM=1, replacing 12x64b scalar data FFs
+    // and four 12:1x64b muxes while sustaining simultaneous STD + STA-rotate writes.
+    logic [INDEX_BITS-1:0] std_wr_idx, sta_wr_idx;
+    logic                  std_wr_en, sta_wr_en;
+    always_comb begin : encode_data_ram_idx
+        std_wr_idx = '0;
+        sta_wr_idx = '0;
+        for (int s = 0; s < STORES; s++) begin
+            if (data_write_fast_vec[s])   std_wr_idx |= INDEX_BITS'(s);
+            if (sta_rot_raw_vec[s])       sta_wr_idx |= INDEX_BITS'(s);
+        end
+        std_wr_en = reset_n && (|data_write_fast_vec);
+        sta_wr_en = reset_n && (|sta_data_rot_fast_vec);
+    end
+    generate
+        if (USE_DATA_RAM) begin : data_lutram_banks
+            logic [STORES-1:0] data_from_sta_q;
+            // Stage 41: track which LUTRAM bank holds each store row's latest aligned data.
+            always_ff @(posedge clk) begin : data_bank_sel_ff
+                if (!reset_n) begin
+                    data_from_sta_q <= '0;
+                end else begin
+                    for (int r = 0; r < STORES; r++) begin
+                        if (data_write_fast_vec[r])        data_from_sta_q[r] <= 1'b0;
+                        else if (sta_data_rot_fast_vec[r]) data_from_sta_q[r] <= 1'b1;
+                    end
+                end
+            end
+            for (genvar b = 0; b < 8; b++) begin : byte_bank
+                logic [INDEX_BITS-1:0] std_raddr[3];
+                logic [7:0]            std_rdata[3];
+                logic [INDEX_BITS-1:0] sta_raddr[2];
+                logic [7:0]            sta_rdata[2];
+                assign std_raddr[0] = issue_cursor;
+                assign std_raddr[1] = sta_wr_idx;
+                assign std_raddr[2] = fwd_bank_idx[b];
+                assign sta_raddr[0] = issue_cursor;
+                assign sta_raddr[1] = fwd_bank_idx[b];
+                mw_1w_nr_ram #(
+                    .DEPTH      (1 << INDEX_BITS),
+                    .WIDTH      (8),
+                    .READ_PORTS (3),
+                    .INIT_ZERO  (1'b1)
+                ) u_std_ram (
+                    .clk,
+                    .we    (std_wr_en),
+                    .waddr (std_wr_idx),
+                    .wdata (std_aligned_data[b*8 +: 8]),
+                    .raddr (std_raddr),
+                    .rdata (std_rdata)
+                );
+                mw_1w_nr_ram #(
+                    .DEPTH      (1 << INDEX_BITS),
+                    .WIDTH      (8),
+                    .READ_PORTS (2),
+                    .INIT_ZERO  (1'b1)
+                ) u_sta_ram (
+                    .clk,
+                    .we    (sta_wr_en),
+                    .waddr (sta_wr_idx),
+                    .wdata (sta_aligned_data[b*8 +: 8]),
+                    .raddr (sta_raddr),
+                    .rdata (sta_rdata)
+                );
+                assign issue_data_ram[b*8 +: 8]  = data_from_sta_q[issue_cursor]   ? sta_rdata[0] : std_rdata[0];
+                assign sta_raw_data_ram[b*8 +: 8] = std_rdata[1];
+                assign fwd_bank_byte_ram[b]      = data_from_sta_q[fwd_bank_idx[b]] ? sta_rdata[1] : std_rdata[2];
+            end
+`ifndef SYNTHESIS
+            // Stage 41/42 simulation check: verify 2-bank LUTRAM matches scalar entries[*].data.
+            always_ff @(posedge clk) if (reset_n) begin
+                if (sta_wr_en) begin
+                    assert (!data_from_sta_q[sta_wr_idx])
+                        else $fatal(1, "store_queue STA rotate read from sta_ram instead of std_ram");
+                    assert (sta_raw_data_ram === entries[sta_wr_idx].data)
+                        else $fatal(1, "store_queue LUTRAM sta_raw_data mismatch row=%0d", sta_wr_idx);
+                end
+                if (entries[issue_cursor].valid && entries[issue_cursor].dr)
+                    assert (issue_data_ram === entries[issue_cursor].data)
+                        else $fatal(1, "store_queue LUTRAM issue_data mismatch row=%0d", issue_cursor);
+                for (int b = 0; b < 8; b++) begin
+                    if (int'(fwd_bank_idx[b]) < STORES &&
+                        entries[fwd_bank_idx[b]].valid && entries[fwd_bank_idx[b]].dr)
+                        assert (fwd_bank_byte_ram[b] === entries[fwd_bank_idx[b]].data[b*8 +: 8])
+                            else $fatal(1, "store_queue LUTRAM fwd_bank_byte mismatch b=%0d row=%0d", b, fwd_bank_idx[b]);
+                end
+            end
+`endif
+        end else begin : data_ff_direct
+            logic unused_ram_ctrl;
+            assign unused_ram_ctrl = ^{std_wr_en, sta_wr_en, std_wr_idx, sta_wr_idx};
+            assign issue_data_ram   = issue_entry.data;
+            assign sta_raw_data_ram = 64'd0;
+            always_comb begin : ff_fwd_bank_read
+                for (int b = 0; b < 8; b++) begin
+                    fwd_bank_byte_ram[b] = 8'd0;
+                    for (int s = 0; s < STORES; s++)
+                        if (fwd_bank_idx[b] == INDEX_BITS'(s))
+                            fwd_bank_byte_ram[b] = entries[s].data[b*8 +: 8];
+                end
+            end
+        end
+    endgenerate
+
     // Stage 41: compute shared mod-8 rotated store data via parallel one-hot OR-reduction
     // (avoiding a 12-stage serial priority chain across `sta_raw_data`/`std_rot_amt`, Z150 #4)
     // and share one 64b rotator when `SINGLE_ROTATOR` is enabled.
@@ -585,8 +853,9 @@ module store_queue
                 else if (entries[s].ar && !entries[s].fence && !entries[s].canceled)
                     std_rot_amt |= entries[s].address[2:0];
             end
-            if (sta_rot_raw_vec[s]) sta_raw_data |= entries[s].data;
+            if (!USE_DATA_RAM && sta_rot_raw_vec[s]) sta_raw_data |= entries[s].data;
         end
+        if (USE_DATA_RAM) sta_raw_data = sta_raw_data_ram;
         if (SINGLE_ROTATOR) begin
             shared_rot_in    = sta_rot_busy ? sta_raw_data : data_value;
             shared_rot_amt   = sta_rot_busy ? address_value[2:0] : std_rot_amt;
@@ -603,7 +872,15 @@ module store_queue
     end
     for (genvar row = 0; row < STORES; row++) begin : rows
         (* extract_reset = "no" *) store_entry_t row_q;
+`ifdef SYNTHESIS
+        // 41/42: zero `entries[row].data` under synthesis when USE_DATA_RAM=1 so Vivado trims data FFs.
+        always_comb begin : export_row
+            entries[row] = row_q;
+            if (USE_DATA_RAM) entries[row].data = 64'd0;
+        end
+`else
         assign entries[row] = row_q;
+`endif
         // Stages 21/4x/93: reset only row lifecycle bits; keep tags, addresses and 64b data resetless (#99).
         always_ff @(posedge clk) begin
             if (!reset_n) begin
@@ -647,7 +924,12 @@ module store_queue
                     if (!address_fence) row_q.next_qword <= sta_next_qword;
                 end
                 if (data_write_fast_vec[row] || sta_data_rot_fast_vec[row]) begin
+`ifdef SYNTHESIS
+                    if (!USE_DATA_RAM)
+                        row_q.data <= entries[row].dr ? sta_aligned_data : std_aligned_data;
+`else
                     row_q.data <= entries[row].dr ? sta_aligned_data : std_aligned_data;
+`endif
                 end
 `ifndef SYNTHESIS
                 assert (!(data_hit_vec[row] && entries[row].dr))

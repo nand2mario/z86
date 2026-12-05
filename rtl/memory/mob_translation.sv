@@ -26,6 +26,9 @@ module mob_translation
     input  logic              dtlb_maint_valid,
     input  logic              dtlb_maint_all,
     input  logic [31:0]       dtlb_maint_linear,
+    input  logic              sb_any_cm_senior,
+    input  logic              sb_any_cm_spec,
+    input  uop_tag_t          sb_oldest_cm_tag,
     input  store_entry_t      sb_entries[NST],
     // Port 0 (load / check / shared STA) inputs
     input  logic              memory_valid,
@@ -61,21 +64,12 @@ module mob_translation
     xlate_res_t  p0_port_res, p1_port_res;
     wire         shared_is_sta = SHARED_AGU && (memory_payload.kind == U_STA);
 
-    // Stage 41: compute per-port cache-maint serialization (parallel vector reduction)
-    // and extent/write-role controls.
+    // Stage 41: compute per-port cache-maint serialization from registered SB summary
+    // (2x 16-bit comparators instead of 24x) and extent/write-role controls.
     always_comb begin : dtlb_port_controls
-        logic [NST-1:0] p0_cm_vec, p1_cm_vec;
-        logic           cm_live;
-        p0_cm_vec = '0;
-        p1_cm_vec = '0;
-        for (int k = 0; k < NST; k++) begin
-            cm_live = sb_entries[k].valid && !sb_entries[k].canceled && sb_entries[k].ar && sb_entries[k].cache_maint;
-            p0_cm_vec[k] = cm_live && (sb_entries[k].senior || sb_entries[k].sta_tag < memory_payload.tag);
-            if (!SHARED_AGU)
-                p1_cm_vec[k] = cm_live && (sb_entries[k].senior || sb_entries[k].sta_tag < sta_payload.tag);
-        end
-        p0_older_cache_maint = |p0_cm_vec;
-        p1_older_cache_maint = |p1_cm_vec;
+        p0_older_cache_maint = sb_any_cm_senior || (sb_any_cm_spec && (sb_oldest_cm_tag < memory_payload.tag));
+        p1_older_cache_maint = !SHARED_AGU &&
+            (sb_any_cm_senior || (sb_any_cm_spec && (sb_oldest_cm_tag < sta_payload.tag)));
         p0_extent = (memory_payload.kind == U_CHECK_ADDR) ?
             ((memory_payload.op inside {CHECK_CS_OFFSET, CHECK_WB_PROBE}) ? 4'd1 :
              (memory_payload.op inside {5'd4, 5'd6}) ? memory_payload.op[3:0] : (4'd1 << memory_payload.size)) :
@@ -220,4 +214,24 @@ module mob_translation
         p1_res.dtlb_pcd = SHARED_AGU ? dtlb_resp_pcd[0] : dtlb_resp_pcd[1];
         p1_res.dtlb_pwt = SHARED_AGU ? dtlb_resp_pwt[0] : dtlb_resp_pwt[1];
     end
+`ifndef SYNTHESIS
+    // Stage 41 simulation check: registered SB cache-maint summary matches full 12-row scan.
+    always_ff @(posedge clk) if (reset_n && !init_valid && !rat_clear) begin
+        logic [NST-1:0] ref_p0_cm, ref_p1_cm;
+        ref_p0_cm = '0;
+        ref_p1_cm = '0;
+        for (int k = 0; k < NST; k++) begin
+            logic cm_live;
+            cm_live = sb_entries[k].valid && !sb_entries[k].canceled && sb_entries[k].ar && sb_entries[k].cache_maint;
+            ref_p0_cm[k] = cm_live && (sb_entries[k].senior || sb_entries[k].sta_tag < memory_payload.tag);
+            if (!SHARED_AGU)
+                ref_p1_cm[k] = cm_live && (sb_entries[k].senior || sb_entries[k].sta_tag < sta_payload.tag);
+        end
+        assert (p0_older_cache_maint == (|ref_p0_cm))
+            else $fatal(1, "mob_translation p0_older_cache_maint summary diverged");
+        if (!SHARED_AGU)
+            assert (p1_older_cache_maint == (|ref_p1_cm))
+                else $fatal(1, "mob_translation p1_older_cache_maint summary diverged");
+    end
+`endif
 endmodule

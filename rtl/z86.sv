@@ -819,7 +819,7 @@ module z86
     assign cpu_write_be[0]         = bus_req_be[1];
     assign cpu_write_be[1]         = 4'd0;
     assign cpu_write_io            = bus_req_io[1];
-    assign cpu_write_walker        = d_bus_resp.id[31];
+    assign cpu_write_walker        = d_bus_req.id[31];
 `endif
 `endif
     assign bus_req_id[0] = 4'd0;

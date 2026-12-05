@@ -9,7 +9,8 @@ module result_buffer
     parameter int READ_PORTS       = 24,
     parameter int SOURCE_LANES     = 1,
     parameter bit WB_LANE1_33BIT   = 1'b0,
-    parameter logic [READ_PORTS-1:0] PORT_ACTIVE_MASK = '1
+    parameter logic [READ_PORTS-1:0] PORT_ACTIVE_MASK = '1,
+    parameter logic [DISPATCH_PORTS-1:0] DISPATCH_MACRO_MASK = '1
 ) (
     input  logic clk,
     input  logic reset_n,
@@ -40,8 +41,8 @@ module result_buffer
     output logic [5:0]     rrf_b_address[SOURCE_LANES],
     input  logic [63:0]    rrf_a[SOURCE_LANES],
     input  logic [63:0]    rrf_b[SOURCE_LANES],
-    input  fp_hi22_t       rrf_a_fp[SOURCE_LANES] = '{default: '0},
-    input  fp_hi22_t       rrf_b_fp[SOURCE_LANES] = '{default: '0},
+    input  fp_hi22_t       rrf_a_fp[SOURCE_LANES],
+    input  fp_hi22_t       rrf_b_fp[SOURCE_LANES],
     input  logic [31:0]    rrf_flags,
     input  local_flags_t   rrf_local_flags[SOURCE_LANES],
     input  count_packet_t  rrf_count_packet[SOURCE_LANES],
@@ -49,7 +50,7 @@ module result_buffer
     // Execution/recovery membership queries and retirement metadata.
     input  uop_tag_t   query_tag[READ_PORTS],
     output rob_owner_t query[READ_PORTS],
-    input  uop_tag_t   dispatch_macro_tag[DISPATCH_PORTS] = '{default: '0},
+    input  uop_tag_t   dispatch_macro_tag[DISPATCH_PORTS],
     output uop_tag_t   dispatch_macro_out[DISPATCH_PORTS],
 
     output logic [15:0] retirement_done,
@@ -154,7 +155,7 @@ module result_buffer
         local_flags_t local_flags;
     } fast_flags_result_t;
     typedef struct packed {
-        logic [31:0] flags;
+        logic [23:0] flags;
         flag_mask_t flag_mask;
         local_flags_t local_flags;
         logic irq_shadow, suppressed;
@@ -165,6 +166,12 @@ module result_buffer
         local_flags_t local_flags;
         logic suppressed;
     } commit_flags_lane1_t;
+    typedef struct packed {
+        logic       flags_b15;
+        logic [6:0] flags_lo7;
+        local_flags_t local_flags;
+        logic       suppressed;
+    } commit_flags_lane2_t;
     // US5627985 Fig. 4 LDST: installed at rename, consumed only at retirement.
     // Keep frequently read kind/mask and preflight EOM in control registers;
     // immutable target fields need only the three stage-92 read ports.
@@ -240,7 +247,7 @@ module result_buffer
     uop_tag_t   commit_macro_bank[3][LANES];
     uop_tag_t   dispatch_macro_bank[DISPATCH_PORTS][LANES];
     for (genvar dp = 0; dp < DISPATCH_PORTS; dp++) begin : dispatch_macro_slots
-        if ((SINGLE_ALU && dp == PORT_P1) || (SHARED_AGU && dp == PORT_P3)) begin : unused_dp
+        if (!DISPATCH_MACRO_MASK[dp] || (SINGLE_ALU && dp == PORT_P1) || (SHARED_AGU && dp == PORT_P3)) begin : unused_dp
             assign dispatch_macro_slot[dp] = 6'd0;
             assign dispatch_macro_out[dp]  = 16'd0;
         end else begin : active_dp
@@ -264,7 +271,7 @@ module result_buffer
             end
         end
         for (genvar dp = 0; dp < DISPATCH_PORTS; dp++) begin : dispatch_macro_reads
-            if ((SINGLE_ALU && dp == PORT_P1) || (SHARED_AGU && dp == PORT_P3)) begin : unused_dp_rd
+            if (!DISPATCH_MACRO_MASK[dp] || (SINGLE_ALU && dp == PORT_P1) || (SHARED_AGU && dp == PORT_P3)) begin : unused_dp_rd
                 assign dispatch_macro_bank[dp][lane] = 16'd0;
             end else begin : active_dp_rd
                 assign dispatch_macro_bank[dp][lane] = macro_words[dispatch_macro_slot[dp][ROB_IDX_BITS-1:0]];
@@ -311,13 +318,15 @@ module result_buffer
     localparam int FAST_FLAGS_BITS         = $bits(fast_flags_result_t);
     localparam int COMMIT_FLAGS_BITS       = $bits(commit_flags_result_t);
     localparam int COMMIT_FLAGS_BANK1_BITS = WB_LANE1_33BIT ? $bits(commit_flags_lane1_t) : $bits(commit_flags_result_t);
+    localparam int COMMIT_FLAGS_BANK2_BITS = $bits(commit_flags_lane2_t);
     (* ram_style = "distributed" *) logic [DATA_RESULT_BITS-1:0]        data_bank0[NR], data_bank2[NR];
     (* ram_style = "distributed" *) logic [DATA_BANK1_BITS-1:0]         data_bank1[NR];
     (* ram_style = "distributed" *) logic [FP_HI_BITS-1:0]              fp_hi_bank0[NR], fp_hi_bank2[NR];
     (* ram_style = "distributed" *) logic [FP_HI_BANK1_BITS-1:0]        fp_hi_bank1[NR];
     (* ram_style = "distributed" *) logic [FAST_FLAGS_BITS-1:0]         fast_flags_bank0[NR], fast_flags_bank1[NR], fast_flags_bank2[NR];
-    (* ram_style = "distributed" *) logic [COMMIT_FLAGS_BITS-1:0]       commit_flags_bank0[NR], commit_flags_bank2[NR];
+    (* ram_style = "distributed" *) logic [COMMIT_FLAGS_BITS-1:0]       commit_flags_bank0[NR];
     (* ram_style = "distributed" *) logic [COMMIT_FLAGS_BANK1_BITS-1:0] commit_flags_bank1[NR];
+    (* ram_style = "distributed" *) logic [COMMIT_FLAGS_BANK2_BITS-1:0] commit_flags_bank2[NR];
     (* ram_style = "distributed" *) logic [7:0] fault_bank0[NR], fault_bank1[NR], fault_bank2[NR], fault_bank3[NR];
     logic [WRITER_BITS-1:0] result_writer[NR];
     logic [1:0] fault_writer[NR];
@@ -343,7 +352,7 @@ module result_buffer
             local_flags: write_result[lane].local_flags
         };
         assign write_commit_flags[lane] = '{
-            flags: write_result[lane].flags,
+            flags: write_result[lane].flags[23:0],
             flag_mask: write_result[lane].flag_mask,
             local_flags: write_result[lane].local_flags,
             irq_shadow: write_result[lane].irq_shadow,
@@ -434,6 +443,10 @@ module result_buffer
         fast_flags_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= write_fast_flags[0];
         commit_flags_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= write_commit_flags[0];
         fault_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= wb_payload[0].fault;
+`ifndef SYNTHESIS
+        assert (write_result[0].flags[31:24] == 8'd0)
+            else $fatal(1, "ROB WB lane 0 produced non-zero flags[31:24]=0x%02x", write_result[0].flags[31:24]);
+`endif
     end
     // 83: the second physical bank has its own write address and enable.
     // When WB_LANE1_33BIT is set (dedicated Port-1 lane), data[63:33], fp_hi,
@@ -467,13 +480,24 @@ module result_buffer
 `endif
     end
     // 83: the third physical bank has its own write address and enable (when WB_LANES == 3).
+    // Lane 2 serves only Port-2 LOAD/IO/MEMORY completions (`flags` uses only `{15, 6:0}`).
     if (WB_LANES == 3) begin : wb_bank2_gen
         always_ff @(posedge clk) if (wb_we[2]) begin
             data_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_data_result[2];
             fp_hi_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_result[2].fp_hi;
             fast_flags_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_fast_flags[2];
-            commit_flags_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_commit_flags[2];
+            commit_flags_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= commit_flags_lane2_t'{
+                flags_b15:   write_result[2].flags[15],
+                flags_lo7:   write_result[2].flags[6:0],
+                local_flags: write_result[2].local_flags,
+                suppressed:  write_result[2].suppressed
+            };
             fault_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= wb_payload[2].fault;
+`ifndef SYNTHESIS
+            assert ((write_result[2].flags & ~32'h0000_807f) == 32'd0 &&
+                    write_result[2].flag_mask == 6'd0 && !write_result[2].irq_shadow)
+                else $fatal(1, "ROB WB lane 2 violated narrow commit_flags_lane2_t invariant");
+`endif
         end
     end
     // 83: dedicated STA fault bank and STD FP-status sideband (status-only completion ports).
@@ -533,14 +557,24 @@ module result_buffer
             return fast_flags_result_t'(fast_flags_bank0[row_index]);
     endfunction
     function automatic commit_flags_result_t read_commit_flags_result(input logic [ROB_IDX_BITS-1:0] row_index);
-        if (WB_LANES == 3 && result_writer[row_index] == WRITER_BITS'(2))
-            return commit_flags_result_t'(commit_flags_bank2[row_index]);
-        else if (result_writer[row_index] == WRITER_BITS'(1)) begin
+        if (WB_LANES == 3 && result_writer[row_index] == WRITER_BITS'(2)) begin
+            commit_flags_lane2_t cf2;
+            cf2 = commit_flags_lane2_t'(commit_flags_bank2[row_index]);
+            return '{
+                flags:       {8'd0, cf2.flags_b15, 8'd0, cf2.flags_lo7},
+                flag_mask:   6'd0,
+                local_flags: cf2.local_flags,
+                irq_shadow:  1'b0,
+                suppressed:  cf2.suppressed
+            };
+        end else if (result_writer[row_index] == WRITER_BITS'(1)) begin
             if (WB_LANE1_33BIT) begin
                 commit_flags_lane1_t cf1;
+                logic [31:0] cf1_unp;
                 cf1 = commit_flags_lane1_t'(commit_flags_bank1[row_index]);
+                cf1_unp = unpack_execution_flags(cf1.exec_flags);
                 return '{
-                    flags: unpack_execution_flags(cf1.exec_flags),
+                    flags: cf1_unp[23:0],
                     flag_mask: cf1.flag_mask,
                     local_flags: cf1.local_flags,
                     irq_shadow: 1'b0,
@@ -571,7 +605,7 @@ module result_buffer
         std_fp = std_fp_bank[row_index];
         return '{
             data: d.data, fp_hi: read_fp_hi_result(row_index),
-            flags: is_std ? {16'd0, std_fp[15:0]} : cf.flags,
+            flags: is_std ? {16'd0, std_fp[15:0]} : {8'd0, cf.flags},
             flag_mask: is_std ? 6'd0 : cf.flag_mask,
             local_flags: cf.local_flags, count_packet: d.count_packet,
             device: d.device, irq_shadow: cf.irq_shadow,
@@ -1204,6 +1238,7 @@ module result_buffer
             tag_bias_q <= bias_d;
             install_cursor <= install_cursor_d;
             uninstalled <= uninstalled_d;
+`ifndef SYNTHESIS
             assert (int'(used_d) <= NR)
             else $fatal(1, "ROB occupancy");
             if (reserve_valid && !clear) begin
@@ -1246,6 +1281,7 @@ module result_buffer
             end
             assert (!(sta_wb_accepted && std_wb_accepted) || sta_wb_tag != std_wb_tag)
                 else $fatal(1, "STA and STD write the same ROB owner");
+`endif
         end
     end
 endmodule

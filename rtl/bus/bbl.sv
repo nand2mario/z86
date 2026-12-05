@@ -237,7 +237,7 @@ module bbl
     logic [31:0] l2_hit_count, l2_miss_count;
     l2_cache #(.SIZE_KIB(L2_SIZE_KIB), .WAYS(z86_pkg::L2_WAYS), .MSHRS(z86_pkg::L2_MSHRS),
                .TAG_W(TAG_W), .WAITERS(z86_pkg::L2_WAITERS), .PREFETCH(L2_PREFETCH),
-               .INSTALL_BRAM(z86_pkg::L2_WAYS == 2)) cache (
+               .INSTALL_BRAM(z86_pkg::L2_INSTALL_BRAM)) cache (
         .clk, .reset_n,
         .request_valid(l2_valid), .request_ready(l2_ready),
         .request_write(l2_write), .request_address(l2_address), .request_data(l2_wdata),

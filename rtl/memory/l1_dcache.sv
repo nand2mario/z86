@@ -175,9 +175,16 @@ module l1_dcache
     endfunction
 
     // Consumer records: every accepted request until its response is taken.
+    // Pack record_id to 27 bits ({id[31:29], id[23:0]}), trimming constant-zero [28:24].
     typedef enum logic [2:0] {R_FREE, R_PIPE, R_FILL, R_OUT, R_READY, R_RETRY} record_t;
+    function automatic logic [26:0] pack_rec_id(input logic [31:0] id);
+        return {id[31:29], id[23:0]};
+    endfunction
+    function automatic logic [31:0] unpack_rec_id(input logic [26:0] pid);
+        return {pid[26:24], 5'd0, pid[23:0]};
+    endfunction
     record_t record [RECORDS];
-    (* ram_style = "distributed" *) logic [31:0]  record_id    [RECORDS];
+    (* ram_style = "distributed" *) logic [26:0]  record_id    [RECORDS];
     (* ram_style = "distributed" *) logic [31:0]  record_addr  [RECORDS];
     (* ram_style = "distributed" *) logic [63:0]  rec_fast_ram [RECORDS];
     (* ram_style = "distributed" *) logic [31:0]  rec_unc_ram  [RECORDS];
@@ -256,14 +263,19 @@ module l1_dcache
     logic [7:0]     b_be;
     logic [63:0]    retry_data_q;
 
-    // 2-step dirty-line read/evict/clean state.
+    // 2-step dirty-line read/evict/clean state, plus 1-cycle registered clean-evict
+    // request severing BBL `clean_req_addr -> clean_tag_ram -> evict_read_go -> req_ready -> MOB`.
     logic       evict_reading;
     set_t       evict_set_q;
     way_t       evict_way_q;
     logic       evict_inv_q;
     logic       evict_for_install_q;
-    fb_idx_t evict_fb_q;
+    fb_idx_t    evict_fb_q;
     set_t       sweep_set_q;
+    logic       clean_evict_req_q;
+    logic       clean_evict_inv_q;
+    set_t       clean_evict_set_q;
+    way_t       clean_evict_way_q;
 
     // Registered response stage (0-cycle bypass on Stage-43 hit/store completion).
     logic        resp_valid_q;
@@ -321,7 +333,7 @@ module l1_dcache
         any_array_dirty = (dirty_line_count_q != 10'd0);
     end
     assign clean_busy  = clean_req_valid &&
-                         (clean_pipe_busy || clean_fb_busy || (|clean_way_need) || evict_reading || q_wb_pending);
+                         (clean_pipe_busy || clean_fb_busy || (|clean_way_need) || clean_evict_req_q || evict_reading || q_wb_pending);
     assign dirty_empty = !any_array_dirty && !any_fb_dirty && !(b_valid && b_write && !b_uncached) &&
                          !evict_reading && !q_wb_pending;
 
@@ -476,11 +488,11 @@ module l1_dcache
         evict_way_sel         = '0;
         evict_inv_sel         = 1'b0;
         evict_for_install_sel = 1'b0;
-        if (clean_hit_dirty && !clean_pipe_busy && !clean_fb_busy) begin
+        if (clean_evict_req_q) begin
             evict_want    = 1'b1;
-            evict_set_sel = clean_set;
-            evict_way_sel = clean_hit_dirty_way;
-            evict_inv_sel = clean_req_inv;
+            evict_set_sel = clean_evict_set_q;
+            evict_way_sel = clean_evict_way_q;
+            evict_inv_sel = clean_evict_inv_q;
         end else if (install_need_evict) begin
             evict_want            = 1'b1;
             evict_set_sel         = install_set;
@@ -570,11 +582,16 @@ module l1_dcache
     // Clean-victim 1-clock install vs dirty-victim Step-2 install (on evict_reading).
     // When QUALIFIED_WRITE=1 (z86 core), req_write is already gated by a registered store/PMH owner
     // (never asserted for direct loads), keeping arrival_forwarding/req_valid off clean_install_slot.
+    // Defer clean_install_slot by 1 cycle whenever a ready FB load drains so fb_byte shares
+    // read port 2 between do_install and ready_select (cutting READ_PORTS from 4 to 3).
+    rec_idx_t    ready_select;
+    wire ready_src_is_fb     = ready_found_q && (record_src[ready_select] == 2'd2);
+    wire ready_fb_draining   = (!resp_valid_q || resp_ready) && ready_src_is_fb;
     wire stage42_store_admit = (replay_go && record_write[retry_record]) ||
                                (QUALIFIED_WRITE ? (req_ready && req_write) : (accept && req_write));
     wire clean_install_slot = !evict_reading && install_found &&
                               (!victim_is_dirty || fb_poisoned[install_fb] || invalidate_all) &&
-                              !b_store && !stage42_store_admit;
+                              !b_store && !stage42_store_admit && !ready_fb_draining;
     wire clean_install      = clean_install_slot && !fb_poisoned[install_fb] && !install_snooped;
     wire dirty_install_snooped = invalidate_all ||
         (invalidate_valid && line_of(invalidate_addr) == fb_line[evict_fb_q]) ||
@@ -665,30 +682,32 @@ module l1_dcache
     end
 
     // Single-write-port byte-enabled fill buffers (`mw_1w_nr_ram`: registers for FBS<=2,
-    // distributed LUTRAM for FBS>2) with 4 conflict-free read ports (fill, load, install, done).
-    // `fb_slot_free` and `store_fb` both gate on `!fb_ready_busy`, keeping FB bytes immutable
-    // while any `record_src == 2'd2` consumer drains (eliminates separate `fb_done_{lo,hi}`).
+    // distributed LUTRAM for FBS>2) with 3 read ports: fill, load, and shared install/done
+    // (do_install and ready_drain_ok with record_src==2 never overlap). Replicate fb_wr_idx
+    // across 4x 8-byte groups to break the fo=2,048 LUTRAM write-address VHFN.
     wire          fb_store_we = b_valid && (store_coal_start || store_rfo_alloc || store_fb);
     wire          fb_wr_en    = fill_return || fb_store_we;
-    wire fb_idx_t fb_wr_idx   = fill_return ? fill_fb : (store_fb ? fb_index : fb_free_index);
+    wire fb_idx_t fb_wr_idx_raw = fill_return ? fill_fb : (store_fb ? fb_index : fb_free_index);
+    (* keep = "true", max_fanout = 256 *) fb_idx_t fb_wr_idx_grp[4];
+    for (genvar g = 0; g < 4; g++) begin : fb_wr_idx_rep
+        assign fb_wr_idx_grp[g] = fb_wr_idx_raw;
+    end
     wire [31:0]   fb_wr_be    = fill_return ? (fill_sub ? 32'hffff_0000 : 32'h0000_ffff) : store_lanes_vec;
     wire [255:0]  fb_wr_data  = fill_return ? {fill_half, fill_half} : store_bytes_vec;
-    rec_idx_t     ready_select;
-    fb_idx_t      fb_raddr[4];
+    fb_idx_t      fb_raddr[3];
     assign fb_raddr[0] = fill_fb;
     assign fb_raddr[1] = fb_index;
-    assign fb_raddr[2] = do_install_fb;
-    assign fb_raddr[3] = record_fb[ready_select];
+    assign fb_raddr[2] = do_install ? do_install_fb : record_fb[ready_select];
     for (genvar b = 0; b < 32; b++) begin : fb_byte
-        logic [7:0] fb_byte_rd[4];
+        logic [7:0] fb_byte_rd[3];
         mw_1w_nr_ram #(
             .DEPTH      (FBS),
             .WIDTH      (8),
-            .READ_PORTS (4)
+            .READ_PORTS (3)
         ) u_fb_ram (
             .clk,
             .we    (fb_wr_en && fb_wr_be[b]),
-            .waddr (fb_wr_idx),
+            .waddr (fb_wr_idx_grp[b / 8]),
             .wdata (fb_wr_data[b*8 +: 8]),
             .raddr (fb_raddr),
             .rdata (fb_byte_rd)
@@ -696,7 +715,7 @@ module l1_dcache
         assign fb_rd_fill   [b*8 +: 8] = fb_byte_rd[0];
         assign fb_rd_load   [b*8 +: 8] = fb_byte_rd[1];
         assign fb_rd_install[b*8 +: 8] = fb_byte_rd[2];
-        assign fb_rd_done   [b*8 +: 8] = fb_byte_rd[3];
+        assign fb_rd_done   [b*8 +: 8] = fb_byte_rd[2];
     end
 
     // Single outbound-queue enqueue mux: strictly at most one of
@@ -856,6 +875,7 @@ module l1_dcache
             end
     end
     wire out_slot_free     = !resp_valid_q || resp_ready;
+    wire ready_drain_ok    = ready_found && !(dirty_install && ready_src_is_fb);
     wire stage43_store_ok  = b_valid && b_write && !store_retry && !b_io;
     wire stage43_fast_done = b_valid && (load_hit || stage43_store_ok);
     wire bypass_to_resp    = out_slot_free && !ready_found && stage43_fast_done;
@@ -1031,7 +1051,7 @@ module l1_dcache
     // drives the 64-bit LUTRAM WE net.
     always_ff @(posedge clk) begin
         if (free_found) begin
-            record_id[free_record]   <= req_id;
+            record_id[free_record]   <= pack_rec_id(req_id);
             record_addr[free_record] <= req_addr;
         end
         if (b_valid && load_hit && !bypass_to_resp)
@@ -1172,9 +1192,7 @@ module l1_dcache
             if (lru_we) lru_ram[lru_wset] <= lru_wval;
         end
     end
-`ifndef SYNTHESIS
     initial for (int s = 0; s < (1 << SET_BITS); s++) lru_ram[s] = 3'b000;
-`endif
 
     // Main state machine: Stage 42 -> 43 registers, FB/record/queue lifetimes,
     // dirty victim eviction, targeted clean/invalidate, and snoop handling.
@@ -1225,6 +1243,8 @@ module l1_dcache
             retry_data_q <= 64'd0;
             evict_reading <= 1'b0; evict_set_q <= '0; evict_way_q <= '0;
             evict_inv_q <= 1'b0; evict_for_install_q <= 1'b0; evict_fb_q <= '0;
+            clean_evict_req_q <= 1'b0; clean_evict_inv_q <= 1'b0;
+            clean_evict_set_q <= '0; clean_evict_way_q <= '0;
             install_cand_valid_q <= 1'b0; install_cand_fb_q <= '0; install_cand_set_q <= '0;
             sweep_set_q <= '0;
             resp_valid_q <= 1'b0; resp_id_q <= 32'd0; resp_slot_fast_q <= 4'd0; resp_slot_rep_q <= '0; resp_data_q <= 64'd0;
@@ -1267,6 +1287,16 @@ module l1_dcache
                 evict_for_install_q <= evict_for_install_sel;
                 evict_fb_q          <= install_fb;
             end
+            // 1-cycle registered clean-evict trigger (severs BBL clean_req_addr from req_ready).
+            if (!clean_req_valid || invalidate_all || evict_read_go || evict_reading ||
+                (invalidate_valid && inv_set == clean_set)) begin
+                clean_evict_req_q <= 1'b0;
+            end else begin
+                clean_evict_req_q <= clean_hit_dirty && !clean_pipe_busy && !clean_fb_busy;
+                clean_evict_inv_q <= clean_req_inv;
+                clean_evict_set_q <= clean_set;
+                clean_evict_way_q <= clean_hit_dirty_way;
+            end
 `ifndef Z86_HARDWARE
             if (evict_reading) begin
                 writebacks <= writebacks + 32'd1;
@@ -1297,7 +1327,7 @@ module l1_dcache
                 rr_next[retry_record] = 1'b0;
                 b_record   <= retry_record;
                 b_lb_idx   <= record_lb_idx[retry_record];
-                b_id       <= record_id[retry_record];
+                b_id       <= unpack_rec_id(record_id[retry_record]);
                 b_addr     <= record_addr[retry_record];
                 b_write    <= record_write[retry_record];
                 b_data     <= retry_data_q;
@@ -1611,18 +1641,20 @@ module l1_dcache
                 rr_next = '0;
                 resp_valid_q <= 1'b0;
             end else if (out_slot_free) begin
-                resp_valid_q <= ready_found || stage43_fast_done || vipt_fast_hit;
-                resp_id_q        <= ready_found       ? record_id[ready_select] :
-                                    stage43_fast_done ? b_id : req_id;
-                resp_slot_fast_q <= ready_found       ? record_id[ready_select][19:16] :
-                                    stage43_fast_done ? b_id[19:16] : req_id[19:16];
+                logic [31:0] ready_rec_id;
+                ready_rec_id = unpack_rec_id(record_id[ready_select]);
+                resp_valid_q <= ready_drain_ok || bypass_to_resp || vipt_fast_hit;
+                resp_id_q        <= ready_drain_ok ? ready_rec_id :
+                                    bypass_to_resp ? b_id : req_id;
+                resp_slot_fast_q <= ready_drain_ok ? ready_rec_id[19:16] :
+                                    bypass_to_resp ? b_id[19:16] : req_id[19:16];
                 for (int c = 0; c < 4; c++) begin
-                    resp_slot_rep_q[c] <= ready_found       ? record_id[ready_select][19:16] :
-                                          stage43_fast_done ? b_id[19:16] : req_id[19:16];
+                    resp_slot_rep_q[c] <= ready_drain_ok ? ready_rec_id[19:16] :
+                                          bypass_to_resp ? b_id[19:16] : req_id[19:16];
                 end
-                resp_data_q  <= ready_found       ? (record_write[ready_select] ? 64'd0 : ready_record_data) :
-                                stage43_fast_done ? stage43_fast_data : vipt_fast_data;
-                if (ready_found) begin
+                resp_data_q  <= ready_drain_ok ? (record_write[ready_select] ? 64'd0 : ready_record_data) :
+                                bypass_to_resp ? stage43_fast_data : vipt_fast_data;
+                if (ready_drain_ok) begin
                     record[ready_select] <= R_FREE;
                     rr_next[ready_select] = 1'b0;
                 end
@@ -1737,8 +1769,12 @@ module l1_dcache
             else $fatal(1, "D-cache line is both resident and in a fill buffer");
         assert (!(fill_return && fb_store_we))
             else $fatal(1, "D-cache fill buffer has two simultaneous writers");
-        assert (!(fb_wr_en && fb_ready_busy[fb_wr_idx] && !(fill_return && fb[fill_fb] == FB_PENDING)))
+        assert (!(fb_wr_en && fb_ready_busy[fb_wr_idx_raw] && !(fill_return && fb[fill_fb] == FB_PENDING)))
             else $fatal(1, "D-cache overwrote fill buffer while R_READY consumer still active");
+        assert (!(do_install && out_slot_free && ready_drain_ok && ready_src_is_fb))
+            else $fatal(1, "D-cache shared fb_byte port 2 conflict between do_install and ready_select");
+        assert (!(accept && (req_id[28:24] != 5'd0)))
+            else $fatal(1, "D-cache req_id[28:24] non-zero: %h", req_id);
         assert (!(coal_fallback_go && coal_sub0_full && coal_sub1_full))
             else $fatal(1, "D-cache coal_fallback_go fired on an already-full FB_COAL");
         assert (!QUALIFIED_WRITE || !req_write || req_valid)

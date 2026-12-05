@@ -97,7 +97,9 @@ module std_converter
 
     // Stage 41a -> 41b (Port 4): register pre-rounded FP store packet for 1 cycle.
     always_ff @(posedge clk) begin : fp_std_pipe_reg
-        if (!reset_n || init_valid || rat_clear) begin
+        if (!reset_n) begin
+            fp_std_pipe_q <= '0;
+        end else if (init_valid || rat_clear) begin
             fp_std_pipe_q.valid <= 1'b0;
         end else if (std_is_fp_real && !std_fp_pipe_hit) begin
             fp_std_pipe_q <= fp_std_pipe_d;

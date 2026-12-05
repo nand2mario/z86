@@ -29,6 +29,7 @@ module isb
     input  logic        init_valid,
     input  logic [31:0] init_ip,
     input  logic [31:0] cs_base,
+    input  logic [31:0] cs_base_p16 = 32'd0,
     input  logic        code32,
     input  logic        a20_enable,
     input  logic        phys_a20_enable,
@@ -140,10 +141,21 @@ module isb
     typedef fetch_line_t line_t;
     typedef fetch_state_t state_t;
     state_t state_q, state_d, redirect_state_d;
-    // 13: write-once CE-only line bytes/predecode storage, completely decoupled from
-    // `state_d` / `redirect_state_d` / `init_valid` / `reset_n` control muxing (1,056 FFs).
-    (* extract_reset = "no" *) logic [127:0]         line_data_q[LINES];
-    (* extract_reset = "no" *) ild_byte_pre_t [15:0] line_pre_q[LINES];
+    logic [31:0] eff_cs_base_p16;
+    assign eff_cs_base_p16 = (cs_base_p16 != 32'd0 || cs_base == 32'hffff_fff0) ? cs_base_p16 : (cs_base + 32'd16);
+    // 13: write-once / CE-only line bytes, predecode, BTB payload, and ILD marks,
+    // decoupled from `state_d` / `redirect_state_d` / `init_valid` / `reset_n` sync-reset
+    // muxes (kills the fo=262 `/R` pin bottleneck across ~1,530 ISB payload FFs).
+    (* extract_reset = "no" *) logic [127:0]                  line_data_q[LINES];
+    (* extract_reset = "no" *) ild_byte_pre_t [15:0]          line_pre_q[LINES];
+    (* extract_reset = "no" *) btb_block_t                    line_pred_q[LINES];
+    (* extract_reset = "no" *) instruction_byte_mark_t [15:0] line_marks_q[LINES];
+    logic [LINES-1:0]                                         line_marks_any_q, line_marks_any_d;
+    logic [LINES-1:0]                                         mark_write_line_c;
+    logic [LINES-1:0]                                         redir_is_head_c, redir_is_next_c, redir_is_victim_c;
+    logic                                                     redir_keep_marks_c, redir_keep_next_marks_c;
+    btb_block_t                                               cur_pred[LINES];
+    instruction_byte_mark_t [15:0]                            cur_marks[LINES];
     logic [31:0] stage12_linear_q;           // Admitted lookup, held for the ITLB.
     logic stage12_a20_q;
     // BTB request two clocks ahead of its stage-13 result, and that result.
@@ -159,12 +171,17 @@ module isb
     logic [31:0] candidate_address, candidate_id;
     int candidate_slot;
     logic btb_owner_valid;
-    // 11/13: attach write-once line bytes/predecode to the registered ISB state output.
+    // 11/13: attach CE-only line bytes/predecode/prediction/marks to registered ISB views.
     always_comb begin : bind_state_out
         state = state_q;
         for (int line = 0; line < LINES; line++) begin
-            state.lines[line].data = line_data_q[line];
-            state.lines[line].pre  = line_pre_q[line];
+            cur_pred[line]       = line_pred_q[line];
+            cur_pred[line].valid = state_q.lines[line].prediction.valid;
+            cur_marks[line]      = line_marks_any_q[line] ? line_marks_q[line] : '0;
+            state.lines[line].data       = line_data_q[line];
+            state.lines[line].pre        = line_pre_q[line];
+            state.lines[line].prediction = cur_pred[line];
+            state.lines[line].marks      = cur_marks[line];
         end
     end
 
@@ -249,21 +266,21 @@ module isb
             if (!state_q.lines[half].valid) all_halves_valid = 0;
             if (state_q.lines[half].valid && state_q.lines[half].base == head_line) begin
                 head_valid_any = 1;
-                if (btb_result_covers(state_q.lines[half].prediction, head_linear)) begin
+                if (btb_result_covers(cur_pred[half], head_linear)) begin
                     head_pred_covers = 1;
-                    if (state_q.lines[half].prediction.taken) begin
+                    if (cur_pred[half].taken) begin
                         head_actually_taken = 1;
                         head_predicted_taken = 1;
                     end
                 end
             end
             if (state_q.lines[half].valid && state_q.lines[half].base == next_line &&
-                    btb_result_covers(state_q.lines[half].prediction, next_linear) &&
-                    state_q.lines[half].prediction.taken)
+                    btb_result_covers(cur_pred[half], next_linear) &&
+                    cur_pred[half].taken)
                 next_predicted_taken = 1;
             if (state_q.lines[half].valid && state_q.lines[half].base == target_line &&
-                    btb_result_covers(state_q.lines[half].prediction, state_q.target_raw_lin) &&
-                    state_q.lines[half].prediction.taken)
+                    btb_result_covers(cur_pred[half], state_q.target_raw_lin) &&
+                    cur_pred[half].taken)
                 target_predicted_taken = 1;
         end
         head_btb_inflight = (btb_request_q.valid && btb_request_q.physical == head_line) ||
@@ -394,8 +411,8 @@ module isb
             line_is_held_id[line]  = (state_q.lines[line].id == state_q.id);
             line_is_resp_id[line]  = (state_q.lines[line].id == response_id);
             line_pred_train_kill[line] = pred_alloc_event &&
-                (state_q.lines[line].prediction.linear_base[31:4] == predictor_pc[31:4]) &&
-                !state_q.lines[line].prediction.hit_marks[predictor_pc[3:0]];
+                (cur_pred[line].linear_base[31:4] == predictor_pc[31:4]) &&
+                !cur_pred[line].hit_marks[predictor_pc[3:0]];
         end
         btb_res_train_kill = pred_alloc_event &&
             (btb_result_q.linear_base[31:4] == predictor_pc[31:4]) &&
@@ -632,14 +649,16 @@ module isb
         logic       fresh_marks;
         res_epoch = SPEC_TARGET_EN ? (state_q.mark_epoch + 2'(mark_result.target)) : state_q.mark_epoch;
         fresh_marks = 1'b0;
+        mark_write_line_c = '0;
         for (int line = 0; line < LINES; line++) begin
-            line_marks_res[line]     = state_q.lines[line].marks;
+            line_marks_res[line]     = cur_marks[line];
             line_epoch_res[line]     = state_q.lines[line].mark_epoch;
             line_self_only_res[line] = state_q.lines[line].marks_self_only;
             line_from_zero_res[line] = state_q.lines[line].marks_from_zero;
             if (mark_result_valid && !mark_target_stale && mark_result.has_block_marks &&
                     state_q.lines[line].valid && mark_result.block_sel[line] &&
                     state_q.lines[line].id[5:0] == mark_result.block_id[5:0]) begin
+                mark_write_line_c[line] = 1'b1;
                 fresh_marks = (state_q.lines[line].mark_epoch != res_epoch) ||
                               (mark_result.target && mark_result.restart);
                 if (fresh_marks)
@@ -680,35 +699,35 @@ module isb
         // the stage-14 rotator on this edge. The ISB stores the same result
         // below; the bypass avoids an extra wait when a resident block is
         // re-probed from a new starting byte.
-        if (btb_result_owner_q.valid && !predictor_clear)
-            for (int line = 0; line < LINES; line++)
-                if (state_q.lines[line].id == btb_result_owner_q.id &&
-                        state_q.lines[line].base == btb_result_owner_q.physical &&
-                        (state_q.lines[line].valid || state_q.lines[line].pending))
-                    state_view.lines[line].prediction = merge_btb_result(state_q.lines[line].prediction, tagged_btb_result);
-        // Stage 13L registered ILD marks (sequential or speculative target) can
-        // accompany resident bytes into Stage 14 IFBR on the same edge they
-        // install into state_q (including prediction_request redirects, where
-        // redirect_state retains the same registered marks).
         for (int line = 0; line < LINES; line++) begin
             state_view.lines[line].data            = line_data_q[line];
             state_view.lines[line].pre             = line_pre_q[line];
+            state_view.lines[line].prediction      = cur_pred[line];
             state_view.lines[line].marks           = line_marks_res[line];
             state_view.lines[line].mark_epoch      = line_epoch_res[line];
             state_view.lines[line].marks_self_only = line_self_only_res[line];
             state_view.lines[line].marks_from_zero = line_from_zero_res[line];
         end
+        if (btb_result_owner_q.valid && !predictor_clear)
+            for (int line = 0; line < LINES; line++)
+                if (state_q.lines[line].id == btb_result_owner_q.id &&
+                        state_q.lines[line].base == btb_result_owner_q.physical &&
+                        (state_q.lines[line].valid || state_q.lines[line].pending))
+                    state_view.lines[line].prediction = merge_btb_result(cur_pred[line], tagged_btb_result);
     end
 
     // 13: select fresh response control alongside the retained ISB half.
-    // Line bytes/predecode live in dedicated CE-only `line_data_q`/`line_pre_q` regs.
+    // Line bytes/predecode/prediction-payload/marks live in dedicated CE-only regs.
     state_t fill_view;
+    logic [LINES-1:0] fill_marks_any;
     always_comb begin : build_fill_view
-        fill_view = state_q;
+        fill_view      = state_q;
+        fill_marks_any = line_marks_any_q;
         if (response_valid)
             for (int line = 0; line < LINES; line++)
                 if (state_q.lines[line].pending && line_is_resp_id[line]) begin
                     fill_view.lines[line] = install_filled_line(state_q.lines[line], 1'b0, 4'd0);
+                    fill_marks_any[line]  = 1'b0;
                     fill_view.target_mark_attempted = 1'b0;
                     if (line_is_target_next[line]) fill_view.target_next_rescan = 1'b1;
                 end
@@ -716,9 +735,9 @@ module isb
             for (int line = 0; line < LINES; line++)
                 if (state_q.lines[line].pending && line_is_held_id[line]) begin
                     fill_view.lines[line] = install_filled_line(state_q.lines[line], 1'b1, held_pf_err);
+                    fill_marks_any[line]  = 1'b0;
                     fill_view.lines[line].prediction = '0;
                     fill_view.lines[line].prediction.valid = !stage12_pf_train_kill;
-                    fill_view.lines[line].prediction.linear_base = stage12_linear_q & 32'hffff_fff0;
                     fill_view.target_mark_attempted = 1'b0;
                     if (line_is_target_next[line]) fill_view.target_next_rescan = 1'b1;
                 end
@@ -732,90 +751,56 @@ module isb
     // accounting, BTB capture, replacement and ILD cursor catch-up.
 
     always_comb begin : update_state
-        instruction_byte_mark_t [15:0] updated_marks;
         logic [15:0] mark_distance;
         logic [31:0] mark_dist32;
         logic [15:0] mark_advance;
+        logic [31:0] mark_off_m, mark_lin_p16;
         logic catch_up_ahead, catch_up_behind;
-        logic write_marks, block_current, mark_current;
-        logic [1:0] mark_epoch;
+        logic block_current, mark_current, has_m;
         state_d = fill_view;
+        line_marks_any_d = fill_marks_any;
         mark_distance = 0;
         mark_dist32 = 0;
         mark_advance = 0;
+        mark_off_m = 32'd0;
+        mark_lin_p16 = 32'd0;
         catch_up_ahead = 0;
         catch_up_behind = 0;
-        write_marks = 0;
         block_current = 0;
         mark_current = 0;
-        updated_marks = '0;
-        // A speculative scan uses the next grammar epoch throughout all of
-        // its chunks. Redirect adoption, not scanning, changes mark_epoch.
-        mark_epoch = SPEC_TARGET_EN ?
-            (state_q.mark_epoch + 2'(mark_result_valid && mark_result.target && !redirect_valid)) :
-            state_q.mark_epoch;
+        has_m = 1'b0;
         begin : normal_updates
-            // Mark writes precede replacement and response installation. A
-            // new block never inherits marks belonging to the previous bytes.
-            // Stage 13 already works in block coordinates, so each half takes
-            // its marks at fixed byte positions under the mask the pass owns:
-            // no rotation back from a window, and no per-byte address
-            // comparison. Clear a stale generation once per half, then merge.
-            // A variable-index scatter with clears inside its loop synthesizes
-            // a priority chain across the entire line.
+            // Mark writes precede replacement and response installation.
+            // Check registered `state_q.lines[line].valid` directly (registered ILD result
+            // only ever references an already-valid resident line), severing late
+            // `held_pf_complete` and `response_valid` from `mark_current` -> `mark_pc`.
             if (mark_result_valid && !mark_target_stale && !redirect_valid) begin
                 for (int line = 0; line < LINES; line++) begin
                     block_current = mark_result.block_sel[line] &&
                         state_q.lines[line].id[5:0] == mark_result.block_id[5:0];
-                    if (fill_view.lines[line].valid && block_current) begin
+                    if (state_q.lines[line].valid && block_current) begin
                         mark_current = 1;
                         if (mark_result.has_block_marks) begin
-                            if (state_q.lines[line].valid) begin
-                                state_d.lines[line].marks           = line_marks_res[line];
-                                state_d.lines[line].mark_epoch      = line_epoch_res[line];
-                                state_d.lines[line].marks_self_only = line_self_only_res[line];
-                                state_d.lines[line].marks_from_zero = line_from_zero_res[line];
-                            end else begin
-                                updated_marks = '0;
-                                for (int byte_index = 0; byte_index < 16; byte_index++)
-                                    if (mark_result.block_mask[byte_index])
-                                        updated_marks[byte_index] = mark_result.marks[byte_index];
-                                state_d.lines[line].marks           = updated_marks;
-                                state_d.lines[line].mark_epoch      = mark_epoch;
-                                state_d.lines[line].marks_self_only = 1'b0;
-                                state_d.lines[line].marks_from_zero = mark_result.block_mask[0];
-                            end
+                            line_marks_any_d[line]              = 1'b1;
+                            state_d.lines[line].mark_epoch      = line_epoch_res[line];
+                            state_d.lines[line].marks_self_only = line_self_only_res[line];
+                            state_d.lines[line].marks_from_zero = line_from_zero_res[line];
                         end
                     end
                 end
-                // Advance only the cursor this pass started from. A pass
-                // spans several clocks, and the cursor can be moved under it
-                // by a redirect, a retry or the catch-up below; adding this
-                // pass's byte count to a cursor it never read would place it
-                // at an address no instruction begins at. The marks stay
-                // valid either way: they are addressed by half identity.
                 if (mark_current && !mark_result.target && state_q.mark_pc == mark_result.block_pc) begin
                     state_d.mark_pc = fetch_offset_mask(state_q.mark_pc + 32'(marked_bytes), code32);
                     mark_advance = 16'(marked_bytes);
                 end
-                // An arriving response supersedes an incomplete target scan.
                 if (mark_current && mark_result.target && mark_result.done &&
                         mark_result.target_epoch == state_q.target_epoch) begin
                     state_d.target_mark_attempted = 1;
                     if (mark_result.rescan) state_d.target_next_rescan = 0;
                 end
             end
-            // Spend one ILD turn on each version of the target bytes, even if
-            // its first instruction is incomplete. Otherwise a split target
-            // can starve sequential marking before ID reaches the branch.
-            // Whenever the speculative target switches within the same
-            // `state_q.mark_epoch`, demote any prior target-epoch (`+1`) lines
-            // to `marks_self_only` so the new target cannot glue onto stale
-            // continuation marks from the abandoned target.
-            if (prefetch_valid && !redirect_valid)
-                set_spec_target(state_d, prefetch_pc, 1'b0);
-            if (stage13_taken)
-                set_spec_target(state_d, stage13_target, 1'b1);
+            // Mux target PC before a single `set_spec_target` call (`stage13_taken` wins over `prefetch_valid`).
+            if (stage13_taken || (prefetch_valid && !redirect_valid))
+                set_spec_target(state_d, stage13_taken ? stage13_target : prefetch_pc, stage13_taken);
             if ((state_d.target_valid != state_q.target_valid) ||
                 (state_d.target_valid && state_d.target_pc != state_q.target_pc)) begin
                 state_d.target_epoch = state_q.target_epoch + 5'd1;
@@ -826,38 +811,17 @@ module isb
             end else if (held_pf_complete) begin
                 state_d.held = 0;
             end
-            // Capture before replacement, not after. A BTB result arrives two
-            // clocks behind its request, so its owning half already carries
-            // that identity in the registered state; matching after
-            // replacement only served to avoid writing into a half reassigned
-            // this clock, and replacement clears that half's prediction below
-            // regardless. Ordering it first means the match reads `fill_view`
-            // identities rather than post-replacement ones.
-            //
-            // That is a timing property. Replacement decisions read `wanted()`,
-            // hence `head_line`, `next_pc` and ID's advance - so matching
-            // post-replacement state put the IFBR cursor in front of this
-            // register's clock enable, which is where all thirty worst routed
-            // paths ended: cursor_q -> decode -> segment_unit -> prediction CE,
-            // 58 levels.
             if (btb_result_owner_q.valid && !redirect_valid && !predictor_clear) begin
                 for (int line = 0; line < LINES; line++)
                     if (state_d.lines[line].id == btb_result_owner_q.id &&
                             state_d.lines[line].base == btb_result_owner_q.physical &&
                             (state_d.lines[line].valid || state_d.lines[line].pending)) begin
-                        state_d.lines[line].prediction = merge_btb_result(state_d.lines[line].prediction, btb_result_q);
-                        if (btb_res_train_kill) state_d.lines[line].prediction.valid = 0;
-                        state_d.lines[line].prediction.rsb_spec_applied = spec_rsb_push || spec_rsb_pop;
+                        state_d.lines[line].prediction.valid = btb_res_train_kill ? 1'b0 : btb_result_q.valid;
                     end
             end
-            // Claim the replaced line with the new block on the same edge, so
-            // the rotator cannot serve the old block's bytes under the new
-            // address while the fill is in flight.
             if (candidate_valid) begin
                 assert (paging_enable || !is_device(candidate_address))
                 else $fatal(1, "Instruction fetch requires ordinary memory");
-                // Reuse precomputed `line_is_target[candidate_slot]` instead of cascading a
-                // 32-bit `base == target_line` CARRY8 comparator after late `candidate_slot` (Cone 6).
                 if (!selected.target && state_q.lines[candidate_slot].valid && line_is_target[candidate_slot])
                     state_d.target_deferred = 1;
                 state_d.held = 1;
@@ -867,37 +831,11 @@ module isb
                 state_d.lines[candidate_slot].pending = 1'b1;
                 state_d.lines[candidate_slot].base    = candidate_address;
                 state_d.lines[candidate_slot].id      = candidate_id;
+                line_marks_any_d[candidate_slot]      = 1'b0;
             end
-            // Match the fill by request identity rather than by slot index, so
-            // a redirect's half permutation cannot strand its response.
             if (response_valid) begin
                 state_d.outstanding = state_d.outstanding - 3'd1;
             end
-            // ID has accepted a completely marked window and advanced the
-            // stage-11 PC. Catch the independent ILD cursor up on the next
-            // edge, using only registered IFU state. A same-cycle path from
-            // ID's decoded successor through this comparison into mark_pc
-            // would cross the stage-14/11 boundary and lengthen the clock.
-            // The modulo comparison also handles the real-mode IP wrap;
-            // redirects below set both cursors exactly.
-            // Stage 14 may also retain code whose mark line was replaced
-            // after ILD moved beyond it. A registered, PC-qualified request
-            // makes stage 13 revisit the resident bytes without a
-            // decode-to-IFU combinational control path.
-            //
-            // Both cases resolve to the same cursor and the same comparison,
-            // so they share one subtraction. The retry only applies when its
-            // PC equals `next_pc`, and it only fires when the catch-up did
-            // not, which is exactly the opposite sign of the same difference;
-            // in that case `mark_retry_pc` is `next_pc`. Chaining a second
-            // 16-bit subtract and mux behind the first put two carry chains
-            // in series behind the ILD result.
-            //
-            // The difference is taken from registered cursors so only the
-            // small advance depends on this clock's ILD, instead of a 32-bit
-            // add feeding a 16-bit subtract. Never rewind a newer redirect.
-            // Catch-up stands still while a pass is in flight. Moving the
-            // cursor under one only discards that pass's advance.
             begin : catch_up_mark_pc
                 logic retry_rewind;
                 mark_dist32   = (next_pc - state_q.mark_pc) - {16'd0, mark_advance};
@@ -910,27 +848,29 @@ module isb
                 if ((!mark_busy && catch_up_ahead) || retry_rewind)
                     state_d.mark_pc = next_pc;
                 if (retry_rewind) begin
-                    // Re-marking from an earlier PC can re-segment a retained
-                    // successor block; bump mark_epoch and drop old line marks so
-                    // IFBR never glues newly marked bytes onto stale successor marks.
                     state_d.mark_epoch = state_q.mark_epoch + 2'd1;
+                    line_marks_any_d   = '0;
                     for (int line = 0; line < LINES; line++) begin
-                        state_d.lines[line].marks = '0;
                         state_d.lines[line].marks_self_only = 1'b0;
                         state_d.lines[line].marks_from_zero = 1'b0;
                     end
                 end
             end
-            // A half is replaced only when a fill needs it, so the block just
-            // left stays readable until sequential lookahead claims it. The
-            // rotator matches by address, so a stale half is never read. An
-            // backward branch beyond retained bytes refetches its target.
             if (state_d.epoch == 0 && state_d.outstanding == 0 && !state_d.held) state_d.epoch = 1;
         end
         if (redirect_valid) begin
             state_d = redirect_state_d;
-            // On a retaining redirect miss, claim `redir_alloc_slot` in place
-            // without permuting any retained lines across slots.
+            for (int line = 0; line < LINES; line++) begin
+                has_m = line_marks_any_q[line] || mark_write_line_c[line];
+                if (redir_is_head_c[line])
+                    line_marks_any_d[line] = redir_keep_marks_c && state_q.lines[line].valid && has_m;
+                else if (redir_is_next_c[line])
+                    line_marks_any_d[line] = redir_keep_next_marks_c && state_q.lines[line].valid && has_m;
+                else if (redir_is_victim_c[line])
+                    line_marks_any_d[line] = has_m;
+                else
+                    line_marks_any_d[line] = 1'b0;
+            end
             if (candidate_valid) begin
                 state_d.held = 1;
                 state_d.address = candidate_address;
@@ -941,23 +881,24 @@ module isb
                         state_d.lines[line].pending = 1;
                         state_d.lines[line].base = candidate_address;
                         state_d.lines[line].id = candidate_id;
+                        line_marks_any_d[line] = 1'b0;
                     end
                 end
             end
         end
-        // C7 §§7.3.1–7.3.3.2: resident ISB bytes still need current BTB
-        // lookup results; `line_pred_train_kill`, `btb_res_train_kill` and
-        // `stage12_pf_train_kill` already cleared `prediction.valid` on each
-        // source before `state_d` muxing.
         if (itlb_inv_valid)
             for (int line = 0; line < LINES; line++)
-                if (state_d.lines[line].valid && !state_d.lines[line].pending)
+                if (state_d.lines[line].valid && !state_d.lines[line].pending) begin
                     state_d.lines[line] = clear_line_ctrl(state_d.lines[line]);
-        // 13H: pre-register mark_pc linear & successor block addresses so ILD
-        // starts line-match directly from FFs without a 32-bit cs_base adder.
-        state_d.mark_raw_lin      = cs_base + fetch_offset_mask(state_d.mark_pc, code32);
-        state_d.mark_next_raw_lin = cs_base + fetch_offset_mask(
-            fetch_successor_block_pc(state_d.mark_pc, cs_base, code32), code32);
+                    line_marks_any_d[line] = 1'b0;
+                end
+        // 13H: compute `mark_raw_lin` and `mark_next_raw_lin` via 2 parallel adders
+        // (`fast_succ_linear`) instead of 3 serial adders (`fetch_successor_block_pc` + `cs_base`).
+        mark_off_m                = fetch_offset_mask(state_d.mark_pc, code32);
+        state_d.mark_raw_lin      = cs_base + mark_off_m;
+        mark_lin_p16              = eff_cs_base_p16 + mark_off_m;
+        state_d.mark_next_raw_lin = fast_succ_linear(state_d.mark_pc, cs_base, eff_cs_base_p16,
+                                                     state_d.mark_raw_lin, mark_lin_p16, code32);
     end
 
     // ---- Correction: redirect state and the ISB register ---------------------
@@ -1004,9 +945,8 @@ module isb
         end
 
         redirect_state_d.mark_pc = redirect_pc;
-        redirect_state_d.mark_raw_lin = cs_base + fetch_offset_mask(redirect_pc, code32);
-        redirect_state_d.mark_next_raw_lin = cs_base + fetch_offset_mask(
-            fetch_successor_block_pc(redirect_pc, cs_base, code32), code32);
+        redirect_state_d.mark_raw_lin = 32'd0;
+        redirect_state_d.mark_next_raw_lin = 32'd0;
         redirect_state_d.epoch = (state_q.epoch == EPOCH_LIMIT || state_q.epoch == 0) ? 0 : state_q.epoch + 1;
         redirect_state_d.target_valid = 0;
         redirect_state_d.target_epoch = state_q.target_epoch + 5'd1;
@@ -1051,10 +991,14 @@ module isb
         end
         redirect_state_d.mark_epoch = keep_marks ? retained_epoch : state_q.mark_epoch + 2'd1;
 
+        redir_is_head_c         = is_head;
+        redir_is_next_c         = is_next;
+        redir_is_victim_c       = is_victim;
+        redir_keep_marks_c      = keep_marks;
+        redir_keep_next_marks_c = 1'b0;
+
         for (int line = 0; line < LINES; line++) begin
             if (is_head[line]) begin
-                redirect_state_d.lines[line].marks =
-                    (keep_marks && state_q.lines[line].valid) ? line_marks_res[line] : '0;
                 redirect_state_d.lines[line].mark_epoch = line_epoch_res[line];
                 redirect_state_d.lines[line].marks_self_only =
                     (keep_marks && state_q.lines[line].valid) ? line_self_only_res[line] : 1'b0;
@@ -1064,28 +1008,20 @@ module isb
                 // (and invalidate on JEU/rsb_restore so BTB re-probes the restored RSB).
                 if (redirect_state_d.lines[line].valid &&
                     redirect_state_d.lines[line].prediction.valid &&
-                    redirect_state_d.lines[line].prediction.kind == 2'b01) begin
-                    if (return_pin_refresh) begin
-                        redirect_state_d.lines[line].prediction.taken = return_pin_valid;
-                        redirect_state_d.lines[line].prediction.target = return_pin_pc;
-                        redirect_state_d.lines[line].prediction.rsb_spec_applied = 1'b0;
-                    end else begin
-                        redirect_state_d.lines[line].prediction.valid = 1'b0;
-                    end
+                    line_pred_q[line].kind == 2'b01 && !return_pin_refresh) begin
+                    redirect_state_d.lines[line].prediction.valid = 1'b0;
                 end
             end else if (is_next[line]) begin
                 keep_next_marks = keep_marks && !head_self_only &&
                     !line_self_only_res[line] && line_from_zero_res[line] &&
                     (line_epoch_res[line] == retained_epoch);
-                redirect_state_d.lines[line].marks =
-                    (keep_next_marks && state_q.lines[line].valid) ? line_marks_res[line] : '0;
+                redir_keep_next_marks_c = keep_next_marks;
                 redirect_state_d.lines[line].mark_epoch = line_epoch_res[line];
                 redirect_state_d.lines[line].marks_self_only =
                     (keep_next_marks && state_q.lines[line].valid) ? line_self_only_res[line] : 1'b0;
                 redirect_state_d.lines[line].marks_from_zero =
                     (keep_next_marks && state_q.lines[line].valid) ? line_from_zero_res[line] : 1'b0;
             end else if (is_victim[line]) begin
-                redirect_state_d.lines[line].marks = line_marks_res[line];
                 redirect_state_d.lines[line].mark_epoch = line_epoch_res[line];
                 redirect_state_d.lines[line].marks_self_only = 1'b1;
                 redirect_state_d.lines[line].marks_from_zero = line_from_zero_res[line];
@@ -1102,7 +1038,7 @@ module isb
             redirect_state_d.epoch = 1;
     end
 
-    // 13: write-once CE-only line bytes/predecode capture (no reset/init/redirect mux).
+    // 13: CE-only line bytes, predecode, BTB payload, and ILD marks capture (no sync reset/init).
     always_ff @(posedge clk) begin : line_payload_regs
         for (int line = 0; line < LINES; line++) begin
             if (response_valid && state_q.lines[line].pending && line_is_resp_id[line]) begin
@@ -1112,6 +1048,37 @@ module isb
                          state_q.lines[line].pending && line_is_held_id[line]) begin
                 line_data_q[line] <= {16{8'hc3}};
                 line_pre_q[line]  <= '0;
+            end
+            if (mark_write_line_c[line]) begin
+                line_marks_q[line] <= line_marks_res[line];
+            end
+            if (!redirect_valid) begin
+                if (btb_result_owner_q.valid && !predictor_clear &&
+                        fill_view.lines[line].id == btb_result_owner_q.id &&
+                        fill_view.lines[line].base == btb_result_owner_q.physical &&
+                        (fill_view.lines[line].valid || fill_view.lines[line].pending)) begin
+                    btb_block_t old_p, merged_p;
+                    old_p = line_pred_q[line];
+                    old_p.valid = fill_view.lines[line].prediction.valid;
+                    if (held_pf_complete && state_q.lines[line].pending && line_is_held_id[line]) begin
+                        old_p = '{valid: !stage12_pf_train_kill,
+                                  linear_base: stage12_linear_q & 32'hffff_fff0,
+                                  default: '0};
+                    end
+                    merged_p = merge_btb_result(old_p, btb_result_q);
+                    merged_p.rsb_spec_applied = spec_rsb_push || spec_rsb_pop;
+                    line_pred_q[line] <= merged_p;
+                end else if (held_pf_complete && state_q.lines[line].pending && line_is_held_id[line]) begin
+                    line_pred_q[line] <= '{valid: !stage12_pf_train_kill,
+                                           linear_base: stage12_linear_q & 32'hffff_fff0,
+                                           default: '0};
+                end
+            end else if (redir_is_head_c[line] && redirect_state_d.lines[line].valid &&
+                         redirect_state_d.lines[line].prediction.valid &&
+                         line_pred_q[line].kind == 2'b01 && return_pin_refresh) begin
+                line_pred_q[line].taken            <= return_pin_valid;
+                line_pred_q[line].target           <= return_pin_pc;
+                line_pred_q[line].rsb_spec_applied <= 1'b0;
             end
         end
     end
@@ -1126,16 +1093,34 @@ module isb
             state_q.mark_next_raw_lin <= 32'hffff_0000;
             state_q.mark_epoch <= 1;
             state_q.epoch <= 1;
+            line_marks_any_q <= '0;
         end else if (init_valid) begin
+            logic [31:0] init_off_m, init_lin, init_lin_p16;
+            init_off_m   = fetch_offset_mask(init_ip, code32);
+            init_lin     = cs_base + init_off_m;
+            init_lin_p16 = eff_cs_base_p16 + init_off_m;
             state_q <= '{default: '0};
             state_q.mark_pc <= init_ip;
-            state_q.mark_raw_lin <= cs_base + fetch_offset_mask(init_ip, code32);
-            state_q.mark_next_raw_lin <= cs_base + fetch_offset_mask(
-                fetch_successor_block_pc(init_ip, cs_base, code32), code32);
+            state_q.mark_raw_lin <= init_lin;
+            state_q.mark_next_raw_lin <= fast_succ_linear(init_ip, cs_base, eff_cs_base_p16,
+                                                          init_lin, init_lin_p16, code32);
             state_q.mark_epoch <= 1;
             state_q.epoch <= 1;
-        end else state_q <= state_d;
+            line_marks_any_q <= '0;
+        end else begin
+            state_q <= state_d;
+            line_marks_any_q <= line_marks_any_d;
+        end
         if (reset_n && !init_valid) begin
+`ifndef SYNTHESIS
+            if (mark_result_valid && !mark_target_stale && !redirect_valid) begin
+                for (int line = 0; line < LINES; line++)
+                    assert (!(fill_view.lines[line].valid && !state_q.lines[line].valid &&
+                              mark_result.block_sel[line] &&
+                              state_q.lines[line].id[5:0] == mark_result.block_id[5:0]))
+                        else $fatal(1, "ISB mark_result matched a newly filled non-resident line");
+            end
+`endif
             assert (!(response_valid && state_q.outstanding == 3'd0 && !(request_valid && request_ready)))
             else $fatal(1, "Unowned instruction response");
             for (int i = 0; i < HALVES; i++)

@@ -21,7 +21,7 @@ module instruction_rotator
     input  logic [SLOTS-1:0]                      buffer_valid,
     input  logic [31:0]                           buffer_address[SLOTS],
     input  logic [16 * BYTE_BITS - 1:0]           buffer_data[SLOTS],
-    input  logic [4:0]                            buffer_count[SLOTS] = '{default: 5'd16},
+    input  logic [4:0]                            buffer_count[SLOTS],
     input  logic [3:0]                            pre_shift_amt = 4'd0,
     input  logic                                  pre_wrap16 = 1'b0,
     input  logic                                  pre_low_carry = 1'b0,

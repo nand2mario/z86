@@ -63,8 +63,10 @@ module ieu
     // Writeback (81/82): candidates offered, grants received.
     input  logic [WB_SOURCES-1:0]     wb_grants,
     output writeback_t                integer_candidate,
+    output writeback_t                integer_bypass_candidate,
     output logic                      integer_supported,
     output writeback_t                integer1_candidate,
+    output writeback_t                integer1_bypass_candidate,
     output logic                      integer1_supported,
     output writeback_t                md_candidate,
 
@@ -237,7 +239,7 @@ module ieu
         ((execution_payload[PORT_P0].b[31:0] != 32'd0 ?
           execution_payload[PORT_P0].b[8:0] : execution_payload[PORT_P0].a[8:0]) == 9'h0cc);
 
-    writeback_t int0_candidate, fp_candidate;
+    writeback_t int0_candidate, int0_bypass_candidate, fp_candidate;
     logic int0_supported, fp_supported;
 
     execute_integer #(.PORT1_ALU(1'b0)) integer_unit (
@@ -261,8 +263,9 @@ module ieu
         .tentative_vm           (tentative_vm_q),
         .segment_cpl            (effective_cpl),
         .segments,
-        .candidate (int0_candidate),
-        .supported (int0_supported)
+        .candidate        (int0_candidate),
+        .bypass_candidate (int0_bypass_candidate),
+        .supported        (int0_supported)
     );
     execute_fp #(.ENABLE_LEGACY_619(ENABLE_LEGACY_619)) fp_unit (
         .payload   (execution_payload[PORT_P0]),
@@ -274,6 +277,8 @@ module ieu
     );
     assign integer_candidate = (execution_payload[PORT_P0].u.kind == U_FP) ?
         fp_candidate : int0_candidate;
+    assign integer_bypass_candidate = (execution_payload[PORT_P0].u.kind == U_FP) ?
+        fp_candidate : int0_bypass_candidate;
     assign integer_supported = (execution_payload[PORT_P0].u.kind == U_FP) ?
         fp_supported : int0_supported;
     generate
@@ -299,12 +304,14 @@ module ieu
                 .tentative_vm           (tentative_vm_q),
                 .segment_cpl            (effective_cpl),
                 .segments,
-                .candidate (integer1_candidate),
-                .supported (integer1_supported)
+                .candidate        (integer1_candidate),
+                .bypass_candidate (integer1_bypass_candidate),
+                .supported        (integer1_supported)
             );
         end else begin : no_int1_unit
-            assign integer1_candidate = '0;
-            assign integer1_supported = 1'b0;
+            assign integer1_candidate        = '0;
+            assign integer1_bypass_candidate = '0;
+            assign integer1_supported        = 1'b0;
         end
     endgenerate
     // 33: local fault-free predicates for control-register commands and SIGEVENT(#204),

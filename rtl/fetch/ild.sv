@@ -93,12 +93,14 @@ module ild
             if (select[line]) id_of |= lines[line].id;
     endfunction
 
+    // 13H/13L: 6-bit monotonic line-ID suffix suffices across <=4 resident ISB halves
+    // (same invariant checked in isb.sv), avoiding a 32-bit equality tree on capture/handoff.
     function automatic logic still_holds(input fetch_line_t [LINES-1:0] lines,
                                         input logic [LINES-1:0] select,
                                         input logic [31:0] identity);
         still_holds = 0;
         for (int line = 0; line < LINES; line++)
-            if (select[line] && lines[line].valid && eq32_no_carry(lines[line].id, identity))
+            if (select[line] && lines[line].valid && (lines[line].id[5:0] == identity[5:0]))
                 still_holds = 1;
     endfunction
 
@@ -146,7 +148,8 @@ module ild
     logic [LINES-1:0] mark_block_sel, mark_carry_sel, res_block_sel, res_carry_sel;
     logic [3:0] mark_start_off, res_start_off, seq_start_off;
     logic target_start_marked, target_next_safe;
-    logic target_ready, choose_target, capture;
+    logic target_ready, choose_target;
+    (* max_fanout = 32 *) logic capture;
     logic owner_live, next_live, scan_valid, terminal, finish, handoff, handoff_slot, target_handoff_slot;
     logic [31:0] following_pc, handoff_pc, handoff_next_base;
     instruction_byte_mark_t [15:0] raw_block_marks, block_marks;
@@ -281,7 +284,7 @@ module ild
             for (int line = 0; line < LINES; line++)
                 if (target_sel[line]) begin
                     if (result_q.valid && result_q.block_sel[line] &&
-                            byte_view.lines[line].id == result_q.block_id) begin
+                            byte_view.lines[line].id[5:0] == result_q.block_id[5:0]) begin
                         if (result_q.block_mask[target_linear[3:0]] &&
                                 result_q.marks[target_linear[3:0]].start)
                             target_start_marked = 1;
@@ -393,6 +396,20 @@ module ild
             assert (handoff_pc_q == fetch_offset_mask(scan_base_pc_q + 32'd16, code32) &&
                     handoff_raw_lin_q == raw_linear_of(successor_block_pc(fetch_offset_mask(scan_base_pc_q + 32'd16, code32), cs_base, code32), cs_base, code32))
                 else $fatal(1, "Pre-registered handoff_raw_lin_q diverged from scan_base_pc_q");
+        end
+        for (int line = 0; line < LINES; line++) begin
+            if (result_q.valid && result_q.block_sel[line] && state_view.lines[line].valid)
+                assert ((state_view.lines[line].id[5:0] == result_q.block_id[5:0]) ===
+                        (state_view.lines[line].id == result_q.block_id))
+                    else $fatal(1, "ild 6-bit result_q.block_id alias");
+            if (owner_q.valid && owner_q.block_sel[line] && state_view.lines[line].valid)
+                assert ((state_view.lines[line].id[5:0] == owner_q.block_id[5:0]) ===
+                        (state_view.lines[line].id == owner_q.block_id))
+                    else $fatal(1, "ild 6-bit owner_q.block_id alias");
+            if (owner_q.valid && owner_q.carry_sel[line] && state_view.lines[line].valid)
+                assert ((state_view.lines[line].id[5:0] == owner_q.carry_id[5:0]) ===
+                        (state_view.lines[line].id == owner_q.carry_id))
+                    else $fatal(1, "ild 6-bit owner_q.carry_id alias");
         end
     end
 `endif

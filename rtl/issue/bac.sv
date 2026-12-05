@@ -83,9 +83,11 @@ module bac
     output logic [31:0] fetch_redirect_pc
 );
     localparam int RSB_DEPTH = 16;
-    logic [31:0] return_addresses[RSB_DEPTH];
+    (* ram_style = "distributed" *) logic [31:0] return_addresses[RSB_DEPTH];
     logic [31:0] arch_top_q;
     logic [3:0] rsb_sp;
+    logic [3:0] arch_pin_rd_idx, arch_top_rd_idx;
+    logic [31:0] arch_pin_rd_data, arch_top_rd_data;
     logic valid16_q, valid17_q, secondary16_q, secondary17_q;
     logic holds16_q, holds17_q;
     logic early_suppressed16_q, early_suppressed17_q;
@@ -142,15 +144,21 @@ module bac
     assign rsb_sp_16 = push17 ? rsb_sp + 4'd1 : pop17 ? rsb_sp - 4'd1 : rsb_sp;
     assign push17_data = request17_q.operand32 ? fallthrough17_q : {16'd0, fallthrough17_q[15:0]};
     assign arch_return_valid = rsb_used_16 != 0;
-    assign arch_return_pc = push17 ? push17_data : return_addresses[rsb_sp_16 - 4'd1];
     // 17: sever late `stream_clear` (retirement_redirect) from `return_pin_{valid,pc}` -> IFU -> ID:
     // on a retirement redirect, IFU ignores `return_pin_refresh` and clears ID synchronously.
     assign push17_pin = valid17_q && !cancel_nostream && request17_q.near_call && rsb_used != 5'(RSB_DEPTH);
     assign pop17_pin  = valid17_q && !cancel_nostream && request17_q.near_ret && return_valid17_q;
     assign rsb_used_16_pin = push17_pin ? rsb_used + 5'd1 : pop17_pin ? rsb_used - 5'd1 : rsb_used;
     assign rsb_sp_16_pin   = push17_pin ? rsb_sp + 4'd1   : pop17_pin ? rsb_sp - 4'd1   : rsb_sp;
+    assign arch_pin_rd_idx = rsb_sp_16_pin - 4'd1;
+    assign arch_pin_rd_data = return_addresses[arch_pin_rd_idx];
+    assign arch_top_rd_idx = rsb_restore ? (rsb_restore_used[3:0] - 4'd1) : (rsb_sp - 4'd2);
+    assign arch_top_rd_data = return_addresses[arch_top_rd_idx];
     assign arch_return_valid_pin = rsb_used_16_pin != 0;
-    assign arch_return_pc_pin    = push17_pin ? push17_data : return_addresses[rsb_sp_16_pin - 4'd1];
+    assign arch_return_pc_pin    = push17_pin ? push17_data : arch_pin_rd_data;
+    // When !cancel (e.g., correction17 without reset/clear/stream_clear/rsb_restore),
+    // push17_pin/pop17_pin match push17/pop17 so arch_return_pc shares the same read port.
+    assign arch_return_pc        = arch_return_pc_pin;
 
     // Speculative BTB RSB output (US5721855 Fig. 11b): updated in stage 13/14 on
     // stream BTB CALL/RET hits and in stage 15 on target-line early CALL/RET,
@@ -322,7 +330,7 @@ module bac
         end else if (rsb_restore) begin
             rsb_used <= rsb_restore_used;
             rsb_sp <= rsb_restore_used[3:0];
-            arch_top_q <= return_addresses[rsb_restore_used[3:0] - 4'd1];
+            arch_top_q <= arch_top_rd_data;
         end else if (push17) begin
             rsb_sp <= rsb_sp + 4'd1;
             rsb_used <= rsb_used + 5'd1;
@@ -330,27 +338,42 @@ module bac
         end else if (pop17) begin
             rsb_sp <= rsb_sp - 4'd1;
             rsb_used <= rsb_used - 5'd1;
-            arch_top_q <= return_addresses[rsb_sp - 4'd2];
+            arch_top_q <= arch_top_rd_data;
         end
     end
-    // 17: decode-order RSB address array write.
+    // 17: decode-order RSB distributed LUTRAM write (1W).
     always_ff @(posedge clk) begin
         if (push17) return_addresses[rsb_sp] <= push17_data;
     end
 
-    // 13/14/15/17: speculative BTB RSB pointer, stack, and top-of-stack cache maintenance.
+    // 13/14/15/17: speculative BTB RSB pointer, overlay LUTRAM stack, and top-of-stack cache.
+    // On rsb_restore/stream_clear/correction17, clearing 16-bit spec_dirty_q O(1)-resyncs
+    // spec_addresses to return_addresses without a 16x32b parallel FF copy mux.
     generate
         if (BAC_SPEC_RSB_EN) begin : gen_spec_rsb
-            logic [31:0] spec_addresses[RSB_DEPTH];
+            (* ram_style = "distributed" *) logic [31:0] spec_addresses[RSB_DEPTH];
+            logic [RSB_DEPTH-1:0] spec_dirty_q;
             logic [31:0] spec_top_q;
             logic [3:0]  spec_sp_q;
             logic [4:0]  spec_used_q;
+            logic [3:0]  spec_pop_idx;
+            logic [31:0] spec_pop_arch_data, spec_pop_spec_data, spec_pop_data;
+            logic        spec_do_btb_push, spec_we;
+            logic [31:0] spec_wdata;
 
             wire spec_primary_ok = USE_FAST_SPEC_RSB ? primary.fast_spec_valid : (primary_valid && early(primary));
             assign id_spec_push = !cancel && !correction17 && spec_primary_ok &&
                 !primary.rsb_spec_applied && primary.near_call && spec_used_q != 5'(RSB_DEPTH);
             assign id_spec_pop = !cancel && !correction17 && spec_primary_ok &&
                 !primary.rsb_spec_applied && primary.near_ret && spec_used_q != 5'd0;
+            assign spec_do_btb_push = !cancel && !correction17 && !id_spec_push && !id_spec_pop &&
+                !early_valid_q && spec_rsb_push && (spec_used_q != 5'(RSB_DEPTH));
+            assign spec_we    = id_spec_push || spec_do_btb_push;
+            assign spec_wdata = id_spec_push ? id_spec_return_pc : spec_rsb_return_pc;
+            assign spec_pop_idx       = spec_sp_q - 4'd2;
+            assign spec_pop_arch_data = return_addresses[spec_pop_idx];
+            assign spec_pop_spec_data = spec_addresses[spec_pop_idx];
+            assign spec_pop_data      = spec_dirty_q[spec_pop_idx] ? spec_pop_spec_data : spec_pop_arch_data;
 `ifndef SYNTHESIS
             always_ff @(posedge clk) if (USE_FAST_SPEC_RSB && !cancel && !correction17) begin
                 logic ref_push, ref_pop;
@@ -366,62 +389,97 @@ module bac
             assign spec_return_pin_valid = (spec_used_q != 5'd0);
             assign spec_return_pin_pc = spec_top_q;
 
+            // 13/14/15: speculative RSB distributed LUTRAM write (1W1R).
+            always_ff @(posedge clk) begin
+                if (spec_we) spec_addresses[spec_sp_q] <= spec_wdata;
+            end
+
+            // 13/14/15/17: speculative RSB pointer, dirty overlay bitmap, and top cache.
             always_ff @(posedge clk) begin
                 if (!reset_n || (clear && !rsb_restore)) begin
                     spec_sp_q <= 0;
                     spec_used_q <= 0;
                     spec_top_q <= 32'd0;
+                    spec_dirty_q <= '0;
                 end else if (rsb_restore) begin
                     spec_used_q <= rsb_restore_used;
                     spec_sp_q <= rsb_restore_used[3:0];
-                    spec_top_q <= return_addresses[rsb_restore_used[3:0] - 4'd1];
-                    for (int i = 0; i < RSB_DEPTH; i++) spec_addresses[i] <= return_addresses[i];
+                    spec_top_q <= arch_top_rd_data;
+                    spec_dirty_q <= '0;
                 end else if (stream_clear) begin
                     spec_used_q <= rsb_used;
                     spec_sp_q <= rsb_sp;
-                    spec_top_q <= return_addresses[rsb_sp - 4'd1];
-                    for (int i = 0; i < RSB_DEPTH; i++) spec_addresses[i] <= return_addresses[i];
+                    spec_top_q <= arch_top_q;
+                    spec_dirty_q <= '0;
                 end else if (correction17) begin
                     spec_used_q <= rsb_used_16;
                     spec_sp_q <= rsb_sp_16;
                     spec_top_q <= arch_return_pc;
-                    for (int i = 0; i < RSB_DEPTH; i++)
-                        spec_addresses[i] <= (push17 && rsb_sp == 4'(i)) ? push17_data : return_addresses[i];
+                    spec_dirty_q <= '0;
                 end else if (id_spec_push) begin
-                    spec_addresses[spec_sp_q] <= id_spec_return_pc;
+                    spec_dirty_q[spec_sp_q] <= 1'b1;
                     spec_sp_q <= spec_sp_q + 4'd1;
                     spec_used_q <= spec_used_q + 5'd1;
                     spec_top_q <= id_spec_return_pc;
                 end else if (id_spec_pop) begin
                     spec_sp_q <= spec_sp_q - 4'd1;
                     spec_used_q <= spec_used_q - 5'd1;
-                    spec_top_q <= spec_addresses[spec_sp_q - 4'd2];
+                    spec_top_q <= spec_pop_data;
                 end else if (!early_valid_q && spec_rsb_push && spec_used_q != 5'(RSB_DEPTH)) begin
-                    spec_addresses[spec_sp_q] <= spec_rsb_return_pc;
+                    spec_dirty_q[spec_sp_q] <= 1'b1;
                     spec_sp_q <= spec_sp_q + 4'd1;
                     spec_used_q <= spec_used_q + 5'd1;
                     spec_top_q <= spec_rsb_return_pc;
                 end else if (!early_valid_q && spec_rsb_pop && spec_used_q != 5'd0) begin
                     spec_sp_q <= spec_sp_q - 4'd1;
                     spec_used_q <= spec_used_q - 5'd1;
-                    spec_top_q <= spec_addresses[spec_sp_q - 4'd2];
+                    spec_top_q <= spec_pop_data;
                 end
             end
 `ifndef SYNTHESIS
             logic [RSB_DEPTH-1:0] spec_written;
+            logic [31:0] ref_spec_addresses[RSB_DEPTH];
+            logic [31:0] ref_spec_top_q;
             always_ff @(posedge clk) begin
                 if (!reset_n || (clear && !rsb_restore)) begin
                     spec_written <= '0;
+                    ref_spec_top_q <= 32'd0;
                 end else begin
-                    if (rsb_restore || stream_clear) spec_written <= rsb_written;
-                    else if (correction17) spec_written <= rsb_written | (push17 ? (RSB_DEPTH'(1) << rsb_sp) : '0);
-                    else if (id_spec_push || (!early_valid_q && spec_rsb_push && spec_used_q != 5'(RSB_DEPTH)))
+                    if (rsb_restore) begin
+                        spec_written <= rsb_written;
+                        ref_spec_top_q <= return_addresses[rsb_restore_used[3:0] - 4'd1];
+                        for (int i = 0; i < RSB_DEPTH; i++) ref_spec_addresses[i] <= return_addresses[i];
+                    end else if (stream_clear) begin
+                        spec_written <= rsb_written;
+                        ref_spec_top_q <= return_addresses[rsb_sp - 4'd1];
+                        for (int i = 0; i < RSB_DEPTH; i++) ref_spec_addresses[i] <= return_addresses[i];
+                    end else if (correction17) begin
+                        spec_written <= rsb_written | (push17 ? (RSB_DEPTH'(1) << rsb_sp) : '0);
+                        ref_spec_top_q <= push17 ? push17_data : return_addresses[rsb_sp_16 - 4'd1];
+                        for (int i = 0; i < RSB_DEPTH; i++)
+                            ref_spec_addresses[i] <= (push17 && rsb_sp == 4'(i)) ? push17_data : return_addresses[i];
+                    end else if (id_spec_push) begin
                         spec_written[spec_sp_q] <= 1;
+                        ref_spec_addresses[spec_sp_q] <= id_spec_return_pc;
+                        ref_spec_top_q <= id_spec_return_pc;
+                    end else if (id_spec_pop) begin
+                        ref_spec_top_q <= ref_spec_addresses[spec_sp_q - 4'd2];
+                    end else if (!early_valid_q && spec_rsb_push && spec_used_q != 5'(RSB_DEPTH)) begin
+                        spec_written[spec_sp_q] <= 1;
+                        ref_spec_addresses[spec_sp_q] <= spec_rsb_return_pc;
+                        ref_spec_top_q <= spec_rsb_return_pc;
+                    end else if (!early_valid_q && spec_rsb_pop && spec_used_q != 5'd0) begin
+                        ref_spec_top_q <= ref_spec_addresses[spec_sp_q - 4'd2];
+                    end
                 end
                 if (!cancel && !correction17 && spec_used_q != 5'd0) begin
                     assert (spec_written[spec_sp_q - 4'd1]) else $fatal(1, "BAC read unwritten spec RSB row");
-                    assert (spec_top_q == spec_addresses[spec_sp_q - 4'd1])
-                        else $fatal(1, "BAC spec_top_q diverged from spec_addresses[spec_sp_q - 1]");
+                    assert (spec_top_q == ref_spec_top_q)
+                        else $fatal(1, "BAC LUTRAM spec_top_q=%h diverged from ref_spec_top_q=%h",
+                                    spec_top_q, ref_spec_top_q);
+                    assert (spec_top_q == (spec_dirty_q[spec_sp_q - 4'd1] ?
+                                           spec_addresses[spec_sp_q - 4'd1] : return_addresses[spec_sp_q - 4'd1]))
+                        else $fatal(1, "BAC spec_top_q diverged from spec/arch overlay at spec_sp_q - 1");
                 end
                 if (!cancel)
                     assert (spec_sp_q == spec_used_q[3:0]) else $fatal(1, "BAC spec RSB pointer drift");

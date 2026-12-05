@@ -66,7 +66,9 @@ module execute_address
     logic        wp_mem_en_q, wp_is_write_q, wp_io_en_q;
     (* extract_reset = "no" *) logic [31:0] wp_addr_q;
     logic        fp_dp_we_q, fp_dp_is_sta_q, fp_dp_sub8_q;
-    (* extract_reset = "no" *) uop_tag_t    fp_dp_tag_q;
+    // Keep fp_dp_tag_q unmerged from high-fanout payload.tag so x87 FDP capture
+    // never inherits MOB/LB tag-compare routing fanout.
+    (* extract_reset = "no", equivalent_register_removal = "no" *) uop_tag_t    fp_dp_tag_q;
     (* extract_reset = "no" *) logic [31:0] fp_dp_raw_off_q, fp_dp_raw_lin_q;
     (* extract_reset = "no" *) logic [15:0] fp_dp_sel_q;
     logic payload_valid;
@@ -415,12 +417,13 @@ module execute_address
                                         (physical[31:16] == 16'h000b || physical[31:16] == 16'h000f);
                             dev_cross = 1'b0;
                             if (ENABLE_DEVICE_MMIO) begin
-                                automatic logic [31:0] last_linear;
-                                last_linear = linear + {28'd0, ext_m1};
-                                following = a20(last_linear, a20_enable);
+                                // All MMIO/VGA apertures are >= 64 KiB aligned (`device_mmio_mask[15:0] == 0`),
+                                // so byte (checked_extent-1) can only cross into/out of a device region on `cross64k`,
+                                // shrinking the post-`linear` 32-bit adder to a 16-bit upper-half increment.
+                                following = a20({linear[31:16] + 16'd1, 16'd0}, a20_enable);
                                 follow_attr = classify_paddr(following, 1'b0, paddr_cfg);
                                 following_device = follow_attr.mmio_strict;
-                                dev_cross = (next_payload.device != following_device);
+                                dev_cross = cross64k && (next_payload.device != following_device);
                             end
                             if (post_fault == FAULT_NONE && (dev_cross || uma_cross))
                                 post_fault = FAULT_UNSUPPORTED;
@@ -458,7 +461,9 @@ module execute_address
                 end
             end
         end
-        next_payload.next_qword = next_payload.address[31:3] + 29'd1;
+        // Stage 41 (`mob_xlate_port`) computes `req_address[31:3] + 1` directly from
+        // registered `payload.address`, keeping a 29-bit CARRY8 off Stage-33 AGU.
+        next_payload.next_qword = 29'd0;
 
         // 33: pre-decode DR0..DR3 watchpoint eligibility & base address (linear or I/O port);
         // the 4x 32-bit aligned-interval comparators run in Stage 41 from registered FFs,
@@ -577,6 +582,23 @@ module execute_address
                              (physical[31:16] == 16'h000b || physical[31:16] == 16'h000f);
             assert (fast_uma_cross == ref_uma_cross)
                 else $fatal(1, "AGU carry-free uma_cross diverged from 32-bit last_linear check");
+            if (ENABLE_DEVICE_MMIO) begin
+                automatic logic ref_dev_cross, fast_dev_cross;
+                automatic paddr_cfg_t sim_cfg;
+                sim_cfg = '{protect_uma: protect_uma, enable_device_mmio: ENABLE_DEVICE_MMIO,
+                            device_mmio_enable: device_mmio_enable, device_mmio_base: device_mmio_base,
+                            device_mmio_mask: device_mmio_mask, cacheable_limit: CACHEABLE_LIMIT,
+                            low_1mb_uc_mask: 16'd0};
+                assert (!device_mmio_enable || device_mmio_mask[15:0] == 16'd0)
+                    else $fatal(1, "AGU device_mmio_mask must be >=64 KiB aligned: %h", device_mmio_mask);
+                ref_dev_cross  = classify_paddr(physical, 1'b0, sim_cfg).mmio_strict !=
+                                 classify_paddr(ref_last_phys, 1'b0, sim_cfg).mmio_strict;
+                fast_dev_cross = fast_cross64k &&
+                                 (classify_paddr(physical, 1'b0, sim_cfg).mmio_strict !=
+                                  classify_paddr(a20({linear[31:16] + 16'd1, 16'd0}, a20_enable), 1'b0, sim_cfg).mmio_strict);
+                assert (fast_dev_cross == ref_dev_cross)
+                    else $fatal(1, "AGU 64KiB dev_cross diverged from 32-bit last_linear check");
+            end
         end
     end
 `endif

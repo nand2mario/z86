@@ -13,7 +13,8 @@ module tlb_array
     import z86_pkg::*;
 #(
     parameter int PORTS        = 1,
-    parameter bit USE_INV_PAGE = 1'b1
+    parameter bit USE_INV_PAGE = 1'b1,
+    parameter bit HAS_WD       = 1'b1
 ) (
     input  logic        clk,
     input  logic        reset_n,
@@ -270,8 +271,8 @@ module tlb_array
             resp_found[p] = hit_4k || hit_4m;
             resp_pfn[p]   = hit_4m ? pfn_4m : hit_4k ? pfn_4k : req_linear[p][31:12];
             resp_u[p]     = hit_4m ? u_4m   : u_4k;
-            resp_w[p]     = hit_4m ? w_4m   : w_4k;
-            resp_d[p]     = hit_4m ? d_4m   : d_4k;
+            resp_w[p]     = HAS_WD ? (hit_4m ? w_4m : w_4k) : 1'b0;
+            resp_d[p]     = HAS_WD ? (hit_4m ? d_4m : d_4k) : 1'b0;
             resp_pcd[p]   = hit_4m ? pcd_4m : hit_4k ? pcd_4k : 1'b0;
             resp_pwt[p]   = hit_4m ? pwt_4m : hit_4k ? pwt_4k : 1'b0;
         end

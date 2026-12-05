@@ -165,11 +165,46 @@ module id_input_buffer
             else assign last_complete[byte_index] = input_last_fast[byte_index] && !(|input_last_fast[QHI:byte_index + 1]) && !(|any_last_quad[3:Q + 1]);
         end
     end
-    // 14L: precompute per-byte length, opcode position, and single-prefix metadata
-    // at window capture (and successor STARTs when DECODE_WIDTH > 1) so Stage-15
-    // steering stays off the critical `cursor_q -> full_decoder -> grabbed_valid_q/CE` path.
+    // 14L: 4-stage backward Kogge-Stone suffix-nearest-one mux tree (replaces 48x 16-bit
+    // CARRY8 priority encoders with zero carry chains and O(log 16) = 4 LUT levels).
+    function automatic void ks_suffix_nearest16(
+        input  logic [15:0] mask,
+        output logic [15:0] valid,
+        output logic [3:0]  pos[16]
+    );
+        logic [15:0] v0, v1, v2, v3, v4;
+        logic [3:0]  p0[16], p1[16], p2[16], p3[16], p4[16];
+        for (int i = 0; i < 16; i++) begin
+            v0[i] = mask[i];
+            p0[i] = 4'(i);
+        end
+        for (int i = 0; i < 16; i++) begin
+            v1[i] = v0[i] | ((i < 15) ? v0[i + 1] : 1'b0);
+            p1[i] = v0[i] ? p0[i] : ((i < 15) ? p0[i + 1] : 4'd0);
+        end
+        for (int i = 0; i < 16; i++) begin
+            v2[i] = v1[i] | ((i < 14) ? v1[i + 2] : 1'b0);
+            p2[i] = v1[i] ? p1[i] : ((i < 14) ? p1[i + 2] : 4'd0);
+        end
+        for (int i = 0; i < 16; i++) begin
+            v3[i] = v2[i] | ((i < 12) ? v2[i + 4] : 1'b0);
+            p3[i] = v2[i] ? p2[i] : ((i < 12) ? p2[i + 4] : 4'd0);
+        end
+        for (int i = 0; i < 16; i++) begin
+            v4[i] = v3[i] | ((i < 8)  ? v3[i + 8] : 1'b0);
+            p4[i] = v3[i] ? p3[i] : ((i < 8)  ? p3[i + 8] : 4'd0);
+        end
+        valid = v4;
+        pos   = p4;
+    endfunction
+
+    // 14L: precompute per-byte length, opcode position, pre-sliced opcode bytes, and single-prefix
+    // metadata at window capture via 3 Kogge-Stone trees (0 CARRY8s) so Stage-15 steering stays
+    // off the critical `cursor_q -> full_decoder -> grabbed_valid_q/CE` path.
     always_comb begin : precompute_steer_tables
         logic [15:0] f_in_cnt, f_starts, f_opcodes, raw_pos_esc, raw_pos_modrm;
+        logic [15:0] ks_st_v, ks_last_v, ks_opc_v;
+        logic [3:0]  ks_st_p[16], ks_last_p[16], ks_opc_p[16];
         for (int j = 0; j < 16; j++) begin
             logic [7:0] jb0, jb1;
             jb0 = fetch_window.bytes[j * 8 +: 8];
@@ -180,31 +215,22 @@ module id_input_buffer
             f_starts[j]  = f_in_range[j] && fetch_window.marks[j].start;
             f_opcodes[j] = f_in_range[j] && fetch_window.marks[j].opcode;
         end
+        ks_suffix_nearest16(f_starts,   ks_st_v,   ks_st_p);
+        ks_suffix_nearest16(input_last, ks_last_v, ks_last_p);
+        ks_suffix_nearest16(f_opcodes,  ks_opc_v,  ks_opc_p);
         for (int i = 0; i < 16; i++) begin
-            logic [15:0] m1, lsb1, m_last, lsb_last, m_opc, lsb_opc;
             logic [4:0]  ns1_pos, raw_len;
             logic [3:0]  last_pos, opc_pos;
-            m1       = (i == 15) ? 16'd0 : (f_starts & (~16'd0 << (i + 1)));
-            lsb1     = m1 & (~m1 + 16'd1);
-            m_last   = input_last & (~16'd0 << i);
-            lsb_last = m_last & (~m_last + 16'd1);
-            m_opc    = f_opcodes & (~16'd0 << i);
-            lsb_opc  = m_opc & (~m_opc + 16'd1);
-            ns1_pos  = (|m1) ? 5'd0 : 5'd16;
-            last_pos = 4'd0;
-            opc_pos  = 4'd0;
-            for (int j = 0; j < 16; j++) begin
-                if (lsb1[j])     ns1_pos  |= 5'(j);
-                if (lsb_last[j]) last_pos |= 4'(j);
-                if (lsb_opc[j])  opc_pos  |= 4'(j);
-            end
+            ns1_pos  = (i < 15 && ks_st_v[i + 1]) ? {1'b0, ks_st_p[i + 1]} : 5'd16;
+            last_pos = ks_last_v[i] ? ks_last_p[i] : 4'd0;
+            opc_pos  = ks_opc_v[i]  ? ks_opc_p[i]  : 4'd0;
             raw_len              = ({1'b0, last_pos} - 5'(i)) + 5'd1;
             f_next_start[i]      = (DECODE_WIDTH >= 2) ? ns1_pos : 5'd16;
             f_byte_len[i]        = raw_len[3:0];
-            f_byte_len_ok[i]     = f_in_cnt[i] && fetch_window.marks[i].start && (|m_last) && (raw_len <= 5'd15);
-            f_byte_opc_valid[i]  = |m_opc;
+            f_byte_len_ok[i]     = f_in_cnt[i] && fetch_window.marks[i].start && ks_last_v[i] && (raw_len <= 5'd15);
+            f_byte_opc_valid[i]  = ks_opc_v[i];
             f_byte_opc_abs[i]    = opc_pos;
-            f_byte_opc_off[i]    = (|m_opc) ? 4'({1'b0, opc_pos} - 5'(i)) : 4'd0;
+            f_byte_opc_off[i]    = ks_opc_v[i] ? 4'({1'b0, opc_pos} - 5'(i)) : 4'd0;
             f_byte_escaped[i]    = FAST_MODRM_HINTS && (fetch_window.marks[i].opcode ? raw_pos_esc[i]   : raw_pos_esc[(i + 1) & 15]);
             f_byte_has_modrm[i]  = FAST_MODRM_HINTS && (fetch_window.marks[i].opcode ? raw_pos_modrm[i] : raw_pos_modrm[(i + 1) & 15]);
             f_byte_single_pfx[i] = (i < 15) && f_in_range[i] && !fetch_window.marks[i].opcode &&
@@ -212,9 +238,9 @@ module id_input_buffer
         end
     end
 
-    // 15: compute D2 start directly from registered `next_start_q[offsets[1]]` (cuts Stage-14L
-    // serial LSB-isolation chain on Path #5), and slice 4 opcode/ModRM/SIB bytes directly from
-    // `window_bytes_q` via registered `byte_opc_abs_q` (saves 512 FFs vs `byte_opc_bytes_q`).
+    // 15: compute D2 start directly from registered `next_start_q[offsets[1]]` and slice
+    // 4-byte opcode/ModRM/SIB windows on demand per active decode lane (saves 16x 32b FFs
+    // and 16x 16:1x32b Stage-14L shifters off the ILD -> ISB -> IB capture path).
     assign offsets[0] = {1'b0, cursor_q};
     assign offsets[1] = (DECODE_WIDTH >= 2) ? next_start_q[cursor_q] : 5'd16;
     assign offsets[2] = (DECODE_WIDTH >= 3 && !offsets[1][4]) ? next_start_q[offsets[1][3:0]] : 5'd16;
@@ -527,6 +553,37 @@ module id_input_buffer
                    marks[sub4[3:0]].start;
     endfunction
 
+    // 33 -> 15: 1-cycle pipeline register on JEU predictor training inputs (while keeping
+    // `clear`, `rsb_restore`, `ghr_restore_val` immediate), severing the cross-die
+    // `ieu -> id_input_buffer` training cone and sharing 4x28b `pt_pc_q` match comparators.
+    logic        pt_valid_q, pt_cond_q, pt_taken_q, pt_misp_q, pt_resync_q, pt_resync_nonrsb_q;
+    (* extract_reset = "no" *) logic [31:0] pt_pc_q, pt_target_q;
+    always_ff @(posedge clk) begin : predictor_train_pipe
+        if (!reset_n || predictor_clear) begin
+            pt_valid_q         <= 1'b0;
+            pt_cond_q          <= 1'b0;
+            pt_taken_q         <= 1'b0;
+            pt_misp_q          <= 1'b0;
+            pt_resync_q        <= 1'b0;
+            pt_resync_nonrsb_q <= 1'b0;
+`ifndef SYNTHESIS
+            pt_pc_q            <= 32'd0;
+            pt_target_q        <= 32'd0;
+`endif
+        end else begin
+            pt_valid_q         <= predictor_train;
+            pt_cond_q          <= predictor_conditional;
+            pt_taken_q         <= predictor_taken;
+            pt_misp_q          <= predictor_mispredict;
+            pt_resync_q        <= clear || rsb_restore;
+            pt_resync_nonrsb_q <= clear && !rsb_restore;
+            if (predictor_train) begin
+                pt_pc_q     <= predictor_pc;
+                pt_target_q <= predictor_target;
+            end
+        end
+    end
+
     logic [1:0]  f_btb_inwin_ok;
     logic [3:0]  f_btb_inwin_off[2];
     logic [SPEC_COND_ENTRIES-1:0] f_spec_inwin_ok;
@@ -562,9 +619,9 @@ module id_input_buffer
             end
         end
         if (SPEC_COND_EN || LOOP_PRED_EN) begin
-            eval_inwin_target(predictor_target, window_q.pc, w_pc_hi_p1,
+            eval_inwin_target(pt_target_q, window_q.pc, w_pc_hi_p1,
                 complete_end_q, code32, window_q.marks, t_cur_inwin_off, t_cur_inwin_ok);
-            eval_inwin_target(predictor_target, fetch_window.pc, f_pc_hi_p1,
+            eval_inwin_target(pt_target_q, fetch_window.pc, f_pc_hi_p1,
                 incoming_complete_end, code32, fetch_window.marks, t_inc_inwin_off, t_inc_inwin_ok);
         end else begin
             t_cur_inwin_off = 4'd0;
@@ -572,6 +629,24 @@ module id_input_buffer
             t_inc_inwin_off = 4'd0;
             t_inc_inwin_ok  = 1'b0;
         end
+    end
+
+    // 14L/15: shared 2x28b comparators for pipelined `pt_pc_q` against incoming/held
+    // window block bases (replaces 24x28b `*_h_match_k` comparators across spec+loop).
+    logic [1:0] pt_f_blk_match, pt_h_blk_match;
+    logic       pt_f_gmatch, pt_h_gmatch;
+    always_comb begin : shared_pt_blk_cmp
+        logic [5:0] f_gbi, h_gbi;
+        f_gbi = 6'(fetch_head_offset) + 6'(input_grab_end_offset) - 6'd1;
+        h_gbi = 6'(window_head_offset_q) + 6'(grabbed_end_offset_q) - 6'd1;
+        for (int blk = 0; blk < 2; blk++) begin
+            pt_f_blk_match[blk] = prediction_enabled && fetch_window.predictions[blk].valid &&
+                (pt_pc_q[31:4] == fetch_window.predictions[blk].linear_base[31:4]);
+            pt_h_blk_match[blk] = prediction_enabled && window_q.predictions[blk].valid &&
+                (pt_pc_q[31:4] == window_q.predictions[blk].linear_base[31:4]);
+        end
+        pt_f_gmatch = !f_gbi[5] && pt_f_blk_match[f_gbi[4]] && (pt_pc_q[3:0] == f_gbi[3:0]);
+        pt_h_gmatch = !h_gbi[5] && pt_h_blk_match[h_gbi[4]] && (pt_pc_q[3:0] == h_gbi[3:0]);
     end
 
     // 15: precompute per-lane speculative-BHR and loop entry matches in parallel with
@@ -601,58 +676,58 @@ module id_input_buffer
         end
     end
 
-    (* keep = "true" *) logic [1:0][SPEC_COND_ENTRIES-1:0] spec_f_match_k, spec_h_match_k;
-    (* keep = "true" *) logic [SPEC_COND_ENTRIES-1:0]      spec_f_gmatch_k, spec_h_gmatch_k;
-    (* keep = "true" *) logic [1:0][LOOP_ENTRIES-1:0]      loop_f_match_k, loop_h_match_k;
-    (* keep = "true" *) logic [LOOP_ENTRIES-1:0]           loop_f_gmatch_k, loop_h_gmatch_k;
+    (* keep = "true" *) logic [1:0][SPEC_COND_ENTRIES-1:0] spec_f_match_k;
+    (* keep = "true" *) logic [SPEC_COND_ENTRIES-1:0]      spec_f_gmatch_k;
+    (* keep = "true" *) logic [1:0][LOOP_ENTRIES-1:0]      loop_f_match_k;
+    (* keep = "true" *) logic [LOOP_ENTRIES-1:0]           loop_f_gmatch_k;
 
-    // 14L/15/33: train architectural BHR/pattern on JEU resolve, shift speculative BHR
-    // on Stage-15 conditional branch acceptance, resync on recovery, clear on SMC/CS change,
-    // and pre-register block-line matches, live predicted directions, and in-window targets.
+    // 14L/15/33: train architectural BHR/pattern on pipelined JEU resolve, shift speculative BHR
+    // on Stage-15 conditional branch acceptance, resync on recovery, clear valid on SMC/CS change,
+    // and maintain block-line matches via shared 2x28b `pt_*_blk_match` comparators.
     if (SPEC_COND_EN) begin : gen_spec_cond
-    logic [SPEC_COND_ENTRIES-1:0] s_next_valid_c;
-    logic [31:0]                  s_next_pc_c[SPEC_COND_ENTRIES];
     always_comb begin : spec_match_pre_k
-        logic [5:0] f_gbi, h_gbi;
+        logic [5:0] f_gbi;
         f_gbi = 6'(fetch_head_offset) + 6'(input_grab_end_offset) - 6'd1;
-        h_gbi = 6'(window_head_offset_q) + 6'(grabbed_end_offset_q) - 6'd1;
         for (int blk = 0; blk < 2; blk++) begin
             for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
-                spec_f_match_k[blk][e] = prediction_enabled && s_next_valid_c[e] &&
+                spec_f_match_k[blk][e] = prediction_enabled && spec_valid_q[e] &&
                     fetch_window.predictions[blk].valid &&
-                    (s_next_pc_c[e][31:4] == fetch_window.predictions[blk].linear_base[31:4]);
-                spec_h_match_k[blk][e] = prediction_enabled && s_next_valid_c[e] &&
-                    window_q.predictions[blk].valid &&
-                    (s_next_pc_c[e][31:4] == window_q.predictions[blk].linear_base[31:4]);
+                    (spec_pc_q[e][31:4] == fetch_window.predictions[blk].linear_base[31:4]);
             end
         end
         for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
-            spec_f_gmatch_k[e] = !f_gbi[5] && spec_f_match_k[f_gbi[4]][e] && (s_next_pc_c[e][3:0] == f_gbi[3:0]);
-            spec_h_gmatch_k[e] = !h_gbi[5] && spec_h_match_k[h_gbi[4]][e] && (s_next_pc_c[e][3:0] == h_gbi[3:0]);
+            spec_f_gmatch_k[e] = !f_gbi[5] && spec_f_match_k[f_gbi[4]][e] && (spec_pc_q[e][3:0] == f_gbi[3:0]);
         end
     end
-    always_comb begin : spec_next_pc_comb
-        logic        t_hit;
+    always_ff @(posedge clk) begin : spec_cond_owner
+        logic [SPEC_COND_ENTRIES-1:0] next_valid;
+        logic [31:0] next_pc[SPEC_COND_ENTRIES];
+        logic [3:0]  next_arch[SPEC_COND_ENTRIES];
+        logic [3:0]  next_bhr[SPEC_COND_ENTRIES];
+        logic [31:0] next_pat[SPEC_COND_ENTRIES];
+        logic        t_hit, t_do_alloc, do_resync;
         logic [1:0]  t_way;
+        logic [5:0]  cond_blk_idx;
         t_hit = 1'b0;
         t_way = spec_repl_q;
-        s_next_valid_c = spec_valid_q;
+        cond_blk_idx = 6'(window_head_offset_q) + 6'(consume_cond_end_index);
+        next_valid = spec_valid_q;
         for (int e = SPEC_COND_ENTRIES - 1; e >= 0; e--) begin
-            s_next_pc_c[e] = spec_pc_q[e];
+            next_pc[e]   = spec_pc_q[e];
+            next_arch[e] = spec_arch_bhr_q[e];
+            next_bhr[e]  = spec_bhr_q[e];
+            next_pat[e]  = spec_pat_q[e];
             if (!spec_valid_q[e]) t_way = 2'(e);
         end
         for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
-            if (spec_valid_q[e] && spec_pc_q[e] == predictor_pc) begin
+            if (spec_valid_q[e] && spec_pc_q[e] == pt_pc_q) begin
                 t_hit = 1'b1;
                 t_way = 2'(e);
             end
         end
-        if (predictor_train && predictor_conditional && !t_hit && (predictor_taken || predictor_mispredict)) begin
-            s_next_valid_c[t_way] = 1'b1;
-            s_next_pc_c[t_way]    = predictor_pc;
-        end
-    end
-    always_ff @(posedge clk) begin : spec_cond_owner
+        t_do_alloc = !t_hit && (pt_taken_q || pt_misp_q);
+        do_resync  = clear || rsb_restore || pt_resync_q;
+
         if (!reset_n || predictor_clear) begin
             spec_valid_q      <= '0;
             spec_repl_q       <= 2'd0;
@@ -660,6 +735,7 @@ module id_input_buffer
             spec_blk_match_q  <= '0;
             spec_inwin_ok_q   <= '0;
             grab_spec_entry_q <= '0;
+`ifndef SYNTHESIS
             for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
                 spec_pc_q[e]        <= 32'd0;
                 spec_target_q[e]    <= 32'd0;
@@ -668,57 +744,33 @@ module id_input_buffer
                 spec_pat_q[e]       <= 32'haaaa_aaaa;
                 spec_inwin_off_q[e] <= 4'd0;
             end
+`endif
         end else begin
-            logic [SPEC_COND_ENTRIES-1:0] next_valid;
-            logic [31:0] next_pc[SPEC_COND_ENTRIES];
-            logic [3:0]  next_arch[SPEC_COND_ENTRIES];
-            logic [3:0]  next_bhr[SPEC_COND_ENTRIES];
-            logic [31:0] next_pat[SPEC_COND_ENTRIES];
-            logic        t_hit;
-            logic [1:0]  t_way;
-            logic [5:0]  cond_blk_idx;
-            t_hit = 1'b0;
-            t_way = spec_repl_q;
-            cond_blk_idx = 6'(window_head_offset_q) + 6'(consume_cond_end_index);
-            next_valid = spec_valid_q;
-            for (int e = SPEC_COND_ENTRIES - 1; e >= 0; e--) begin
-                next_pc[e]   = spec_pc_q[e];
-                next_arch[e] = spec_arch_bhr_q[e];
-                next_bhr[e]  = spec_bhr_q[e];
-                next_pat[e]  = spec_pat_q[e];
-                if (!spec_valid_q[e]) t_way = 2'(e);
-            end
-            for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
-                if (spec_valid_q[e] && spec_pc_q[e] == predictor_pc) begin
-                    t_hit = 1'b1;
-                    t_way = 2'(e);
-                end
-            end
-            if (predictor_train && predictor_conditional) begin
+            if (pt_valid_q && pt_cond_q) begin
                 if (t_hit) begin
                     logic [1:0] old_st;
                     old_st = spec_pat_q[t_way][spec_arch_bhr_q[t_way] * 2 +: 2];
-                    next_pat[t_way][spec_arch_bhr_q[t_way] * 2 +: 2] = spec_sat2(old_st, predictor_taken);
-                    next_arch[t_way] = {spec_arch_bhr_q[t_way][2:0], predictor_taken};
-                    spec_target_q[t_way] <= predictor_target;
-                end else if (predictor_taken || predictor_mispredict) begin
+                    next_pat[t_way][spec_arch_bhr_q[t_way] * 2 +: 2] = spec_sat2(old_st, pt_taken_q);
+                    next_arch[t_way] = {spec_arch_bhr_q[t_way][2:0], pt_taken_q};
+                    spec_target_q[t_way] <= pt_target_q;
+                end else if (t_do_alloc) begin
                     next_valid[t_way]      = 1'b1;
-                    next_pc[t_way]         = predictor_pc;
-                    next_arch[t_way]       = {3'b0, predictor_taken};
-                    next_bhr[t_way]        = {3'b0, predictor_taken};
+                    next_pc[t_way]         = pt_pc_q;
+                    next_arch[t_way]       = {3'b0, pt_taken_q};
+                    next_bhr[t_way]        = {3'b0, pt_taken_q};
                     next_pat[t_way]        = 32'haaaa_aaa9;
-                    next_pat[t_way][1:0]   = spec_sat2(2'b01, predictor_taken);
-                    spec_target_q[t_way]  <= predictor_target;
+                    next_pat[t_way][1:0]   = spec_sat2(2'b01, pt_taken_q);
+                    spec_target_q[t_way]  <= pt_target_q;
                     spec_repl_q           <= t_way + 2'd1;
                 end
             end
             spec_valid_q <= next_valid;
             for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
-                logic is_tw, shift_en, pred_stay, pred_s0, pred_s1, pred_run, pred_resync;
+                logic is_tw, is_alloc_w, shift_en, pred_stay, pred_s0, pred_s1, pred_run, pred_resync;
                 logic [3:0] bhr_run;
-                is_tw = predictor_train && predictor_conditional &&
-                    (t_hit || predictor_taken || predictor_mispredict) && (t_way == 2'(e));
-                shift_en = valid_q && consume && !redirect_valid &&
+                is_tw      = pt_valid_q && pt_cond_q && (t_hit || t_do_alloc) && (t_way == 2'(e));
+                is_alloc_w = pt_valid_q && pt_cond_q && t_do_alloc && (t_way == 2'(e));
+                shift_en = valid_q && consume && !redirect_valid && !is_alloc_w &&
                     (consume_cond_use_lane ?
                         ((consume_cond_lane[0] && lane_cond_match[0][e]) ||
                          (consume_cond_lane[1] && lane_cond_match[1][e]) ||
@@ -733,23 +785,27 @@ module id_input_buffer
                 pred_resync = next_pat[e][next_arch[e] * 2 + 1];
                 spec_pc_q[e]         <= next_pc[e];
                 spec_arch_bhr_q[e]   <= next_arch[e];
-                spec_bhr_q[e]        <= (clear || rsb_restore) ? next_arch[e] : bhr_run;
+                spec_bhr_q[e]        <= do_resync ? next_arch[e] : bhr_run;
                 spec_pat_q[e]        <= next_pat[e];
-                spec_pred_taken_q[e] <= (clear || rsb_restore) ? pred_resync : pred_run;
+                spec_pred_taken_q[e] <= do_resync ? pred_resync : pred_run;
                 spec_inwin_ok_q[e]   <= load_window ? (is_tw ? t_inc_inwin_ok  : f_spec_inwin_ok[e])
                                                     : (is_tw ? t_cur_inwin_ok  : spec_inwin_ok_q[e]);
                 spec_inwin_off_q[e]  <= load_window ? (is_tw ? t_inc_inwin_off : f_spec_inwin_off[e])
                                                     : (is_tw ? t_cur_inwin_off : spec_inwin_off_q[e]);
+                for (int blk = 0; blk < 2; blk++) begin
+                    spec_blk_match_q[blk][e] <= load_window ?
+                        (is_alloc_w ? pt_f_blk_match[blk] : spec_f_match_k[blk][e]) :
+                        (!prediction_enabled ? 1'b0 : (is_alloc_w ? pt_h_blk_match[blk] : spec_blk_match_q[blk][e]));
+                end
+                grab_spec_entry_q[e] <= load_window ?
+                    (is_alloc_w ? pt_f_gmatch : spec_f_gmatch_k[e]) :
+                    (!prediction_enabled ? 1'b0 : (is_alloc_w ? pt_h_gmatch : grab_spec_entry_q[e]));
             end
-            spec_blk_match_q  <= load_window ? spec_f_match_k  : spec_h_match_k;
-            grab_spec_entry_q <= load_window ? spec_f_gmatch_k : spec_h_gmatch_k;
         end
     end
     end else begin : no_spec_cond
-        assign spec_f_match_k  = '0;
-        assign spec_h_match_k  = '0;
-        assign spec_f_gmatch_k = '0;
-        assign spec_h_gmatch_k = '0;
+        assign spec_f_match_k    = '0;
+        assign spec_f_gmatch_k   = '0;
         assign spec_valid_q      = '0;
         assign spec_repl_q       = 2'd0;
         assign spec_pred_taken_q = '0;
@@ -775,14 +831,14 @@ module id_input_buffer
             end else begin
                 logic [10:0] next_arch_ghr;
                 logic        cond_any_shift;
-                next_arch_ghr = (predictor_train && predictor_conditional) ?
-                    {arch_ghr_q[9:0], predictor_taken} : arch_ghr_q;
+                next_arch_ghr = (pt_valid_q && pt_cond_q) ?
+                    {arch_ghr_q[9:0], pt_taken_q} : arch_ghr_q;
                 arch_ghr_q <= next_arch_ghr;
                 cond_any_shift = valid_q && consume && !redirect_valid &&
                     (consume_cond_use_lane ? (|consume_cond_lane) : consume_cond_valid);
                 if (rsb_restore)
                     spec_ghr_q <= ghr_restore_val;
-                else if (clear)
+                else if (clear || pt_resync_nonrsb_q)
                     spec_ghr_q <= next_arch_ghr;
                 else if (cond_any_shift)
                     spec_ghr_q <= {spec_ghr_q[9:0], consume_cond_taken};
@@ -795,54 +851,57 @@ module id_input_buffer
 
     // 14L/15/33: 8-entry constant-trip-count Loop Predictor with exact checkpoint recovery.
     if (LOOP_PRED_EN) begin : gen_loop_pred
-        logic [LOOP_ENTRIES-1:0] l_next_valid_c;
-        logic [31:0]             l_next_pc_c[LOOP_ENTRIES];
-        always_comb begin : loop_next_pc_comb
-            logic       t_hit, t_do_alloc;
-            logic [2:0] t_way;
+        always_comb begin : loop_match_pre_k
+            logic [5:0] f_gbi;
+            f_gbi = 6'(fetch_head_offset) + 6'(input_grab_end_offset) - 6'd1;
+            for (int blk = 0; blk < 2; blk++) begin
+                for (int e = 0; e < LOOP_ENTRIES; e++) begin
+                    loop_f_match_k[blk][e] = prediction_enabled && loop_valid_q[e] &&
+                        fetch_window.predictions[blk].valid &&
+                        (loop_pc_q[e][31:4] == fetch_window.predictions[blk].linear_base[31:4]);
+                end
+            end
+            for (int e = 0; e < LOOP_ENTRIES; e++) begin
+                loop_f_gmatch_k[e] = !f_gbi[5] && loop_f_match_k[f_gbi[4]][e] && (loop_pc_q[e][3:0] == f_gbi[3:0]);
+            end
+        end
+        always_ff @(posedge clk) begin : loop_pred_owner
+            logic [LOOP_ENTRIES-1:0] next_valid, next_dir;
+            logic [31:0] next_pc[LOOP_ENTRIES];
+            logic [9:0]  next_trip[LOOP_ENTRIES];
+            logic [9:0]  next_arch[LOOP_ENTRIES];
+            logic [9:0]  next_spec[LOOP_ENTRIES];
+            logic [1:0]  next_conf[LOOP_ENTRIES];
+            logic        t_hit, t_do_alloc, do_resync;
+            logic [2:0]  t_way;
+            logic [5:0]  cond_blk_idx;
+
+            cond_blk_idx = 6'(window_head_offset_q) + 6'(consume_cond_end_index);
             t_hit = 1'b0;
             t_way = loop_repl_q;
-            l_next_valid_c = loop_valid_q;
+            next_valid = loop_valid_q;
+            next_dir   = loop_dir_q;
             for (int e = LOOP_ENTRIES - 1; e >= 0; e--) begin
-                l_next_pc_c[e] = loop_pc_q[e];
+                next_pc[e]   = loop_pc_q[e];
+                next_trip[e] = loop_trip_q[e];
+                next_arch[e] = loop_arch_cnt_q[e];
+                next_spec[e] = loop_spec_cnt_q[e];
+                next_conf[e] = loop_conf_q[e];
                 if (loop_valid_q[e] && loop_conf_q[e] == 2'd0) t_way = 3'(e);
             end
             for (int e = LOOP_ENTRIES - 1; e >= 0; e--) begin
                 if (!loop_valid_q[e]) t_way = 3'(e);
             end
             for (int e = 0; e < LOOP_ENTRIES; e++) begin
-                if (loop_valid_q[e] && loop_pc_q[e] == predictor_pc) begin
+                if (loop_valid_q[e] && loop_pc_q[e] == pt_pc_q) begin
                     t_hit = 1'b1;
                     t_way = 3'(e);
                 end
             end
-            t_do_alloc = !t_hit && (predictor_taken || predictor_mispredict) &&
+            t_do_alloc = !t_hit && (pt_taken_q || pt_misp_q) &&
                          (!loop_valid_q[t_way] || loop_conf_q[t_way] < 2'd2);
-            if (predictor_train && predictor_conditional && t_do_alloc) begin
-                l_next_valid_c[t_way] = 1'b1;
-                l_next_pc_c[t_way]    = predictor_pc;
-            end
-        end
-        always_comb begin : loop_match_pre_k
-            logic [5:0] f_gbi, h_gbi;
-            f_gbi = 6'(fetch_head_offset) + 6'(input_grab_end_offset) - 6'd1;
-            h_gbi = 6'(window_head_offset_q) + 6'(grabbed_end_offset_q) - 6'd1;
-            for (int blk = 0; blk < 2; blk++) begin
-                for (int e = 0; e < LOOP_ENTRIES; e++) begin
-                    loop_f_match_k[blk][e] = prediction_enabled && l_next_valid_c[e] &&
-                        fetch_window.predictions[blk].valid &&
-                        (l_next_pc_c[e][31:4] == fetch_window.predictions[blk].linear_base[31:4]);
-                    loop_h_match_k[blk][e] = prediction_enabled && l_next_valid_c[e] &&
-                        window_q.predictions[blk].valid &&
-                        (l_next_pc_c[e][31:4] == window_q.predictions[blk].linear_base[31:4]);
-                end
-            end
-            for (int e = 0; e < LOOP_ENTRIES; e++) begin
-                loop_f_gmatch_k[e] = !f_gbi[5] && loop_f_match_k[f_gbi[4]][e] && (l_next_pc_c[e][3:0] == f_gbi[3:0]);
-                loop_h_gmatch_k[e] = !h_gbi[5] && loop_h_match_k[h_gbi[4]][e] && (l_next_pc_c[e][3:0] == h_gbi[3:0]);
-            end
-        end
-        always_ff @(posedge clk) begin : loop_pred_owner
+            do_resync  = clear || rsb_restore || pt_resync_q;
+
             if (!reset_n || predictor_clear) begin
                 loop_valid_q      <= '0;
                 loop_dir_q        <= '0;
@@ -852,6 +911,7 @@ module id_input_buffer
                 loop_blk_match_q  <= '0;
                 loop_inwin_ok_q   <= '0;
                 grab_loop_entry_q <= '0;
+`ifndef SYNTHESIS
                 for (int e = 0; e < LOOP_ENTRIES; e++) begin
                     loop_pc_q[e]        <= 32'd0;
                     loop_target_q[e]    <= 32'd0;
@@ -861,48 +921,12 @@ module id_input_buffer
                     loop_conf_q[e]      <= 2'd0;
                     loop_inwin_off_q[e] <= 4'd0;
                 end
+`endif
             end else begin
-                logic [LOOP_ENTRIES-1:0] next_valid, next_dir;
-                logic [31:0] next_pc[LOOP_ENTRIES];
-                logic [9:0]  next_trip[LOOP_ENTRIES];
-                logic [9:0]  next_arch[LOOP_ENTRIES];
-                logic [9:0]  next_spec[LOOP_ENTRIES];
-                logic [1:0]  next_conf[LOOP_ENTRIES];
-                logic        t_hit, t_do_alloc;
-                logic [2:0]  t_way;
-                logic [5:0]  cond_blk_idx;
-
-                // 8-entry Loop Predictor training (JEU) and speculative counter update (Stage 15).
-                cond_blk_idx = 6'(window_head_offset_q) + 6'(consume_cond_end_index);
-                t_hit = 1'b0;
-                t_way = loop_repl_q;
-                next_valid = loop_valid_q;
-                next_dir   = loop_dir_q;
-                // Victim selection: prefer invalid, then unconfident (conf==0), then round-robin.
-                for (int e = LOOP_ENTRIES - 1; e >= 0; e--) begin
-                    next_pc[e]   = loop_pc_q[e];
-                    next_trip[e] = loop_trip_q[e];
-                    next_arch[e] = loop_arch_cnt_q[e];
-                    next_spec[e] = loop_spec_cnt_q[e];
-                    next_conf[e] = loop_conf_q[e];
-                    if (loop_valid_q[e] && loop_conf_q[e] == 2'd0) t_way = 3'(e);
-                end
-                for (int e = LOOP_ENTRIES - 1; e >= 0; e--) begin
-                    if (!loop_valid_q[e]) t_way = 3'(e);
-                end
-                for (int e = 0; e < LOOP_ENTRIES; e++) begin
-                    if (loop_valid_q[e] && loop_pc_q[e] == predictor_pc) begin
-                        t_hit = 1'b1;
-                        t_way = 3'(e);
-                    end
-                end
-                t_do_alloc = !t_hit && (predictor_taken || predictor_mispredict) &&
-                             (!loop_valid_q[t_way] || loop_conf_q[t_way] < 2'd2);
-                if (predictor_train && predictor_conditional) begin
+                if (pt_valid_q && pt_cond_q) begin
                     if (t_hit) begin
-                        loop_target_q[t_way] <= predictor_target;
-                        if (predictor_taken == loop_dir_q[t_way]) begin
-                            // Loop continues.
+                        loop_target_q[t_way] <= pt_target_q;
+                        if (pt_taken_q == loop_dir_q[t_way]) begin
                             if (loop_arch_cnt_q[t_way] == 10'd1023 ||
                                 (loop_conf_q[t_way] >= 2'd2 && loop_arch_cnt_q[t_way] >= loop_trip_q[t_way])) begin
                                 next_conf[t_way] = 2'd0;
@@ -910,7 +934,6 @@ module id_input_buffer
                             next_arch[t_way] = (loop_arch_cnt_q[t_way] == 10'd1023) ?
                                 10'd1023 : (loop_arch_cnt_q[t_way] + 10'd1);
                         end else begin
-                            // Loop exited.
                             if (loop_arch_cnt_q[t_way] >= 10'd2 && loop_arch_cnt_q[t_way] < 10'd1023) begin
                                 if (loop_arch_cnt_q[t_way] == loop_trip_q[t_way]) begin
                                     next_conf[t_way] = (loop_conf_q[t_way] == 2'd3) ?
@@ -921,7 +944,7 @@ module id_input_buffer
                                 end
                                 next_arch[t_way] = 10'd0;
                             end else if (loop_arch_cnt_q[t_way] == 10'd0 && loop_conf_q[t_way] == 2'd0) begin
-                                next_dir[t_way]  = predictor_taken;
+                                next_dir[t_way]  = pt_taken_q;
                                 next_arch[t_way] = 10'd1;
                             end else begin
                                 next_conf[t_way] = 2'd0;
@@ -931,24 +954,24 @@ module id_input_buffer
                         end
                     end else if (t_do_alloc) begin
                         next_valid[t_way]    = 1'b1;
-                        next_pc[t_way]       = predictor_pc;
-                        next_dir[t_way]      = predictor_taken;
+                        next_pc[t_way]       = pt_pc_q;
+                        next_dir[t_way]      = pt_taken_q;
                         next_trip[t_way]     = 10'd0;
                         next_arch[t_way]     = 10'd1;
                         next_spec[t_way]     = 10'd1;
                         next_conf[t_way]     = 2'd0;
-                        loop_target_q[t_way] <= predictor_target;
+                        loop_target_q[t_way] <= pt_target_q;
                         loop_repl_q          <= t_way + 3'd1;
                     end
                 end
                 loop_valid_q <= next_valid;
                 loop_dir_q   <= next_dir;
                 for (int e = 0; e < LOOP_ENTRIES; e++) begin
-                    logic is_tw, l_shift_en;
+                    logic is_tw, is_alloc_w, l_shift_en;
                     logic [9:0] spec_run, spec_final;
-                    is_tw = predictor_train && predictor_conditional &&
-                        (t_hit || t_do_alloc) && (t_way == 3'(e));
-                    l_shift_en = valid_q && consume && !redirect_valid &&
+                    is_tw      = pt_valid_q && pt_cond_q && (t_hit || t_do_alloc) && (t_way == 3'(e));
+                    is_alloc_w = pt_valid_q && pt_cond_q && t_do_alloc && (t_way == 3'(e));
+                    l_shift_en = valid_q && consume && !redirect_valid && !is_alloc_w &&
                         (consume_cond_use_lane ?
                             ((consume_cond_lane[0] && lane_loop_match[0][e]) ||
                              (consume_cond_lane[1] && lane_loop_match[1][e]) ||
@@ -961,7 +984,7 @@ module id_input_buffer
                     end else begin
                         spec_run = next_spec[e];
                     end
-                    spec_final = (clear || rsb_restore) ? next_arch[e] : spec_run;
+                    spec_final = do_resync ? next_arch[e] : spec_run;
                     loop_pc_q[e]         <= next_pc[e];
                     loop_trip_q[e]       <= next_trip[e];
                     loop_arch_cnt_q[e]   <= next_arch[e];
@@ -973,16 +996,20 @@ module id_input_buffer
                                                         : (is_tw ? t_cur_inwin_ok  : loop_inwin_ok_q[e]);
                     loop_inwin_off_q[e]  <= load_window ? (is_tw ? t_inc_inwin_off : f_loop_inwin_off[e])
                                                         : (is_tw ? t_cur_inwin_off : loop_inwin_off_q[e]);
+                    for (int blk = 0; blk < 2; blk++) begin
+                        loop_blk_match_q[blk][e] <= load_window ?
+                            (is_alloc_w ? pt_f_blk_match[blk] : loop_f_match_k[blk][e]) :
+                            (!prediction_enabled ? 1'b0 : (is_alloc_w ? pt_h_blk_match[blk] : loop_blk_match_q[blk][e]));
+                    end
+                    grab_loop_entry_q[e] <= load_window ?
+                        (is_alloc_w ? pt_f_gmatch : loop_f_gmatch_k[e]) :
+                        (!prediction_enabled ? 1'b0 : (is_alloc_w ? pt_h_gmatch : grab_loop_entry_q[e]));
                 end
-                loop_blk_match_q  <= load_window ? loop_f_match_k  : loop_h_match_k;
-                grab_loop_entry_q <= load_window ? loop_f_gmatch_k : loop_h_gmatch_k;
             end
         end
     end else begin : no_loop_pred
-        assign loop_f_match_k  = '0;
-        assign loop_h_match_k  = '0;
-        assign loop_f_gmatch_k = '0;
-        assign loop_h_gmatch_k = '0;
+        assign loop_f_match_k    = '0;
+        assign loop_f_gmatch_k   = '0;
         assign loop_valid_q      = '0;
         assign loop_dir_q        = '0;
         assign loop_repl_q       = 3'd0;
@@ -1269,10 +1296,10 @@ module id_input_buffer
 `ifndef SYNTHESIS
         if (!reset_n) begin
             for (int b = 0; b < 16; b++) begin
-                next_start_q[b]   <= 5'd16;
-                byte_len_q[b]     <= 4'd0;
-                byte_opc_abs_q[b] <= 4'd0;
-                byte_opc_off_q[b] <= 4'd0;
+                next_start_q[b]     <= 5'd16;
+                byte_len_q[b]       <= 4'd0;
+                byte_opc_abs_q[b]   <= 4'd0;
+                byte_opc_off_q[b]   <= 4'd0;
             end
             byte_len_ok_q     <= 16'd0;
             byte_opc_valid_q  <= 16'd0;

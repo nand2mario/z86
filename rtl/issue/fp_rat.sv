@@ -33,7 +33,7 @@ module fp_rat
     input  logic [LANES-1:0]        accept,
     input  logic [LANES-1:0]        ready_mask,
     input  uop_t                    emitting_uop[LANES],
-    input  fp_rat_dec_t             predec_fp[LANES] = '{default: '0},
+    input  fp_rat_dec_t             predec_fp[LANES],
     input  uop_tag_t                destination_tag[LANES],
     input  logic [15:0]             fp_fcw = 16'h037f,
     input  logic [LANES-1:0]        x87_wait_mf = '0,
@@ -59,7 +59,7 @@ module fp_rat
     input  logic [RETIRE_LANES-1:0] retire_fp_dest_valid,
     input  logic [2:0]              retire_fp_dest_phys[RETIRE_LANES],
     input  logic [3:0]              retire_fcc_mask[RETIRE_LANES],
-    input  logic [2:0]              retire_fsw_top[RETIRE_LANES] = '{default: 3'd0},
+    input  logic [2:0]              retire_fsw_top[RETIRE_LANES],
     input  logic                    retire_creg_1a3_valid,
     input  logic [15:0]             retire_creg_1a3_data,
     input  logic                    publish,
@@ -109,6 +109,7 @@ module fp_rat
     // directly by 6-bit tag match (precomputed from FFs) so Stage-21 `fp_a/b_psrc`
     // and `fp_stall` never serialize behind the 3-lane `rfrat_d` FXCH swap chain.
     logic [RETIRE_LANES-1:0] ret_rel_fcc;
+    (* keep = "true" *) logic fcc_in_rob_rel;
     always_comb begin : parallel_phys_rob_release
         phys_rob_rel = phys_rob_q;
         for (int s = 0; s < 8; s++) begin
@@ -125,9 +126,9 @@ module fp_rat
             ret_rel_fcc[r] = (retire_fcc_mask[r] != 4'd0) &&
                              (fcc_rat_q.tag[5:0] == retire_tag[r][5:0]);
         end
+        fcc_in_rob_rel = fcc_rat_q.in_rob && !(|(ret_rel_fcc & retire_valid));
         fcc_rat_rel = fcc_rat_q;
-        if (|(ret_rel_fcc & retire_valid))
-            fcc_rat_rel.in_rob = 1'b0;
+        fcc_rat_rel.in_rob = fcc_in_rob_rel;
     end
 
     // 93: apply ordered Stage-93 retirement updates to RfRAT/TOP/occupancy and FCC
@@ -284,7 +285,31 @@ module fp_rat
 `endif
     assign fp_stall_fcc0 = eval_fp_stall_for_fcc(1'b0, fcc_rat_q.from_cmp, lane_valid, x87_wait_mf, fp_fcw[5:0], lane_dec);
     assign fp_stall_fcc1 = eval_fp_stall_for_fcc(1'b1, fcc_rat_q.from_cmp, lane_valid, x87_wait_mf, fp_fcw[5:0], lane_dec);
-    assign fp_stall      = fcc_rat_rel.in_rob ? fp_stall_fcc1 : fp_stall_fcc0;
+    assign fp_stall      = fcc_in_rob_rel ? fp_stall_fcc1 : fp_stall_fcc0;
+
+    // 21H: precompute intra-group older-lane FCC writes purely from FFs so
+    // `fp_a_psrc[l]` / `fp_st0_empty[l]` and `lane_next_fcc[l]` depend on late
+    // `fcc_in_rob_rel` by at most 1 LUT instead of chaining through lanes 0->1->2.
+    logic [LANES-1:0] older_fcc_wr, older_fcc_from_cmp;
+    uop_tag_t         older_fcc_tag[LANES];
+    always_comb begin : parallel_fcc_prefix
+        logic     seen;
+        logic     from_cmp;
+        uop_tag_t tag;
+        seen     = 1'b0;
+        from_cmp = 1'b0;
+        tag      = '0;
+        for (int l = 0; l < LANES; l++) begin
+            older_fcc_wr[l]       = seen;
+            older_fcc_from_cmp[l] = from_cmp;
+            older_fcc_tag[l]      = tag;
+            if (lane_valid[l] && lane_dec[l].fcc_wr_mask != 4'd0) begin
+                seen     = 1'b1;
+                from_cmp = lane_dec[l].is_cmp_x87 && (lane_dec[l].fcc_wr_mask == 4'b1111);
+                tag      = destination_tag[l];
+            end
+        end
+    end
 
     // 21H: 3-wide speculative stack-relative lookup, intra-cycle physical forwarding,
     // 3-bit FXCH pointer swap, TOP/occupancy tracking, and stall generation (consuming
@@ -293,18 +318,18 @@ module fp_rat
         logic [2:0]  cur_ptr[8];
         logic [2:0]  cur_top;
         logic [7:0]  cur_occ;
-        fcc_map_t    cur_fcc;
 
         cur_ptr = f_ptr_q;
         cur_top = f_top_q;
         cur_occ = f_occ_q;
-        cur_fcc = fcc_rat_rel;
 
         for (int l = 0; l < LANES; l++) begin
             uop_t u;
             fp_rat_dec_t d;
             logic [2:0] p_a, p_b, p_dst, r_a, r_b, r_dst, tmp_p, sa, sb;
             logic a_in_rob, b_in_rob, stk_fault, src_empty, apply_pipe;
+            logic fcc_cur_in_rob, fcc_cur_from_cmp;
+            uop_tag_t fcc_cur_tag;
 `ifndef SYNTHESIS
             logic fcc_st;
 `endif
@@ -318,6 +343,9 @@ module fp_rat
 
             u     = emitting_uop[l];
             d     = lane_dec[l];
+            fcc_cur_in_rob   = older_fcc_wr[l] || fcc_in_rob_rel;
+            fcc_cur_from_cmp = older_fcc_wr[l] ? older_fcc_from_cmp[l] : fcc_rat_q.from_cmp;
+            fcc_cur_tag      = older_fcc_wr[l] ? older_fcc_tag[l]      : fcc_rat_q.tag;
             p_a   = cur_top + u.a.selector[2:0];
             p_b   = cur_top + u.b.selector[2:0];
             p_dst = cur_top + u.dest[2:0];
@@ -378,26 +406,26 @@ module fp_rat
                          (d.chk_st0_empty && !cur_occ[cur_top]) ||
                          (d.chk_fxch && (!cur_occ[sa] || !cur_occ[sb]));
 `ifndef SYNTHESIS
-            fcc_st     = (x87_wait_mf[l] && cur_fcc.in_rob) ||
-                         (d.is_check_wait && fp_fcw[5:0] != 6'h3f && cur_fcc.in_rob);
+            fcc_st     = (x87_wait_mf[l] && fcc_cur_in_rob) ||
+                         (d.is_check_wait && fp_fcw[5:0] != 6'h3f && fcc_cur_in_rob);
 `endif
             apply_pipe = !(d.pipe_pop_guard && src_empty && !fp_fcw[0]);
 
             next_ptr = cur_ptr;
             next_top = cur_top;
             next_occ = cur_occ;
-            next_fcc = cur_fcc;
+            next_fcc = '{in_rob: fcc_cur_in_rob, from_cmp: fcc_cur_from_cmp, tag: fcc_cur_tag};
 
             if (d.is_merge) begin
                 // FMERGE(FCC, FSW): bypass full 4-bit FCOMPARE.X87 directly via ROB tag.
-                if (cur_fcc.in_rob && cur_fcc.from_cmp) begin
+                if (fcc_cur_in_rob && fcc_cur_from_cmp) begin
                     fp_a_is_stack[l] = 1'b1;
-                    fp_a_psrc[l]     = '{rrf: 1'b0, address: cur_fcc.tag};
+                    fp_a_psrc[l]     = '{rrf: 1'b0, address: fcc_cur_tag};
                     fp_st0_empty[l]  = 1'b1;
                 end else begin
                     fp_st0_empty[l]  = 1'b0;
 `ifndef SYNTHESIS
-                    if (cur_fcc.in_rob) fcc_st = 1'b1;
+                    if (fcc_cur_in_rob) fcc_st = 1'b1;
 `endif
                 end
             end
@@ -488,7 +516,6 @@ module fp_rat
                 cur_ptr = next_ptr;
                 cur_top = next_top;
                 cur_occ = next_occ;
-                cur_fcc = next_fcc;
             end
         end
     end

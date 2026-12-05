@@ -22,6 +22,7 @@ module rob
     parameter int RP_DISPATCH = 6,
     parameter int RP_REDIRECT = 5,
     parameter logic [ROB_READ_PORTS-1:0] PORT_ACTIVE_MASK = '1,
+    parameter logic [DISPATCH_PORTS-1:0] DISPATCH_MACRO_MASK = '1,
     parameter bit ENABLE_LEGACY_619 = 1'b0
 ) (
     // Clock, reset and fixture initialization.
@@ -262,7 +263,7 @@ module rob
     // x87 fRAT/RfRAT retirement bridge, CRBUS/segment writes, and committed FP state.
     input  logic [2:0]  fp_rfrat[8] = '{3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 3'd6, 3'd7},
     input  logic [7:0]  fp_arch_occ = 8'd0,
-    input  logic [2:0]  fp_retire_rrf_slot[RETIRE_LANES] = '{default: 3'd0},
+    input  logic [2:0]  fp_retire_rrf_slot[RETIRE_LANES],
     input  logic [15:0] arch_cs_selector = 16'hf000,
     input  logic        fp_fcw_we = 1'b0,
     input  logic [15:0] fp_fcw_wdata = 16'd0,
@@ -525,7 +526,8 @@ module rob
         .READ_PORTS        (ROB_READ_PORTS),
         .SOURCE_LANES      (RENAME_LANES),
         .WB_LANE1_33BIT    (WB_LANES == 3),
-        .PORT_ACTIVE_MASK  (PORT_ACTIVE_MASK)
+        .PORT_ACTIVE_MASK     (PORT_ACTIVE_MASK),
+        .DISPATCH_MACRO_MASK  (DISPATCH_MACRO_MASK)
     ) result_buffer (
         .clk,
         .reset_n              (reset_n && !init_valid),
@@ -1351,10 +1353,12 @@ module rob
         // so subsequent reads see the untouched RRF slot instead of the stale ROB entry.
         assign rat_retire_fp_dest_valid[r] = is_fp_phys_reg(rrf_destination[r]);
         assign rat_retire_fp_dest_phys[r]  = rrf_destination[r][2:0];
+        // 93: compute retiring FCC-write mask purely from registered `slot_q` payload
+        // (off late `rat_retire`/`rrf_write` cone; `fp_rat` qualifies with `retire_valid`).
         assign rat_retire_fcc_mask[r]      =
             ((rat_retire_fp[r].fcc_write == 2'd3) ||
              (rat_retire_fp[r].op inside {FP_RET_FCC_CLEAR, FP_RET_FSW_WRITE}) ||
-             (rrf_write[r] && rrf_destination[r] == REG_FCC)) ? 4'b1111 :
+             (commit_payload_arr[r].u.dest == REG_FCC)) ? 4'b1111 :
             (rat_retire_fp[r].fcc_write inside {2'd1, 2'd2}) ? 4'b0010 : 4'd0;
         assign rat_retire_fsw_top[r]       = fp_retire_data[r][13:11];
         assign rrf_write_eff[r]            = rrf_write[r] && !fp_retire_suppressed[r];

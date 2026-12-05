@@ -30,19 +30,20 @@ module branch_ip_table
     input  uop_tag_t           resolve_tag
 );
     typedef struct packed {
-        logic valid;
-        uop_tag_t tag;
-    } control_t;
-    typedef struct packed {
         logic [31:0] nlip;
         logic [4:0]  rsb_used;
         logic [10:0] train_ghr;
         logic [10:0] restore_ghr;
     } payload_t;
     localparam int WRITER_BITS = LANES > 1 ? $clog2(LANES) : 1;
-    control_t entries[NR];
+    // 22/32: keep only 1 valid bit + writer bank index per ROB row in FFs;
+    // tags and payloads live in per-lane distributed LUTRAM banks.
+    logic [NR-1:0] valid_q;
     logic [WRITER_BITS-1:0] payload_writer[NR];
     payload_t bank_read[LANES], selected_payload;
+    uop_tag_t dispatch_bank_tag[LANES], resolve_bank_tag[LANES];
+    uop_tag_t selected_dispatch_tag, selected_resolve_tag;
+    logic     resolve_hit;
     logic [5:0] dispatch_index, resolve_index;
     logic [LANES-1:0] pending_valid;
     uop_tag_t pending_tag[LANES];
@@ -69,25 +70,38 @@ module branch_ip_table
         end
     end
 
-    // 22 write / 32 read: immutable NLIP, RSB occupancy, and GHR checkpoints live in LUTRAM banks.
+    // 22 write / 32 read: immutable NLIP, RSB occupancy, GHR checkpoints (1W1R)
+    // and branch tags (1W2R: dispatch + resolve) live in separate LUTRAM banks so
+    // the resolve read port never duplicates the 59-bit payload RAM.
     for (genvar lane = 0; lane < LANES; lane++) begin : payload_banks
         (* ram_style = "distributed" *) logic [$bits(payload_t)-1:0] words[NR];
+        (* ram_style = "distributed" *) uop_tag_t tag_words[NR];
         // 22: one synchronous write port per allocation lane.
         always_ff @(posedge clk) begin
-            if (reset_n && !clear && pending_valid[lane])
+            if (reset_n && !clear && pending_valid[lane]) begin
                 words[pending_index[lane][ROB_IDX_BITS-1:0]] <= payload_t'{
                     pending_nlip[lane], pending_rsb_used[lane],
                     pending_train_ghr[lane], pending_restore_ghr[lane]
                 };
+                tag_words[pending_index[lane][ROB_IDX_BITS-1:0]] <= pending_tag[lane];
+            end
         end
-        assign bank_read[lane] = payload_t'(words[dispatch_index[ROB_IDX_BITS-1:0]]);
+        assign bank_read[lane]         = payload_t'(words[dispatch_index[ROB_IDX_BITS-1:0]]);
+        assign dispatch_bank_tag[lane] = tag_words[dispatch_index[ROB_IDX_BITS-1:0]];
+        assign resolve_bank_tag[lane]  = tag_words[resolve_index[ROB_IDX_BITS-1:0]];
     end
 
     assign dispatch_index = rob_slot(dispatch_tag, bias);
     assign resolve_index = rob_slot(resolve_tag, bias);
     assign selected_payload = (LANES == 1) ? bank_read[0] : bank_read[payload_writer[dispatch_index[ROB_IDX_BITS-1:0]]];
-    assign dispatch_valid = entries[dispatch_index[ROB_IDX_BITS-1:0]].valid &&
-        entries[dispatch_index[ROB_IDX_BITS-1:0]].tag == dispatch_tag;
+    assign selected_dispatch_tag = (LANES == 1) ? dispatch_bank_tag[0] :
+        dispatch_bank_tag[payload_writer[dispatch_index[ROB_IDX_BITS-1:0]]];
+    assign selected_resolve_tag = (LANES == 1) ? resolve_bank_tag[0] :
+        resolve_bank_tag[payload_writer[resolve_index[ROB_IDX_BITS-1:0]]];
+    assign dispatch_valid = valid_q[dispatch_index[ROB_IDX_BITS-1:0]] &&
+        (selected_dispatch_tag == dispatch_tag);
+    assign resolve_hit = resolve_valid && valid_q[resolve_index[ROB_IDX_BITS-1:0]] &&
+        (selected_resolve_tag == resolve_tag);
     assign dispatch_nlip = dispatch_valid ? selected_payload.nlip : 32'd0;
     assign dispatch_rsb_used = dispatch_valid ? selected_payload.rsb_used : 5'd0;
     assign dispatch_train_ghr = dispatch_valid ? selected_payload.train_ghr : 11'd0;
@@ -99,16 +113,13 @@ module branch_ip_table
         // logical owner was already accepted on the preceding edge.
         always_ff @(posedge clk) begin
             if (!reset_n || clear) begin
-                entries[row].valid <= 0;
+                valid_q[row] <= 1'b0;
             end else begin
-                if (resolve_valid && resolve_index == 6'(row) &&
-                        entries[row].valid &&
-                        entries[row].tag == resolve_tag)
-                    entries[row].valid <= 0;
+                if (resolve_hit && resolve_index == 6'(row))
+                    valid_q[row] <= 1'b0;
                 for (int lane = 0; lane < LANES; lane++) begin
                     if (pending_valid[lane] && pending_index[lane] == 6'(row)) begin
-                        entries[row].valid <= !(resolve_valid && resolve_tag == pending_tag[lane]);
-                        entries[row].tag <= pending_tag[lane];
+                        valid_q[row] <= !(resolve_valid && resolve_tag == pending_tag[lane]);
                         payload_writer[row] <= WRITER_BITS'(lane);
                     end
                 end

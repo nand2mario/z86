@@ -36,7 +36,7 @@ module rat
     // twelve separate request arrays and reassemble the renamed result from
     // nine more, which put twenty-two ports between the ID queue and the RAT.
     input  uop_t                    emitting_uop[LANES],
-    input  rat_int_predec_t         predec_int[LANES] = '{default: '0},
+    input  rat_int_predec_t         predec_int[LANES],
     input  uop_tag_t                destination_tag[LANES],
 
     output logic [LANES-1:0]        flags_stall,
@@ -94,10 +94,10 @@ module rat
         uop_tag_t tag;
         logic [1:0] size;
     } producer_t;
-    low_control_t low_q[NLOG_INT], low_released[NLOG_INT], low_d[NLOG_INT];
+    low_control_t low_q[NLOG_INT], low_released[NLOG_INT];
     localparam int WRITER_BITS = LANES > 1 ? $clog2(LANES) : 1;
     logic [WRITER_BITS-1:0] low_writer[NLOG_INT];
-    logic [LANES-1:0] low_write;
+    (* keep = "true", max_fanout = 32 *) logic [LANES-1:0] low_write;
     logic [4:0] low_address[2*LANES];
     producer_t low_read_bank[2*LANES][LANES], low_read[2*LANES];
     // Full payload views are for identity assertions only, never hardware ports.
@@ -141,15 +141,6 @@ module rat
     logic [LANES-1:0] lane_next_hi24_rrf, lane_next_hi16_rrf;
     logic [LANES-1:0] redirect_b;
 
-    function automatic logic is_zext_partial_writer(input uop_t u);
-        return (u.kind == U_LD    && (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY})) ||
-               (u.kind == U_ALU   && !(u.op inside {ALU_AAA, ALU_AAS, ALU_DAA, ALU_DAS, ALU_SUB_NZ})) ||
-               (u.kind == U_MOV   && (u.op == 5'd0)) ||
-               (u.kind == U_FP    && (u.op == FP_OP_MERGE)) ||
-               (u.kind == U_SHIFT) ||
-               (u.kind == U_SET);
-    endfunction
-
     // Stage-21 request decode. These are pure
     // functions of the µop; naming them here keeps the map's own reads local.
     logic [LANES-1:0] destination_valid, cf_write, oszap_write, source_a_valid, source_b_valid;
@@ -182,25 +173,8 @@ module rat
         // `merge_ld_b_cand` reuses 32-bit `source_b` on indexed loads (`[base+dest]`, e.g. shade tables).
         assign merge_b_cand[lane] = ENABLE_PARTIAL_MERGE &&
             (lane_int_dec[lane].merge_b_base || (code32 && lane_int_dec[lane].merge_b_cs_dep));
-        assign merge_a_cand[lane] = ENABLE_PARTIAL_MERGE &&
-            destination_valid[lane] && (destination[lane] < 5'd8) && (destination_lane[lane].size < 2'd2) &&
-            !emitting_uop[lane].a.imm && (emitting_uop[lane].a.selector == {3'd0, destination[lane]}) &&
-            ((!destination_lane[lane].high8 &&
-              ((emitting_uop[lane].kind == U_ALU &&
-                !(emitting_uop[lane].op inside {ALU_AAA, ALU_AAS, ALU_DAA, ALU_DAS, ALU_SUB_NZ}) &&
-                !(emitting_uop[lane].flags_local && emitting_uop[lane].flags_read)) ||
-               (emitting_uop[lane].kind == U_SHIFT))) ||
-             (emitting_uop[lane].kind == U_LD &&
-              (emitting_uop[lane].op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) &&
-              !emitting_uop[lane].address_counted &&
-              emitting_uop[lane].a.size == 2'd2 && !emitting_uop[lane].a.high8));
-        assign merge_ld_b_cand[lane] = ENABLE_PARTIAL_MERGE &&
-            destination_valid[lane] && (destination[lane] < 5'd8) && (destination_lane[lane].size < 2'd2) &&
-            !emitting_uop[lane].b.imm && (emitting_uop[lane].b.selector == {3'd0, destination[lane]}) &&
-            emitting_uop[lane].b.size == 2'd2 && !emitting_uop[lane].b.high8 &&
-            emitting_uop[lane].kind == U_LD &&
-            (emitting_uop[lane].op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) &&
-            !emitting_uop[lane].address_counted;
+        assign merge_a_cand[lane]    = ENABLE_PARTIAL_MERGE && lane_int_dec[lane].merge_a_ok;
+        assign merge_ld_b_cand[lane] = ENABLE_PARTIAL_MERGE && lane_int_dec[lane].merge_ld_b_ok;
     end
 
     // ---- Fig. 12 RAT array 1220 -----------------------------------------------
@@ -339,14 +313,10 @@ module rat
             in_place_merge_ok = 1'b0;
             dest_full_ready   = 1'b0;
             if (destination_valid[lane] && destination[lane] < 5'd8) begin
-                same_reg_zero = (u.kind == U_ALU) && (u.op inside {ALU_XOR, ALU_SUBT}) &&
-                    !u.a.imm && !u.b.imm && (u.a.selector == u.b.selector) &&
-                    (u.a.size == u.b.size) && (u.a.high8 == u.b.high8);
-                zext_from8 = ((u.kind == U_MOV && u.op == 5'd0 && u.dest_size_override && u.size == 2'd0) ||
-                              (u.kind == U_LD && u.op == LD_ZX8));
-                zext_from16 = ((u.kind == U_MOV && u.op == 5'd0 && u.dest_size_override && u.size == 2'd1) ||
-                               (u.kind == U_LD && u.op == LD_ZX16));
-                zext_pw = is_zext_partial_writer(u);
+                same_reg_zero = pdec.same_reg_zero;
+                zext_from8    = pdec.zext_from8;
+                zext_from16   = pdec.zext_from16;
+                zext_pw       = pdec.zext_pw;
                 if (dl.size == 2'd2) begin
                     n24 = same_reg_zero || pdec.z24_imm || zext_from8 || (u.kind == U_SET);
                     n16 = n24 || pdec.z16_imm || zext_from16;
@@ -378,7 +348,7 @@ module rat
                 // 21H: evaluate RRF-load merge and ALU/MOV/LD in-place merge in parallel
                 // instead of chaining `eff_lane` serially through `load_rrf_merge_mode`.
                 load_rrf_ok = ENABLE_PARTIAL_MERGE && (dl.size < 2'd2) && !zext_promote_32 && !dl.high8 &&
-                    (u.kind == U_LD) && (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted &&
+                    pdec.ld_rrf_uop &&
                     ((dl.size == 2'd0 && p24_rrf) || (dl.size == 2'd1 && p16_rrf));
                 if (load_rrf_ok) begin
                     load_rrf_merge_mode[lane] = (dl.size == 2'd0) ? 2'd1 : 2'd2;
@@ -782,8 +752,11 @@ module rat
 
     // ---- Fig. 12 priority write logic 1210 --------------------------------------
     // 21L: youngest accepted writer updates each map after retirement release.
+    // Separate per-register `low_pos_we` / `low_pos_d` from `low_in_rob_d` so
+    // late `retire_valid` never enters `low_q[regno].position` CE cones.
+    logic [NLOG_INT-1:0] low_in_rob_d, low_pos_we;
+    logic [5:0]          low_pos_d[NLOG_INT];
     always_comb begin : map_updates
-        low_d = low_released;
         high_d = high_released;
         cf_d = cf_released;
         oszap_d = oszap_released;
@@ -793,32 +766,37 @@ module rat
         spec_hi24_rrf_d  = spec_hi24_rrf_q;
         spec_hi16_rrf_d  = spec_hi16_rrf_q;
         low_size_d       = low_size_q;
+        for (int regno = 0; regno < NLOG_INT; regno++) begin
+            low_in_rob_d[regno] = low_released[regno].in_rob;
+            low_pos_we[regno]   = 1'b0;
+            low_pos_d[regno]    = low_q[regno].position;
+        end
         // New writers override matching retirement releases on the same edge.
-        if (|accept) begin
-            for (int lane = 0; lane < LANES; lane++) begin
-                if (accept[lane] && ready_mask[lane]) begin
-                    if (destination_valid[lane]) begin
-                        if (!eff_lane[lane].high8 || eff_lane[lane].size != 0) begin
-                            low_d[destination[lane]] = '{1'b1, destination_tag[lane][5:0]};
-                            if (destination[lane] < 5'd8)
-                                low_size_d[destination[lane][2:0]] = eff_lane[lane].size;
-                        end
-                        if (destination[lane] < 4 && (eff_lane[lane].high8 || eff_lane[lane].size != 0))
-                            high_d[destination[lane][1:0]] = '{1'b1, destination_tag[lane], eff_lane[lane].size};
-                        if (destination[lane] < 5'd8) begin
-                            spec_hi24_zero_d[destination[lane][2:0]] = lane_next_hi24[lane];
-                            spec_hi16_zero_d[destination[lane][2:0]] = lane_next_hi16[lane];
-                            spec_hi24_rrf_d[destination[lane][2:0]]  = lane_next_hi24_rrf[lane];
-                            spec_hi16_rrf_d[destination[lane][2:0]]  = lane_next_hi16_rrf[lane];
-                            if (destination[lane] < 5'd4)
-                                spec_hi8_zero_d[destination[lane][1:0]] = lane_next_hi8[lane];
-                        end
+        for (int lane = 0; lane < LANES; lane++) begin
+            if (low_write[lane]) begin
+                low_in_rob_d[destination[lane]] = 1'b1;
+                low_pos_we[destination[lane]]   = 1'b1;
+                low_pos_d[destination[lane]]    = destination_tag[lane][5:0];
+                if (destination[lane] < 5'd8)
+                    low_size_d[destination[lane][2:0]] = eff_lane[lane].size;
+            end
+            if (accept[lane] && ready_mask[lane]) begin
+                if (destination_valid[lane]) begin
+                    if (destination[lane] < 4 && (eff_lane[lane].high8 || eff_lane[lane].size != 0))
+                        high_d[destination[lane][1:0]] = '{1'b1, destination_tag[lane], eff_lane[lane].size};
+                    if (destination[lane] < 5'd8) begin
+                        spec_hi24_zero_d[destination[lane][2:0]] = lane_next_hi24[lane];
+                        spec_hi16_zero_d[destination[lane][2:0]] = lane_next_hi16[lane];
+                        spec_hi24_rrf_d[destination[lane][2:0]]  = lane_next_hi24_rrf[lane];
+                        spec_hi16_rrf_d[destination[lane][2:0]]  = lane_next_hi16_rrf[lane];
+                        if (destination[lane] < 5'd4)
+                            spec_hi8_zero_d[destination[lane][1:0]] = lane_next_hi8[lane];
                     end
-                    if (cf_write[lane])
-                        cf_d = '{1'b1, destination_tag[lane], flags_write_mask[lane][0]};
-                    if (oszap_write[lane])
-                        oszap_d = '{1'b1, destination_tag[lane], flags_write_mask[lane][5:1]};
                 end
+                if (cf_write[lane])
+                    cf_d = '{1'b1, destination_tag[lane], flags_write_mask[lane][0]};
+                if (oszap_write[lane])
+                    oszap_d = '{1'b1, destination_tag[lane], flags_write_mask[lane][5:1]};
             end
         end
     end
@@ -881,7 +859,11 @@ module rat
             spec_hi16_rrf_q  <= 8'hff;
             low_size_q       <= '{default: 2'd0};
         end else begin
-            low_q <= low_d;
+            for (int regno = 0; regno < NLOG_INT; regno++) begin
+                low_q[regno].in_rob <= low_in_rob_d[regno];
+                if (low_pos_we[regno])
+                    low_q[regno].position <= low_pos_d[regno];
+            end
             high_q <= high_d;
             cf_q <= cf_d;
             oszap_q <= oszap_d;

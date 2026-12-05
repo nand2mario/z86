@@ -528,6 +528,13 @@ package z86_uop_pkg;
         logic       z8_lo_imm;
         logic       merge_b_base;
         logic       merge_b_cs_dep;
+        logic       merge_a_ok;
+        logic       merge_ld_b_ok;
+        logic       same_reg_zero;
+        logic       zext_from8;
+        logic       zext_from16;
+        logic       zext_pw;
+        logic       ld_rrf_uop;
     } rat_int_predec_t;
 
     typedef struct packed {
@@ -558,17 +565,27 @@ package z86_uop_pkg;
         fp_rat_dec_t     fp_dec;
     } rat_predec_t;
 
+    function automatic logic is_zext_partial_writer_uop(input uop_t u);
+        return (u.kind == U_LD    && (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY})) ||
+               (u.kind == U_ALU   && !(u.op inside {ALU_AAA, ALU_AAS, ALU_DAA, ALU_DAS, ALU_SUB_NZ})) ||
+               (u.kind == U_MOV   && (u.op == 5'd0)) ||
+               (u.kind == U_FP    && (u.op == FP_OP_MERGE)) ||
+               (u.kind == U_SHIFT) ||
+               (u.kind == U_SET);
+    endfunction
+
     function automatic rat_int_predec_t compute_rat_int_predec(input uop_t u);
         rat_int_predec_t r;
         extraction_t dl_p;
-        logic gpr_partial_b0;
+        logic gpr_partial, gpr_partial_b0, ld_plain;
         logic imm_ok, a_is_zero, a_is_pay, b_is_zero, b_is_pay;
         logic imm_mov_zero, imm_mov_pay, imm_and_zero, imm_and_pay;
         logic imm_shr_hi24, imm_shr_hi16;
         logic imm_hi16_z, imm_mid8_z, imm_lo8_z, imm_hi24_z;
         dl_p           = written_lane(u);
-        gpr_partial_b0 = (u.dest != 8'(NONE)) && (u.dest < 8'd8) && (dl_p.size < 2'd2) &&
-                         u.b.imm && (u.b.selector == 8'(LITERAL_ZERO));
+        gpr_partial    = (u.dest != 8'(NONE)) && (u.dest < 8'd8) && (dl_p.size < 2'd2);
+        gpr_partial_b0 = gpr_partial && u.b.imm && (u.b.selector == 8'(LITERAL_ZERO));
+        ld_plain       = (u.kind == U_LD) && (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted;
         imm_ok       = !u.immediate_rom;
         a_is_zero    = (u.a.selector == LITERAL_ZERO);
         a_is_pay     = (u.a.selector == LITERAL_PAYLOAD);
@@ -598,10 +615,28 @@ package z86_uop_pkg;
             ((u.kind == U_MOV && u.op == 5'd0) ||
              (u.kind == U_SET) ||
              (u.kind == U_SEXT) ||
-             (u.kind == U_LD && (dl_p.size == 2'd0) &&
-              (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted));
-        r.merge_b_cs_dep   = gpr_partial_b0 && (u.kind == U_LD) && (dl_p.size == 2'd1) &&
-            (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted;
+             (ld_plain && (dl_p.size == 2'd0)));
+        r.merge_b_cs_dep   = gpr_partial_b0 && ld_plain && (dl_p.size == 2'd1);
+        r.merge_a_ok       = gpr_partial &&
+            !u.a.imm && (u.a.selector == u.dest) &&
+            ((!dl_p.high8 &&
+              ((u.kind == U_ALU &&
+                !(u.op inside {ALU_AAA, ALU_AAS, ALU_DAA, ALU_DAS, ALU_SUB_NZ}) &&
+                !(u.flags_local && u.flags_read)) ||
+               (u.kind == U_SHIFT))) ||
+             (ld_plain && u.a.size == 2'd2 && !u.a.high8));
+        r.merge_ld_b_ok    = gpr_partial &&
+            !u.b.imm && (u.b.selector == u.dest) &&
+            u.b.size == 2'd2 && !u.b.high8 && ld_plain;
+        r.same_reg_zero    = (u.kind == U_ALU) && (u.op inside {ALU_XOR, ALU_SUBT}) &&
+            !u.a.imm && !u.b.imm && (u.a.selector == u.b.selector) &&
+            (u.a.size == u.b.size) && (u.a.high8 == u.b.high8);
+        r.zext_from8       = ((u.kind == U_MOV && u.op == 5'd0 && u.dest_size_override && u.size == 2'd0) ||
+                              (u.kind == U_LD && u.op == LD_ZX8));
+        r.zext_from16      = ((u.kind == U_MOV && u.op == 5'd0 && u.dest_size_override && u.size == 2'd1) ||
+                              (u.kind == U_LD && u.op == LD_ZX16));
+        r.zext_pw          = is_zext_partial_writer_uop(u);
+        r.ld_rrf_uop       = ld_plain;
         return r;
     endfunction
 

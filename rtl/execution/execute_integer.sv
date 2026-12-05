@@ -28,6 +28,7 @@ module execute_integer
     input  logic [1:0]         segment_cpl,
     input  logic [15:0]        segments[6],
     output writeback_t         candidate,
+    output writeback_t         bypass_candidate,
     output logic               supported
 );
     // Architectural EFLAGS modification masks & 619 SIGEVENT / CREG.1CF / REG.37 protocol constants.
@@ -84,6 +85,178 @@ module execute_integer
         assign shift_flags = 32'd0;
         assign shift_mask = 32'd0;
     end
+    // 33: shared effective-address calculation for U_EA (LEA / ADDR_ADD / EA_STRIDE)
+    // reused by both `bypass_candidate` and full `candidate`.
+    logic [31:0] ea_disp_c, ea_raw_c, ea_offset_c;
+    assign ea_disp_c   = (payload.u.op == EA_STRIDE && rrf_flags[10]) ?
+                         (32'd0 - payload.u.address.displacement) : payload.u.address.displacement;
+    assign ea_raw_c    = payload.a[31:0] +
+                         (payload.b[31:0] << (payload.u.address.enabled ? payload.u.address.scale : 2'd0)) +
+                         (payload.u.address.enabled ? ea_disp_c : 32'd0);
+    assign ea_offset_c = (!payload.u.address.enabled || !payload.u.address.addr32) ?
+                         {16'd0, ea_raw_c[15:0]} : ea_raw_c;
+
+    // 33: fast EU-bypass payload restricted strictly to `is_eu_bypass_producer`
+    // integer kinds (zero dependence on `control_read_data`, `U_SYSTEM`, `U_FLAGS`,
+    // `U_SEG`, `U_BAD`, `U_BIT`, `U_DOUBLE_SHIFT`, `U_BR`, `ALU_SUB_NZ`, `MOV_FLAG_EXTRACT`,
+    // or fault decode; severs `control_registers -> eu_bypass0 -> rs_buffer`).
+    always_comb begin : calculate_bypass
+        execute_t u;
+        logic [63:0] a, b, v;
+        logic [31:0] a32, b32, f, fl;
+        u   = payload.u;
+        a   = payload.a;
+        b   = payload.b;
+        a32 = a[31:0];
+        b32 = b[31:0];
+        f   = unpack_execution_flags(payload.flags);
+        v   = 64'd0;
+        fl  = f;
+        bypass_candidate           = '0;
+        bypass_candidate.tag       = payload.tag;
+        bypass_candidate.flag_mask = u.mask;
+        case (u.kind)
+            U_MOV: begin
+                if (PORT1_ALU) begin
+                    case (u.op)
+                        MOV_BSWAP: begin
+                            v = {32'd0, a32[7:0], a32[15:8], a32[23:16], a32[31:24]};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_EXTRACT_HI16: begin
+                            v = {48'd0, a[31:16]};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_TRANSPORTUIP: begin
+                            v = {32'd0, a32};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_FPEXTRACT_FLAGS: begin
+                            v = {58'd0, pack_flags(f) & payload.flags_valid};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        default: begin
+                            logic top_bit_mov;
+                            v = {32'd0, a32 & sizemask(u.size)};
+                            top_bit_mov = u.size == 2'd0 ? v[7] : u.size == 2'd1 ? v[15] : v[31];
+                            bypass_candidate.local_flags = '{
+                                value: (v[31:0] == 32'd0 ? 6'h08 : 6'h00) | (top_bit_mov ? 6'h10 : 6'h00),
+                                valid: 6'h3f
+                            };
+                        end
+                    endcase
+                end else begin
+                    case (u.op)
+                        MOV_BSWAP: begin
+                            v = {32'd0, a32[7:0], a32[15:8], a32[23:16], a32[31:24]};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_EXTRACT_HI32: begin
+                            v = {32'd0, a[63:32]};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_EXTRACT_HI16: begin
+                            v = {48'd0, a[31:16]};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_CONCAT: begin
+                            int wbits;
+                            wbits = 8 << u.size;
+                            v = ((a & sizemask64(u.size)) << wbits) | (b & sizemask64(u.size));
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_WUINSERT_FLAGS: begin
+                            v = a;
+                            bypass_candidate.fp_hi = payload.a_fp;
+                            fl = (f & ~FM) | unpack_flags(b[5:0]);
+                            bypass_candidate.local_flags = '{value: b[5:0], valid: 6'h3f};
+                            bypass_candidate.count_packet = '{valid: 1'b1, size: 2'd0, count: b[4:0]};
+                        end
+                        MOV_MOVEMERGEFLGS: begin
+                            v = b & sizemask64(u.size);
+                            bypass_candidate.fp_hi = payload.b_fp;
+                            bypass_candidate.local_flags.value = pack_flags(f) & payload.flags_valid;
+                            bypass_candidate.local_flags.valid = payload.flags_valid;
+                        end
+                        MOV_TRANSPORTUIP: begin
+                            v = {32'd0, a32};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_FPEXTRACT_FLAGS: begin
+                            v = {58'd0, pack_flags(f) & payload.flags_valid};
+                            bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        default: begin
+                            logic top_bit_mov;
+                            v = a & sizemask64(u.size);
+                            top_bit_mov = u.size == 2'd0 ? v[7] : u.size == 2'd1 ? v[15] : u.size == 2'd2 ? v[31] : v[63];
+                            bypass_candidate.local_flags = '{
+                                value: (v == 64'd0 ? 6'h08 : 6'h00) | (top_bit_mov ? 6'h10 : 6'h00),
+                                valid: 6'h3f
+                            };
+                        end
+                    endcase
+                end
+            end
+            U_SET: v = {63'd0, cond(u.op, f)};
+            U_SELECT: begin
+                logic sel_take;
+                sel_take = cond(u.op, f);
+                v = sel_take ? a : b;
+                if (!PORT1_ALU) bypass_candidate.fp_hi = sel_take ? payload.a_fp : payload.b_fp;
+                bypass_candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+            end
+            U_ALU: begin
+                v  = {32'd0, alu_result & sizemask(u.size)};
+                fl = alu_flags;
+                if (alu_packet) begin
+                    bypass_candidate.local_flags.value = pack_flags(alu_flags);
+                    bypass_candidate.local_flags.valid = 6'h3f;
+                end
+            end
+            U_FLAG_MERGE: if (!PORT1_ALU) begin
+                v = b & sizemask64(u.size);
+                bypass_candidate.fp_hi = payload.b_fp;
+                bypass_candidate.local_flags.value = pack_flags(f) & payload.flags_valid;
+                bypass_candidate.local_flags.valid = payload.flags_valid;
+            end
+            U_EA: begin
+                v = {32'd0, ea_offset_c};
+            end
+            U_SHIFT: if (!PORT1_ALU) begin
+                v = {32'd0, shift_result};
+                fl = (f & ~shift_mask) | (shift_flags & shift_mask);
+                bypass_candidate.flag_mask = u.mask & pack_flags(shift_mask);
+                if (b32[4:0] != 5'd0)
+                    bypass_candidate.local_flags = '{value: pack_flags(fl) & pack_flags(shift_mask), valid: pack_flags(shift_mask)};
+                else
+                    bypass_candidate.local_flags = '{value: pack_flags(f), valid: 6'h3f};
+            end
+            U_SEXT: begin
+                if (u.op == SEXT_SIGN_WORD) v = {32'd0, a32[15] ? 32'hffff : 32'd0};
+                else if (u.op == SEXT_WORD) v = {32'd0, {16{a32[15]}}, a32[15:0]};
+                else v = {32'd0, {24{a32[7]}}, a32[7:0]};
+                bypass_candidate.local_flags = '{
+                    value: (v[31:0] == 32'd0 ? 6'h08 : 6'h00) | (v[31] ? 6'h10 : 6'h00),
+                    valid: 6'h3f
+                };
+            end
+            default: ;
+        endcase
+        if (u.merge_mode != 2'd0) begin
+            logic [31:0] hi_src;
+            hi_src = u.merge_from_b ? b32 : a32;
+            case (u.merge_mode)
+                2'd1: v = {32'd0, hi_src[31:8], v[7:0]};
+                2'd2: v = {32'd0, hi_src[31:16], v[7:0], hi_src[7:0]};
+                2'd3: v = {32'd0, hi_src[31:16], v[15:0]};
+                default: ;
+            endcase
+        end
+        bypass_candidate.data  = PORT1_ALU ? {31'd0, v[32:0]} : v;
+        bypass_candidate.flags = fl;
+    end
+
     // 33: calculate integer/packet/flag result and attached local predicates.
     always_comb begin : calculate
         execute_t u;
@@ -112,7 +285,35 @@ module execute_integer
             supported = 0;
         end else case (u.kind)
             U_MOV: begin
-                case (u.op)
+                if (PORT1_ALU) begin
+                    case (u.op)
+                        MOV_BSWAP: begin
+                            v = {32'd0, a32[7:0], a32[15:8], a32[23:16], a32[31:24]};
+                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_EXTRACT_HI16: begin
+                            v = {48'd0, a[31:16]};
+                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_TRANSPORTUIP: begin
+                            v = {32'd0, a32};
+                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        MOV_FPEXTRACT_FLAGS: begin
+                            v = {58'd0, pack_flags(f) & payload.flags_valid};
+                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        end
+                        default: begin
+                            logic top_bit_mov;
+                            v = {32'd0, a32 & sizemask(u.size)};
+                            top_bit_mov = u.size == 2'd0 ? v[7] : u.size == 2'd1 ? v[15] : v[31];
+                            candidate.local_flags = '{
+                                value: (v[31:0] == 32'd0 ? 6'h08 : 6'h00) | (top_bit_mov ? 6'h10 : 6'h00),
+                                valid: 6'h3f
+                            };
+                        end
+                    endcase
+                end else case (u.op)
                     MOV_BSWAP: begin
                         v = {32'd0, a32[7:0], a32[15:8], a32[23:16], a32[31:24]};
                         candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
@@ -384,9 +585,9 @@ module execute_integer
                     end
                 end
             end
-            U_FLAG_MERGE: begin
+            U_FLAG_MERGE: if (!PORT1_ALU) begin
                 v = b & sizemask64(u.size);
-                if (!PORT1_ALU) candidate.fp_hi = payload.b_fp;
+                candidate.fp_hi = payload.b_fp;
                 candidate.local_flags.value = pack_flags(f) & payload.flags_valid;
                 candidate.local_flags.valid = payload.flags_valid;
             end
@@ -394,12 +595,7 @@ module execute_integer
                 // Generated LEA and 619 ADDR_ADD use the renamed base/index pair
                 // plus captured displacement (DF-signed when u.op == EA_STRIDE).
                 // Real memory accesses always route through AGU (Ports 2/3).
-                logic [31:0] ea_disp;
-                ea_disp = (u.op == EA_STRIDE && rrf_flags[10]) ?
-                    (32'd0 - u.address.displacement) : u.address.displacement;
-                offset = a32 + (b32 << (u.address.enabled ? u.address.scale : 2'd0)) +
-                    (u.address.enabled ? ea_disp : 32'd0);
-                if (!u.address.enabled || !u.address.addr32) offset = {16'd0, offset[15:0]};
+                offset = ea_offset_c;
                 v = {32'd0, offset};
                 if (!PORT1_ALU && u.op == EA_REG37_FINAL && control_protocol.reg37_phase != REG37_IDLE)
                     eventcode = 8'd255;
@@ -716,7 +912,7 @@ module execute_integer
             end else begin
                 supported = 0;
             end
-            U_BAD: begin
+            U_BAD: if (!PORT1_ALU) begin
                 if (u.op[4]) begin
                     // 33: fetch-side #PF carries fault_linear in a32 and 4-bit error code in u.op[3:0].
                     v = {a32, 28'd0, u.op[3:0]};

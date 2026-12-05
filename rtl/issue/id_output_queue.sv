@@ -84,6 +84,7 @@ module id_output_queue
         logic        dest_size_override;
         logic [1:0]  dest_size;
         flag_mask_t  mask;
+        logic        mask_is_eflags;
         logic        flags_read, flags_local;
         flag_mask_t  required_flags;
         logic        address_counted;
@@ -124,7 +125,9 @@ module id_output_queue
     localparam bit STORE_PREDEC = (LANES >= 2);
     function automatic auop_rat_t pack_auop_rat(input uop_t u);
         auop_rat_t r;
+        logic is_ef;
         r = '0;
+        is_ef = uop_mask_is_eflags(u.kind);
         r.kind               = u.kind;
         r.op                 = u.op;
         r.a_imm              = u.a.imm;
@@ -140,7 +143,8 @@ module id_output_queue
         r.high8              = u.high8;
         r.dest_size_override = u.dest_size_override;
         r.dest_size          = u.dest_size;
-        r.mask               = uop_mask_is_eflags(u.kind) ? u.mask : u.aux.raw;
+        r.mask               = is_ef ? u.mask : u.aux.raw;
+        r.mask_is_eflags     = is_ef;
         r.flags_read         = u.flags_read;
         r.flags_local        = u.flags_local;
         r.required_flags     = u.required_flags;
@@ -173,8 +177,8 @@ module id_output_queue
             b: '{imm: r.b_imm, selector: {2'b00, r.b_selector}, size: r.b_size, high8: r.b_high8},
             dest: {2'b00, r.dest}, size: r.size,
             dest_size_override: r.dest_size_override, dest_size: r.dest_size, op: r.op,
-            mask: uop_mask_is_eflags(r.kind) ? r.mask : 6'd0,
-            aux: uop_mask_is_eflags(r.kind) ? 6'd0 : r.mask,
+            mask: r.mask_is_eflags ? r.mask : 6'd0,
+            aux: r.mask_is_eflags ? 6'd0 : r.mask,
             flags_read: r.flags_read, high8: r.high8,
             flags_local: r.flags_local, required_flags: r.required_flags,
             seg: c.seg, address_enabled: c.address_enabled, addr32: c.addr32,
@@ -355,7 +359,12 @@ module id_output_queue
     for (genvar fl = 0; fl < 6; fl++) begin : gen_lane_feedback
         assign lane_has_feedback[fl] = (fl < 4) &&
             z86_pkg::has_ms_feedback(input_uops[fl].kind, input_uops[fl].op);
-        assign in_rat[fl] = (fl < IN_LANES) ? pack_auop_rat(input_uops[fl]) : '0;
+        // 16L: fold `input_bad_mask` into stored `in_rat` (eliminates late Stage-21 `sel_bad`
+        // mux across `rat`/`fp_rat`). Note simple decoders D1/D2 (`fl >= 4`) can emit 1-uop
+        // x87 instructions (FLD ST(i), FXCH, FADD/FMUL reg), so keep `decode_fp_rat_uop` on all lanes.
+        assign in_rat[fl] = (fl < IN_LANES) ?
+            (input_bad_mask[fl] ? pack_auop_rat(bad_uop(BAD_UNSUPPORTED))
+                                : pack_auop_rat(input_uops[fl])) : '0;
     end
 
     // Stage 16 — compute per-lane FIFO write positions and header-bank write addresses.
@@ -430,8 +439,10 @@ module id_output_queue
                 end else
 `endif
                 if (reset_n && push && input_mask[lane]) begin
-                    ctrl_ram[position[lane]] <= pack_auop_control(input_uops[lane]);
-                    simm_ram[position[lane]] <= pack_simm(input_uops[lane]);
+                    ctrl_ram[position[lane]] <= input_bad_mask[lane] ?
+                        pack_auop_control(bad_uop(BAD_UNSUPPORTED)) : pack_auop_control(input_uops[lane]);
+                    simm_ram[position[lane]] <= input_bad_mask[lane] ?
+                        pack_simm(bad_uop(BAD_UNSUPPORTED)) : pack_simm(input_uops[lane]);
                     if (RAT_HDR_IN_RAM)
                         rat_ram[position[lane]] <= in_rat[lane][$bits(auop_rat_t)-1 -: RAT_RAM_BITS];
                 end
@@ -572,9 +583,8 @@ module id_output_queue
                 endcase
             end
         end
-        assign uop[lane] = sel_bad ? bad_uop(BAD_UNSUPPORTED) :
-            compose_duop(selected_u[lane], RAT_HDR_IN_RAM ? selected_rat : row_rat_q[hi], selected_simm[lane]);
-        assign rat_predec[lane] = (!STORE_PREDEC || sel_bad) ?
+        assign uop[lane] = compose_duop(selected_u[lane], RAT_HDR_IN_RAM ? selected_rat : row_rat_q[hi], selected_simm[lane]);
+        assign rat_predec[lane] = !STORE_PREDEC ?
             '{int_dec: '{guaranteed_fmask: 6'd0, default: 1'b0}, fp_dec: '0} :
             (RAT_HDR_IN_RAM ? selected_rat.predec : row_rat_q[hi].predec);
         assign feedback_token[lane] = stop_token_q;
@@ -686,8 +696,10 @@ module id_output_queue
                     bac_writer_q[bank]   <= 2'd3;
                 end
                 if (push && bank_valid[bank]) begin
+`ifndef SYNTHESIS
                     assert (!bank_live[bank])
                         else $fatal(1, "Stream queue push overwrote live bank %0d", bank);
+`endif
                     bank_live[bank]           <= 1'b1;
                     row_bad_q[bank]           <= input_bad_mask[src];
                     row_first_q[bank]         <= w_first;

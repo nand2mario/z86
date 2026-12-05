@@ -82,12 +82,14 @@ module memory_access
                         skid_valid_q <= 1'b0;
                     end
                 end else begin
+                    // 41–43: preload skid payload independent of late `request_ready` (`d_ready`);
+                    // when `request_ready` is high, `skid_valid_q` stays 0 so the preload is dead.
+                    if (candidate_valid) skid_request_q <= candidate;
                     if (request_ready) begin
                         held_valid <= candidate_valid;
                         if (candidate_valid) held_request <= candidate;
                     end else if (candidate_valid) begin
                         skid_valid_q <= 1'b1;
-                        skid_request_q <= candidate;
                     end
                 end
             end else begin

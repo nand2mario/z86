@@ -6,6 +6,7 @@ module load_buffer
     parameter int LOADS             = NL,
     parameter int DATA_BYTES        = 4,
     parameter bit USE_DATA_RAM      = 0,
+    parameter bit USE_SLOT_GEN      = 1'b0,
     parameter logic [31:0] CACHEABLE_LIMIT = 32'h0800_0000,
     parameter int INDEX_BITS        = $clog2(LOADS),
     parameter int COUNT_BITS        = $clog2(LOADS + 1)
@@ -60,6 +61,7 @@ module load_buffer
     output logic [63:0]           comp_read_data,
     output load_entry_t           entries[LOADS],
     output logic [LOADS-1:0]      wait_complete_out,
+    output logic [LOADS-1:0][3:0] slot_gen_out,
     output logic [COUNT_BITS-1:0] used,
     output logic [INDEX_BITS-1:0] head      // Oldest row: loads age in position order.
 );
@@ -96,6 +98,9 @@ module load_buffer
     logic [63:0] entries_data_q[LOADS], data_d[LOADS];
     logic [LOADS-1:0] data_we;
     logic [LOADS-1:0] wait_complete_on_q, wait_complete_off_q;
+    logic [LOADS-1:0] is_wait_q;
+    logic [LOADS-1:0][3:0] slot_gen_q;
+    assign slot_gen_out = slot_gen_q;
     logic [INDEX_BITS-1:0] tail;
     logic [COUNT_BITS-1:0] release_count;
     logic [LOADS-1:0] releasing, address_match, accepting, publishing, forward_data_we;
@@ -258,9 +263,12 @@ module load_buffer
     wire resp_is_load = (response_tag[31:29] == 3'b001);
     wire [INDEX_BITS-1:0] resp_slot = response_tag[16 +: INDEX_BITS];
     wire resp_slot_wait_complete = a20_enable ? wait_complete_on_q[response_slot_fast] : wait_complete_off_q[response_slot_fast];
+    wire resp_slot_id_match = USE_SLOT_GEN ?
+        (slot_gen_q[response_slot_fast] == response_tag[23:20]) :
+        (entries[response_slot_fast].tag == response_tag[15:0]);
     assign any_row_wait_will_complete =
-        resp_is_load && (entries[response_slot_fast].phase == LB_WAIT) &&
-        (entries[response_slot_fast].tag == response_tag[15:0]) && resp_slot_wait_complete;
+        resp_is_load && is_wait_q[response_slot_fast] &&
+        resp_slot_id_match && resp_slot_wait_complete;
     assign response_complete = response_valid && any_row_wait_will_complete;
     assign resp_wait_index   = response_slot_rep[1];
     // 81/82: select the unique LB_WAIT row matching `response_tag` and run a single 64-bit byte merge.
@@ -527,14 +535,22 @@ module load_buffer
                 non_accept_dyn.phase = wait_completing[row] ? LB_COMPLETE : LB_READY;
             end
             if (publishing[row]) non_accept_dyn.phase = LB_PUBLISHED;
-            if (releasing[row])  non_accept_dyn.phase = LB_FREE;
-            if (reserving_row) begin
-                non_accept_dyn.phase           = LB_RESERVED;
+            if (releasing[row]) begin
+                // Pre-clear forward_checked/have when returning to LB_FREE so late Stage-21
+                // `reserving_row` only toggles `phase[0]` (LB_FREE=3'b000 -> LB_RESERVED=3'b001).
+                non_accept_dyn.phase           = LB_FREE;
                 non_accept_dyn.forward_checked = 1'b0;
                 non_accept_dyn.have            = 8'd0;
             end
+            if (reserving_row) begin
+                non_accept_dyn.phase[0]        = 1'b1;
+            end
             dyn_d[row] = accepting[row] ? accept_dyn : non_accept_dyn;
-            if (clear) dyn_d[row].phase = LB_FREE;
+            if (clear) begin
+                dyn_d[row].phase           = LB_FREE;
+                dyn_d[row].forward_checked = 1'b0;
+                dyn_d[row].have            = 8'd0;
+            end
         end
 
         // Stage 41/42: update 64-bit LB data payload independently of Stage-21 reservation,
@@ -548,14 +564,20 @@ module load_buffer
             data_we[row] = address_data_we || forward_data_we[row] || waiting[row];
         end
 
-        // Stage 21/41/42/93: register 22-bit dynamic LB status and precomputed wait flags.
+        // Stage 21/41/42/93: register 22-bit dynamic LB status, 1-bit LB_WAIT cache,
+        // 4-bit per-slot generation tag, and precomputed wait flags.
         always_ff @(posedge clk) begin : register_dyn_status
             if (!reset_n) begin
                 dyn_q[row]               <= '0;
+                is_wait_q[row]           <= 1'b0;
+                slot_gen_q[row]          <= 4'd0;
                 wait_complete_on_q[row]  <= 1'b0;
                 wait_complete_off_q[row] <= 1'b0;
             end else begin
-                dyn_q[row] <= dyn_d[row];
+                dyn_q[row]     <= dyn_d[row];
+                is_wait_q[row] <= (dyn_d[row].phase == LB_WAIT);
+                if (clear || releasing[row])
+                    slot_gen_q[row] <= slot_gen_q[row] + 4'd1;
                 if (accepting[row]) begin
                     wait_complete_on_q[row]  <= shared_accept_wait_on;
                     wait_complete_off_q[row] <= shared_accept_wait_off;
@@ -646,9 +668,12 @@ module load_buffer
                 else $fatal(1, "Precomputed LB release disagreed with tag range");
                 if (ref_rel) ref_rel_cnt++;
                 if (entries[row].phase != LB_FREE) occupied++;
-                if (reserving && COUNT_BITS'(lb_sub_wrap(INDEX_BITS'(row), tail)) < reserve_count)
+                if (reserving && COUNT_BITS'(lb_sub_wrap(INDEX_BITS'(row), tail)) < reserve_count) begin
                     assert (!data_we[row])
                     else $fatal(1, "Stage-21 LB reservation collided with a live data write");
+                    assert (dyn_q[row].phase == LB_FREE && !dyn_q[row].forward_checked && dyn_q[row].have == 8'd0)
+                    else $fatal(1, "Stage-21 LB reservation targeted non-precleared row %0d", row);
+                end
                 // The registered return assembly must agree with the general
                 // merge for every entry it is allowed to publish. Only the
                 // same-edge accept case may differ, and there the general merge
@@ -673,6 +698,11 @@ module load_buffer
             else $fatal(1, "Precomputed LB release_count disagreed with released rows");
             assert (occupied == int'(used) && used <= COUNT_BITS'(LOADS))
             else $fatal(1, "Load occupancy mismatch");
+            if (USE_SLOT_GEN && response_valid && resp_is_load && is_wait_q[response_slot_fast]) begin
+                assert ((slot_gen_q[response_slot_fast] == response_tag[23:20]) ==
+                        (entries[response_slot_fast].tag == response_tag[15:0]))
+                    else $fatal(1, "LB 4-bit slot_gen_q diverged from 16-bit tag match");
+            end
             if (USE_DATA_RAM) begin
                 if (entries[comp_read_idx].phase == LB_COMPLETE)
                     assert (comp_read_data === entries_data_q[comp_read_idx])

@@ -126,17 +126,23 @@ module allocator_credits_core
             allowed[lane] = !stopped;
         end
     end
-    // Stage 21: RAT may compute names for held queue payload before late BAC
-    // header availability/recovery. The final accepted prefix below is the
-    // only map/ROB/RS write authority. An unaccepted older lane also masks all
-    // younger lanes, so speculative same-group forwarding cannot escape.
-    assign candidate = unstopped;
-    assign allowed_out = allowed;
+    // Stage 21: keep explicit synthesis barriers on credit/RAT/emit boundaries
+    // so Vivado pre-computes `candidate & allowed`, applies late `rename_ready`
+    // in 1 LUT2/LUT3, and does not dissolve credit cones into `rs_insert_valid`
+    // (fixes `HAPSPathLenReduct` crash on `combined_rat_ready_mask[0]`).
+    (* keep = "true", max_fanout = 32 *) logic [LANES-1:0] candidate_k, allowed_k, cand_allowed_k;
+    (* keep = "true", max_fanout = 32 *) logic [LANES-1:0] rename_ready_k, emit_accept_k, macro_accept_k;
+    assign candidate_k    = unstopped;
+    assign allowed_k      = allowed;
+    assign cand_allowed_k = candidate_k & allowed_k;
+    assign rename_ready_k = rename_ready;
+    assign emit_accept_k  = cand_allowed_k & rename_ready_k;
+    assign macro_accept_k = emit_accept_k & first;
 
-    // RAT returns the ready prefix after retirement and older-lane overrides.
-    // Resource eligibility is independent of RAT outputs: no grant/lookup loop.
-    assign emit_accept = candidate & rename_ready & allowed;
-    assign macro_accept = emit_accept & first;
+    assign candidate    = candidate_k;
+    assign allowed_out  = allowed_k;
+    assign emit_accept  = emit_accept_k;
+    assign macro_accept = macro_accept_k;
 
     assign flags_state_busy = flags_n != 0;
     assign flags_state_tag = flags_q[0];

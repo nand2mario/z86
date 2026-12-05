@@ -51,8 +51,6 @@ module retire_data
     logic [2:0] valid_q;
     retirement_payload_t slot_q[3];
     logic [5:0] slot_rob_q[3];
-    uop_tag_t   slot_tag_q[3];
-    uop_tag_t   slot_macro_q[3];
 
     logic [2:0] accept;
     logic [1:0] total_valid, total_accept, kept_count;
@@ -148,124 +146,71 @@ module retire_data
 
     // 92: compute compact next-slot muxes explicitly (4:1 per slot instead of dynamic write++ loop)
     // and keep reset/clear off the 3x200-bit payload FFs (`valid_q` gates all slot reads).
-    // Preserve active cap*_c nets so Vivado does not clone result_buffer's 3-bank ROB read muxes
-    // 3x across slot_q[0..2]; gate unused lanes < RETIRE_LANES so result_buffer prunes dead ports.
+    // Gate unused lanes >= RETIRE_LANES so result_buffer prunes dead ports; avoid `keep`
+    // pass-through LUT1 buffers (~645 LUT1s across cap0..2) so capture absorbs into slot muxes.
     logic [2:0]          next_valid_c, slot_we_c;
     retirement_payload_t cap0_c, cap1_c, cap2_c;
-    generate
-        if (RETIRE_LANES >= 2) begin : gen_cap0_kept
-            (* keep = "true" *) retirement_payload_t cap0_kept;
-            assign cap0_kept = capture(read_entry0);
-            assign cap0_c    = cap0_kept;
-        end else begin : gen_cap0_direct
-            assign cap0_c    = capture(read_entry0);
-        end
-        if (RETIRE_LANES >= 2) begin : gen_cap1
-            (* keep = "true" *) retirement_payload_t cap1_kept;
-            assign cap1_kept = capture(read_entry1);
-            assign cap1_c    = cap1_kept;
-        end else begin : no_cap1
-            assign cap1_c    = '0;
-        end
-        if (RETIRE_LANES >= 3) begin : gen_cap2
-            (* keep = "true" *) retirement_payload_t cap2_kept;
-            assign cap2_kept = capture(read_entry2);
-            assign cap2_c    = cap2_kept;
-        end else begin : no_cap2
-            assign cap2_c    = '0;
-        end
-    endgenerate
+    assign cap0_c = capture(read_entry0);
+    assign cap1_c = (RETIRE_LANES >= 2) ? capture(read_entry1) : '0;
+    assign cap2_c = (RETIRE_LANES >= 3) ? capture(read_entry2) : '0;
     retirement_payload_t next_slot_c[3];
     logic [5:0]          fill_base_slot_c, rslot0_c, rslot1_c, rslot2_c;
     logic [5:0]          next_slot_rob_c[3];
-    uop_tag_t            next_slot_tag_c[3], next_slot_macro_c[3];
-    uop_tag_t            rmacro0_c, rmacro1_c, rmacro2_c;
     logic [1:0]          next_total_c;
     assign fill_base_slot_c = remaining_q == 0 ? start_slot : next_slot_q;
     assign rslot0_c = fill_base_slot_c;
     assign rslot1_c = (RETIRE_LANES >= 2) ? rob_add_wrap(fill_base_slot_c, 6'd1) : 6'd0;
     assign rslot2_c = (RETIRE_LANES >= 3) ? rob_add_wrap(fill_base_slot_c, 6'd2) : 6'd0;
-    // 92: resolve next-cycle slot ROB indices, tags, and macro tags for both
-    // async FF capture (`SYNC_COMMIT_BRAM=0`) and Stage-92L sync BRAM addressing (`SYNC_COMMIT_BRAM=1`).
+    // 92: resolve next-cycle slot ROB indices and payload muxes.
     always_comb begin : compact_next_slots
-        uop_tag_t eff_macro, pf1_macro_eff_c;
-        eff_macro       = starting ? start_macro : macro_tag_q;
-        pf1_macro_eff_c = (prefetch1_macro != 0) ? prefetch1_macro : prefetch_macro;
-        rmacro0_c = (2'd0 < fill_count) ? eff_macro : prefetch_macro;
-        rmacro1_c = (RETIRE_LANES >= 2) ? ((2'd1 < fill_count) ? eff_macro : (2'd1 == fill_count ? prefetch_macro : pf1_macro_eff_c)) : '0;
-        rmacro2_c = (RETIRE_LANES >= 3) ? ((2'd2 < fill_count) ? eff_macro : (2'd2 == fill_count ? prefetch_macro : pf1_macro_eff_c)) : '0;
         next_total_c = kept_count + total_read;
         next_valid_c = {(RETIRE_LANES >= 3) && (next_total_c >= 2'd3),
                         (RETIRE_LANES >= 2) && (next_total_c >= 2'd2),
                         next_total_c >= 2'd1};
         // Slot 0: kept[0] when kept_count >= 1, else read_entry0.
         if (kept_count != 2'd0) begin
-            next_slot_c[0]       = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_q[1]       :
-                                   (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_q[2]       : slot_q[0];
-            next_slot_rob_c[0]   = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_rob_q[1]   :
-                                   (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_rob_q[2]   : slot_rob_q[0];
-            next_slot_tag_c[0]   = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_tag_q[1]   :
-                                   (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_tag_q[2]   : slot_tag_q[0];
-            next_slot_macro_c[0] = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_macro_q[1] :
-                                   (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_macro_q[2] : slot_macro_q[0];
+            next_slot_c[0]     = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_q[1]     :
+                                 (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_q[2]     : slot_q[0];
+            next_slot_rob_c[0] = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_rob_q[1] :
+                                 (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_rob_q[2] : slot_rob_q[0];
         end else begin
-            next_slot_c[0]       = cap0_c;
-            next_slot_rob_c[0]   = rslot0_c;
-            next_slot_tag_c[0]   = read_tag0;
-            next_slot_macro_c[0] = rmacro0_c;
+            next_slot_c[0]     = cap0_c;
+            next_slot_rob_c[0] = rslot0_c;
         end
         // Slot 1: kept[1] when kept_count >= 2, cap0 when kept_count == 1, else cap1.
         if (RETIRE_LANES < 2) begin
-            next_slot_c[1]       = '0;
-            next_slot_rob_c[1]   = 6'd0;
-            next_slot_tag_c[1]   = '0;
-            next_slot_macro_c[1] = '0;
+            next_slot_c[1]     = '0;
+            next_slot_rob_c[1] = 6'd0;
         end else if (kept_count >= 2'd2) begin
-            next_slot_c[1]       = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_q[2]       : slot_q[1];
-            next_slot_rob_c[1]   = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_rob_q[2]   : slot_rob_q[1];
-            next_slot_tag_c[1]   = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_tag_q[2]   : slot_tag_q[1];
-            next_slot_macro_c[1] = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_macro_q[2] : slot_macro_q[1];
+            next_slot_c[1]     = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_q[2]     : slot_q[1];
+            next_slot_rob_c[1] = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_rob_q[2] : slot_rob_q[1];
         end else if (kept_count == 2'd1) begin
-            next_slot_c[1]       = cap0_c;
-            next_slot_rob_c[1]   = rslot0_c;
-            next_slot_tag_c[1]   = read_tag0;
-            next_slot_macro_c[1] = rmacro0_c;
+            next_slot_c[1]     = cap0_c;
+            next_slot_rob_c[1] = rslot0_c;
         end else begin
-            next_slot_c[1]       = cap1_c;
-            next_slot_rob_c[1]   = rslot1_c;
-            next_slot_tag_c[1]   = read_tag1;
-            next_slot_macro_c[1] = rmacro1_c;
+            next_slot_c[1]     = cap1_c;
+            next_slot_rob_c[1] = rslot1_c;
         end
         // Slot 2: kept[2] (hold) when kept_count == 3, cap0/cap1/cap2 for kept_count == 2/1/0.
         if (RETIRE_LANES < 3) begin
-            next_slot_c[2]       = '0;
-            next_slot_rob_c[2]   = 6'd0;
-            next_slot_tag_c[2]   = '0;
-            next_slot_macro_c[2] = '0;
+            next_slot_c[2]     = '0;
+            next_slot_rob_c[2] = 6'd0;
         end else case (kept_count)
             2'd2: begin
-                next_slot_c[2]       = cap0_c;
-                next_slot_rob_c[2]   = rslot0_c;
-                next_slot_tag_c[2]   = read_tag0;
-                next_slot_macro_c[2] = rmacro0_c;
+                next_slot_c[2]     = cap0_c;
+                next_slot_rob_c[2] = rslot0_c;
             end
             2'd1: begin
-                next_slot_c[2]       = cap1_c;
-                next_slot_rob_c[2]   = rslot1_c;
-                next_slot_tag_c[2]   = read_tag1;
-                next_slot_macro_c[2] = rmacro1_c;
+                next_slot_c[2]     = cap1_c;
+                next_slot_rob_c[2] = rslot1_c;
             end
             2'd0: begin
-                next_slot_c[2]       = cap2_c;
-                next_slot_rob_c[2]   = rslot2_c;
-                next_slot_tag_c[2]   = read_tag2;
-                next_slot_macro_c[2] = rmacro2_c;
+                next_slot_c[2]     = cap2_c;
+                next_slot_rob_c[2] = rslot2_c;
             end
             default: begin
-                next_slot_c[2]       = slot_q[2];
-                next_slot_rob_c[2]   = slot_rob_q[2];
-                next_slot_tag_c[2]   = slot_tag_q[2];
-                next_slot_macro_c[2] = slot_macro_q[2];
+                next_slot_c[2]     = slot_q[2];
+                next_slot_rob_c[2] = slot_rob_q[2];
             end
         endcase
         slot_we_c[0] = next_valid_c[0] && (starting || total_accept != 2'd0 || !valid_q[0]);
@@ -340,20 +285,14 @@ module retire_data
             end
             always_ff @(posedge clk) begin : register_payload_rob_slots
                 if (!reset_n) begin
-                    slot_rob_q[k]   <= 6'd0;
-                    slot_tag_q[k]   <= '0;
-                    slot_macro_q[k] <= '0;
+                    slot_rob_q[k] <= 6'd0;
                 end else if (!clear && slot_we_c[k]) begin
-                    slot_rob_q[k]   <= next_slot_rob_c[k];
-                    slot_tag_q[k]   <= next_slot_tag_c[k];
-                    slot_macro_q[k] <= next_slot_macro_c[k];
+                    slot_rob_q[k] <= next_slot_rob_c[k];
                 end
             end
         end else begin : unused_slot
-            assign slot_q[k]       = '0;
-            assign slot_rob_q[k]   = 6'd0;
-            assign slot_tag_q[k]   = '0;
-            assign slot_macro_q[k] = '0;
+            assign slot_q[k]     = '0;
+            assign slot_rob_q[k] = 6'd0;
         end
     end
 endmodule

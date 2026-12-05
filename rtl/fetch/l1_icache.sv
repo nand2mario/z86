@@ -93,7 +93,8 @@ module l1_icache
     set_t snoop_set;
     tag_t snoop_tag;
     sb_sab_t      sb_sab_local_q;
-    logic [27:0]  sb_sab_line1_q[NST];
+    logic [7:0]   sb_sab_set1_q[NST];
+    logic [NST-1:0] sb_sab_wrap_q;
     logic         dcu_store_valid_local_q;
     logic [27:0]  dcu_store_set_local_q;
     logic smc_s2_valid_q, smc_s2_t1_hit_q;
@@ -108,22 +109,27 @@ module l1_icache
     // 12: tag compare against the stage-11 sample and the current valid bits.
     // Pre-match 8-bit page-offset line index (`req_addr[11:4]`, invariant across ITLB)
     // before qualifying with ITLB physical tag `[31:12]`, keeping `sab_conflict` local.
-    logic replay, cacheable, accept, hit, fresh_nosab;
+    logic replay, cacheable, accept, fresh_nosab;
+    (* max_fanout = 40 *) logic hit;
     (* keep = "true" *) logic sab_conflict, fresh;
     logic [WAYS-1:0]     hit_way;
-    logic [WAY_BITS-1:0] hit_way_idx;
+    (* max_fanout = 40 *) logic [WAY_BITS-1:0] hit_way_idx;
     logic [LINE_WORD_BITS-1:0] hit_word;
     logic [NST-1:0] sab_lo_match, sab_hi_match;
     logic dcu_lo_match;
-    // 12: compare pre-registered SAB line0/line1 against ITLB physical address (zero adders in Stage 12).
+    // 12: compare compressed SAB line0 + wrapped set1 against ITLB physical address
+    // using one shared `req_pfn_m1` subtractor (replaces 12x28b adders + 12x20b comparators).
     always_comb begin : stage12_sab_prematch
+        logic [19:0] req_pfn_m1;
+        req_pfn_m1 = req_addr[31:12] - 20'd1;
         for (int r = 0; r < NST; r++) begin
             logic lo0, lo1;
+            logic [19:0] exp_pfn;
             lo0 = sb_sab_local_q[r].valid && (sb_sab_local_q[r].line0[7:0] == req_addr[11:4]);
-            lo1 = sb_sab_local_q[r].valid && sb_sab_local_q[r].crosses_16b && (sb_sab_line1_q[r][7:0] == req_addr[11:4]);
+            lo1 = sb_sab_local_q[r].valid && sb_sab_local_q[r].crosses_16b && (sb_sab_set1_q[r] == req_addr[11:4]);
+            exp_pfn = (lo1 && sb_sab_wrap_q[r]) ? req_pfn_m1 : req_addr[31:12];
             sab_lo_match[r] = lo0 || lo1;
-            sab_hi_match[r] = (lo0 && (sb_sab_local_q[r].line0[27:8] == req_addr[31:12])) ||
-                              (lo1 && (sb_sab_line1_q[r][27:8] == req_addr[31:12]));
+            sab_hi_match[r] = sb_sab_local_q[r].line0[27:8] == exp_pfn;
         end
         dcu_lo_match = dcu_store_valid_local_q && (dcu_store_set_local_q[7:0] == req_addr[11:4]);
     end
@@ -269,7 +275,8 @@ module l1_icache
             miss_line <= 0; miss_id <= 0;
             snoop_s2 <= 0; snoop_set <= 0; snoop_tag <= 0;
             sb_sab_local_q <= '0;
-            for (int r = 0; r < NST; r++) sb_sab_line1_q[r] <= 28'd0;
+            for (int r = 0; r < NST; r++) sb_sab_set1_q[r] <= 8'd0;
+            sb_sab_wrap_q <= '0;
             dcu_store_valid_local_q <= 1'b0;
             dcu_store_set_local_q <= 28'd0;
             smc_s2_valid_q <= 0; smc_s2_t1_hit_q <= 0; smc_s2_line_q <= 0;
@@ -294,7 +301,10 @@ module l1_icache
             end
             // Local FF copy of MOB/DCU store set filters (US5434987) — breaks cross-chip path.
             sb_sab_local_q          <= sb_sab;
-            for (int r = 0; r < NST; r++) sb_sab_line1_q[r] <= sb_sab[r].line0 + 28'd1;
+            for (int r = 0; r < NST; r++) begin
+                sb_sab_set1_q[r] <= sb_sab[r].line0[7:0] + 8'd1;
+                sb_sab_wrap_q[r] <= (sb_sab[r].line0[7:0] == 8'hff);
+            end
             dcu_store_valid_local_q <= dcu_store_valid;
             dcu_store_set_local_q   <= dcu_store_set;
             // An install, an arriving snoop, or an overlapping SAB/DCU store in the sampled set outdates it.

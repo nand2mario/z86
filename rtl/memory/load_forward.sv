@@ -50,8 +50,9 @@ endmodule
 module load_forward_prealigned
     import z86_pkg::*;
 #(
-    parameter int STORES       = 8,
-    parameter int IDX_BITS     = $clog2(STORES)
+    parameter int STORES             = 8,
+    parameter int IDX_BITS           = $clog2(STORES),
+    parameter bit EXTERNAL_BANK_DATA = 1'b0
 ) (
     input  logic              a20_enable,
     input  logic              protect_uma,
@@ -72,6 +73,8 @@ module load_forward_prealigned
     input  logic [28:0]       store_qword1[STORES],
     input  logic [7:0][7:0]   store_bank_byte[STORES],
     input  logic [7:0]        store_bank_valid[STORES],
+    input  logic [7:0][7:0]   ext_bank_byte = '0,
+    output logic [7:0][IDX_BITS-1:0] fwd_bank_idx,
     output logic              blocked,
     output logic [7:0]        forwarded_have,
     output logic [63:0]       forwarded_data
@@ -125,10 +128,9 @@ module load_forward_prealigned
     // unwrapped (`row >= store_head`) segments and run a 3-level parallel 4-bit nibble
     // MSB encoder (zero serial ripple chain) so byte selection maps to one MUXF8 per bit.
     always_comb begin : forward_bytes
-        logic [2:0] l_lane, m_bank;
+        logic [2:0] l_lane;
         logic l_needed, l_wrap, s_wrap, q_match;
         logic [15:0] wrap_mask, dr_pad;
-        m_bank = 3'd0;
         unknown_address = 1'b0;
         wrap_mask = 16'd0;
         dr_pad    = 16'd0;
@@ -200,15 +202,25 @@ module load_forward_prealigned
                     win_dr  = use_w ? dr_w[0]  : dr_a[0];
                 end
             endcase
-            win_idx         = IDX_BITS'({win_nib, win_lsb});
-            bank_byte[bank] = store_bank_byte[win_idx][bank];
+            win_idx            = IDX_BITS'({win_nib, win_lsb});
+            fwd_bank_idx[bank] = win_idx;
             if (!unknown_address) begin
                 blocked |= win_found && !win_dr;
                 bank_hit[bank] = win_found && win_dr;
             end
         end
+    end
+
+    // 40/41: gather winning bank bytes (from external store_queue LUTRAM or store_bank_byte)
+    // and rotate back to load byte lanes in a separate block so ext_bank_byte never aliases fwd_bank_idx.
+    always_comb begin : gather_forwarded_data
+        logic [2:0] m_bank;
+        for (int bank = 0; bank < 8; bank++) begin
+            bank_byte[bank] = EXTERNAL_BANK_DATA ? ext_bank_byte[bank] : store_bank_byte[fwd_bank_idx[bank]][bank];
+        end
         forwarded_have = 8'd0;
         forwarded_data = 64'd0;
+        m_bank = 3'd0;
         if (!unknown_address) begin
             for (int lane = 0; lane < 8; lane++) begin
                 m_bank = load_address[2:0] + 3'(lane);

@@ -160,8 +160,7 @@ module event_detection
 
     logic [31:0] dr_arr[4];
     logic [3:0]  enabled_wp_mask, fetch_inst_bp_hits_q;
-    logic [31:0] next_bp_offset[4];
-    logic [3:0]  next_bp_enabled, bp_hit_cur, bp_hit_next, bp_hit_fchk, bp_hit_init;
+    logic [3:0]  next_bp_enabled, next_bp_hits_c;
     logic [3:0]  wp_hits_q[NR];
     logic        sta_fault_valid_q;
     uop_tag_t    sta_fault_tag_q;
@@ -175,32 +174,30 @@ module event_detection
     assign dr_arr[3] = dr3;
     assign enabled_wp_mask = {|dr7[7:6], |dr7[5:4], |dr7[3:2], |dr7[1:0]};
 
-    // 93: precompute CS-relative breakpoint offsets (`DRx - cs_base`) and register
-    // `fetch_inst_bp_hits_q` from parallel comparisons against `committed_ip`,
-    // `retirement_redirect_pc`, and `fault_checkpoint_ip` so Stage-93 `inst_bp_fault ->
-    // retirement_redirect -> stream_clear` starts with 0 CARRY8 levels (Cone 10).
+    // 93: mux next committed IP first, compute one shared `(cs_base + next_ip_c)`
+    // linear address, and compare against `dr_arr[0..3]` (replaces 4x32b subtractors
+    // + 16x32b comparators while keeping `fetch_inst_bp_hits_q` registered at 0 CARRY8).
     always_comb begin : precompute_next_inst_bp
+        logic [31:0] next_ip_c, next_lin_c;
+        if (init_valid)
+            next_ip_c = init_ip;
+        else if (retire_publish)
+            next_ip_c = retirement_redirect_pc;
+        else if (fault_event && (post_commit_active || post_e7_edge || task_commit_edge))
+            next_ip_c = fault_checkpoint_ip;
+        else
+            next_ip_c = committed_ip;
+        next_lin_c = cs_base + next_ip_c;
         for (int idx = 0; idx < 4; idx++) begin
-            next_bp_offset[idx]  = dr_arr[idx] - cs_base;
             next_bp_enabled[idx] = (dr7[2*idx +: 2] != 2'b00) && (dr7[16 + 4*idx +: 4] == 4'b0000);
-            bp_hit_cur[idx]      = next_bp_enabled[idx] && (committed_ip == next_bp_offset[idx]);
-            bp_hit_next[idx]     = next_bp_enabled[idx] && (retirement_redirect_pc == next_bp_offset[idx]);
-            bp_hit_fchk[idx]     = next_bp_enabled[idx] && (fault_checkpoint_ip == next_bp_offset[idx]);
-            bp_hit_init[idx]     = next_bp_enabled[idx] && (init_ip == next_bp_offset[idx]);
+            next_bp_hits_c[idx]  = next_bp_enabled[idx] && (next_lin_c == dr_arr[idx]);
         end
     end
     always_ff @(posedge clk) begin : latch_inst_bp_hits
-        if (!reset_n) begin
+        if (!reset_n)
             fetch_inst_bp_hits_q <= 4'd0;
-        end else if (init_valid) begin
-            fetch_inst_bp_hits_q <= bp_hit_init;
-        end else if (retire_publish) begin
-            fetch_inst_bp_hits_q <= bp_hit_next;
-        end else if (fault_event && (post_commit_active || post_e7_edge || task_commit_edge)) begin
-            fetch_inst_bp_hits_q <= bp_hit_fchk;
-        end else begin
-            fetch_inst_bp_hits_q <= bp_hit_cur;
-        end
+        else
+            fetch_inst_bp_hits_q <= next_bp_hits_c;
     end
 `ifndef SYNTHESIS
     // Simulation check: registered `fetch_inst_bp_hits_q` agrees with combinational `cs_base + committed_ip == DRx`.

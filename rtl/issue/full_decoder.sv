@@ -591,7 +591,7 @@ module full_decoder
     context_t contexts[4];
     initial for (int i = 0; i < CTX_FIFO_DEPTH; i++) ctx_static_ram[i] = '0;
 `endif
-    context_t incoming_context, head_context;
+    context_t decode_context, incoming_context, head_context;
     logic [1:0] context_head, context_tail;
     logic [2:0] context_used;
     logic context_push, context_pop, image_transfer, collection_ready;
@@ -677,45 +677,49 @@ module full_decoder
             unpack_assist_ctx(assist_ctx_t'(SERIAL_CTX_BRAM ? serial_ctx_bram_rd : serial_contexts_ram[assist_rd_slot_q])) : '0;
     end
 
-    // Stage 15: assemble the MAR/context write payload.
+    // Stage 15: assemble normal decode MAR/context (`decode_context`, independent of
+    // `rob/events/vector_reg`) and overlay `event_inject_valid` for `incoming_context`.
     always_comb begin
-        incoming_context = '0;
-        incoming_context.form = image_form;
-        incoming_context.metadata.pc = fetch_pc;
-        incoming_context.metadata.fop11 = image_fop11;
-        incoming_context.metadata.x87_gate = image_x87_gate;
-        incoming_context.metadata.length = image_length;
-        incoming_context.metadata.serial = incoming_contract.serial;
-        incoming_context.metadata.flags_state = incoming_contract.flags_state;
-        incoming_context.metadata.dynamic = incoming_contract.dynamic;
-        incoming_context.metadata.fault_prefix = image_sequence == SEQUENCE_FRAME_SS_PREFIX;
-        incoming_context.metadata.interrupt_flow = image_sequence == SEQUENCE_INTERRUPT;
-        incoming_context.metadata.buffered_stores = incoming_contract.dynamic && incoming_contract.buffered_stores;
-        incoming_context.metadata.rep_compare = (!instruction_format.escaped &&
+        decode_context = '0;
+        decode_context.form = image_form;
+        decode_context.metadata.pc = fetch_pc;
+        decode_context.metadata.fop11 = image_fop11;
+        decode_context.metadata.x87_gate = image_x87_gate;
+        decode_context.metadata.length = image_length;
+        decode_context.metadata.serial = incoming_contract.serial;
+        decode_context.metadata.flags_state = incoming_contract.flags_state;
+        decode_context.metadata.dynamic = incoming_contract.dynamic;
+        decode_context.metadata.fault_prefix = image_sequence == SEQUENCE_FRAME_SS_PREFIX;
+        decode_context.metadata.interrupt_flow = image_sequence == SEQUENCE_INTERRUPT;
+        decode_context.metadata.buffered_stores = incoming_contract.dynamic && incoming_contract.buffered_stores;
+        decode_context.metadata.rep_compare = (!instruction_format.escaped &&
             (instruction_format.opcode inside {8'ha6, 8'ha7, 8'hae, 8'haf})) ?
             instruction_format.prefixes.rep : 2'd0;
-        incoming_context.metadata.string_bytes = mar_input.string_bytes;
-        incoming_context.metadata.string_source = !instruction_format.escaped &&
+        decode_context.metadata.string_bytes = mar_input.string_bytes;
+        decode_context.metadata.string_source = !instruction_format.escaped &&
             (instruction_format.opcode inside {8'h6e, 8'h6f, 8'ha4, 8'ha5, 8'ha6, 8'ha7, 8'hac, 8'had});
-        incoming_context.metadata.addr32 = instruction_format.prefixes.address32;
-        incoming_context.metadata.count = incoming_contract.count;
-        incoming_context.metadata.loads = incoming_contract.loads;
-        incoming_context.metadata.stores = incoming_contract.stores;
-        incoming_context.metadata.md = incoming_contract.md;
-        incoming_context.metadata.branch = incoming_contract.branch_kind != 0;
-        incoming_context.metadata.conditional = incoming_contract.conditional;
-        incoming_context.metadata.prediction_taken = prediction_taken;
-        incoming_context.metadata.prediction_target = prediction_target;
-        incoming_context.metadata.train_ghr = decode_window.lanes[0].prediction.train_ghr;
-        incoming_context.metadata.restore_ghr = decode_window.lanes[0].prediction.restore_ghr;
-        incoming_context.bac_ready = !incoming_context.metadata.branch;
+        decode_context.metadata.addr32 = instruction_format.prefixes.address32;
+        decode_context.metadata.count = incoming_contract.count;
+        decode_context.metadata.loads = incoming_contract.loads;
+        decode_context.metadata.stores = incoming_contract.stores;
+        decode_context.metadata.md = incoming_contract.md;
+        decode_context.metadata.branch = incoming_contract.branch_kind != 0;
+        decode_context.metadata.conditional = incoming_contract.conditional;
+        decode_context.metadata.prediction_taken = prediction_taken;
+        decode_context.metadata.prediction_target = prediction_target;
+        decode_context.metadata.train_ghr = decode_window.lanes[0].prediction.train_ghr;
+        decode_context.metadata.restore_ghr = decode_window.lanes[0].prediction.restore_ghr;
+        decode_context.bac_ready = !decode_context.metadata.branch;
         // 00 conditional, 01 return, 10 call, 11 other unconditional.
-        incoming_context.metadata.branch_type = near_ret ? 2'b01 : near_call ? 2'b10 :
+        decode_context.metadata.branch_type = near_ret ? 2'b01 : near_call ? 2'b10 :
             incoming_contract.conditional ? 2'b00 : 2'b11;
-        incoming_context.aliases = mar_input;
-        incoming_context.aliases.next_ip = fetch_pc + 32'(image_length);
-        incoming_context.paired = pair_selected;
-        incoming_context.paired2 = pair2_selected;
+        decode_context.aliases = mar_input;
+        decode_context.aliases.next_ip = fetch_pc + 32'(image_length);
+        decode_context.paired = pair_selected;
+        decode_context.paired2 = pair2_selected;
+        decode_context.metadata.rsb_used = rsb_used;
+
+        incoming_context = decode_context;
         if (event_inject_valid) begin
             if (event_is_rep_assist) begin
                 incoming_context = assist_context;
@@ -1099,7 +1103,9 @@ module full_decoder
 
     // Stage 15: record only serial instructions (1639/microcode 0D55) and memory FIST/FISTP
     // (DB /2,/3; DF /2,/3,/7), the only non-serial instructions that can raise FAULT_FP_ASSIST.
-    wire record_assist_context = incoming_context.metadata.serial ||
+    // Read `decode_context` / `fetch_pc` / `incoming_contract` directly (writes only occur when
+    // `!event_inject_valid`), severing the false `rob/events/vector_reg` cone into `full_decoder`.
+    wire record_assist_context = incoming_contract.serial ||
         (!instruction_format.escaped && instruction_format.opcode[7:3] == 5'b11011 &&
          image_fop11[7:6] != 2'b11 &&
          ((image_fop11[10:8] == 3'd3 && (image_fop11[5:3] inside {3'd2, 3'd3})) ||
@@ -1112,15 +1118,15 @@ module full_decoder
         assist_wr_hit  = 1'b0;
         assist_wr_slot = serial_context_wr_q;
         for (int idx = 0; idx < SERIAL_CTX_DEPTH; idx++) begin
-            if (serial_context_valid_q[idx] && serial_context_pc_q[idx] == incoming_context.metadata.pc &&
+            if (serial_context_valid_q[idx] && serial_context_pc_q[idx] == fetch_pc &&
                 serial_context_cs_base_q[idx] == cs_base) begin
                 assist_wr_hit  = 1'b1;
                 assist_wr_slot = SERIAL_CTX_BITS'(idx);
             end
         end
     end
-    wire incoming_is_rep_str = incoming_context.metadata.dynamic &&
-        incoming_context.metadata.string_bytes != 3'd0;
+    wire incoming_is_rep_str = incoming_contract.dynamic &&
+        mar_input.string_bytes != 3'd0;
     // Stage 15: write serial/FIST* (slots 0..(SERIAL_CTX_DEPTH-1)) or REP string (slot 8) payload
     // into distributed LUTRAM (or synchronous BRAM when `SERIAL_CTX_BRAM=1`).
     if (SERIAL_CTX_BRAM) begin : gen_serial_ctx_bram
@@ -1129,7 +1135,7 @@ module full_decoder
         assign serial_ctx_raddr = (event_inject_valid && !event_inject_ready_q) ? assist_rd_slot_c : assist_rd_slot_q;
         always_ff @(posedge clk) begin : assist_context_bram_rw
             if (reset_n && context_push && !event_inject_valid && !assist_freeze && (incoming_is_rep_str || record_assist_context))
-                serial_ctx_bram[incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot)] <= pack_assist_ctx(incoming_context);
+                serial_ctx_bram[incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot)] <= pack_assist_ctx(decode_context);
             serial_ctx_bram_rd <= serial_ctx_bram[serial_ctx_raddr];
         end
     end else begin : no_serial_ctx_bram
@@ -1141,7 +1147,7 @@ module full_decoder
              || 1'b1
 `endif
             ) && reset_n && context_push && !event_inject_valid && !assist_freeze && (incoming_is_rep_str || record_assist_context))
-            serial_contexts_ram[incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot)] <= pack_assist_ctx(incoming_context);
+            serial_contexts_ram[incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot)] <= pack_assist_ctx(decode_context);
     end
 `ifndef SYNTHESIS
     always_ff @(posedge clk) begin
@@ -1163,21 +1169,21 @@ module full_decoder
             if (incoming_is_rep_str) begin
                 last_rep_valid_q <= 1'b1;
                 last_rep_mar_q <= '{
-                    pc:              incoming_context.metadata.pc,
-                    length:          incoming_context.metadata.length,
-                    string_bytes:    incoming_context.aliases.string_bytes,
-                    operand32:       incoming_context.aliases.operand32,
-                    data_size_valid: incoming_context.aliases.data_size_valid,
-                    data_size:       incoming_context.aliases.data_size,
-                    condition:       incoming_context.aliases.condition,
-                    addr32:          incoming_context.aliases.address.addr32,
-                    segment:         incoming_context.aliases.segment
+                    pc:              fetch_pc,
+                    length:          image_length,
+                    string_bytes:    mar_input.string_bytes,
+                    operand32:       mar_input.operand32,
+                    data_size_valid: mar_input.data_size_valid,
+                    data_size:       mar_input.data_size,
+                    condition:       mar_input.condition,
+                    addr32:          mar_input.address.addr32,
+                    segment:         mar_input.segment
                 };
             end else if (record_assist_context) begin
-                serial_context_pc_q[assist_wr_slot] <= incoming_context.metadata.pc;
+                serial_context_pc_q[assist_wr_slot] <= fetch_pc;
                 serial_context_cs_base_q[assist_wr_slot] <= cs_base;
                 serial_context_valid_q[assist_wr_slot] <= 1'b1;
-                if (incoming_context.metadata.serial)
+                if (incoming_contract.serial)
                     last_serial_slot_q <= assist_wr_slot;
                 if (!assist_wr_hit)
                     serial_context_wr_q <= serial_context_wr_q + SERIAL_CTX_BITS'(1);

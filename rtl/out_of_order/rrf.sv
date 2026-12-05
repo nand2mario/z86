@@ -32,9 +32,9 @@ module rrf
 
     input  logic [WRITE_LANES-1:0] write_valid,
     input  logic [5:0]             write_register[WRITE_LANES],
-    input  logic [2:0]             write_fp_slot[WRITE_LANES] = '{default: 3'd0},
+    input  logic [2:0]             write_fp_slot[WRITE_LANES],
     input  logic [63:0]            write_data[WRITE_LANES],
-    input  fp_hi22_t               write_fp_hi[WRITE_LANES] = '{default: '0},
+    input  fp_hi22_t               write_fp_hi[WRITE_LANES],
     input  extraction_t            write_lane[WRITE_LANES],
     input  local_flags_t           write_local_flags[WRITE_LANES],
     input  count_packet_t          write_count_packet[WRITE_LANES],
@@ -116,7 +116,12 @@ module rrf
         local_flags_t local_flags;
         count_packet_t count_packet;
     } temporary_t;
-    temporary_t temp_a[READ_LANES][WRITE_LANES], temp_b[READ_LANES][WRITE_LANES];
+    typedef struct packed {
+        local_flags_t local_flags;
+        count_packet_t count_packet;
+    } temp_meta_t;
+    logic [63:0] temp_a_data[READ_LANES][WRITE_LANES], temp_b_data[READ_LANES][WRITE_LANES];
+    temp_meta_t  temp_a_meta[READ_LANES][WRITE_LANES];
     fp_hi22_t temp_a_fp[READ_LANES][WRITE_LANES], temp_b_fp[READ_LANES][WRITE_LANES];
     temporary_t tmp8_packet_q;
     logic [5:0] tmp2_lflags_q;
@@ -198,7 +203,10 @@ module rrf
     endtask
 `endif
     for (genvar writer = 0; writer < WRITE_LANES; writer++) begin : temporary_banks
-        (* ram_style = "distributed" *) logic [$bits(temporary_t)-1:0] words[TEMP_COUNT];
+        // Split 64-bit data (6 read ports: A+B) from 20-bit local_flags/count_packet
+        // metadata (3 read ports: A only), saving 20b x 3 ports x 3 banks of LUTRAM.
+        (* ram_style = "distributed" *) logic [63:0]                   words_data[TEMP_COUNT];
+        (* ram_style = "distributed" *) logic [$bits(temp_meta_t)-1:0] words_meta[TEMP_COUNT];
         (* ram_style = "distributed" *) logic [$bits(fp_hi22_t)-1:0]   words_fp[TEMP_COUNT];
         logic bank_we;
         logic [TEMP_INDEX_BITS-1:0] bank_waddr;
@@ -235,21 +243,25 @@ module rrf
 `ifdef Z86_SIM_ARCH_LOAD
             if (writer == 0 && reset_n && init_valid && sim_fp_pending) begin
                 for (int fp_i = 0; fp_i < 8; fp_i++) begin
-                    words[24 + fp_i]    <= temporary_t'{sim_fp_data_v[fp_i], '0, 1'b0};
-                    words_fp[24 + fp_i] <= sim_fp_hi_v[fp_i];
+                    words_data[24 + fp_i] <= sim_fp_data_v[fp_i];
+                    words_meta[24 + fp_i] <= '0;
+                    words_fp[24 + fp_i]   <= sim_fp_hi_v[fp_i];
                 end
             end else
 `endif
             if (bank_we) begin
-                words[bank_waddr] <= bank_wdata;
-                words_fp[bank_waddr] <= bank_wfp;
+                words_data[bank_waddr] <= bank_wdata.data;
+                words_meta[bank_waddr] <= temp_meta_t'{bank_wdata.local_flags, bank_wdata.count_packet};
+                words_fp[bank_waddr]   <= bank_wfp;
             end
         end
         for (genvar port_index = 0; port_index < READ_LANES; port_index++) begin : ports
-            assign temp_a[port_index][writer] =
-                temporary_t'(words[TEMP_INDEX_BITS'(read_a[port_index] - 6'd8)]);
-            assign temp_b[port_index][writer] =
-                temporary_t'(words[TEMP_INDEX_BITS'(read_b[port_index] - 6'd8)]);
+            assign temp_a_data[port_index][writer] =
+                words_data[TEMP_INDEX_BITS'(read_a[port_index] - 6'd8)];
+            assign temp_b_data[port_index][writer] =
+                words_data[TEMP_INDEX_BITS'(read_b[port_index] - 6'd8)];
+            assign temp_a_meta[port_index][writer] =
+                temp_meta_t'(words_meta[TEMP_INDEX_BITS'(read_a[port_index] - 6'd8)]);
             assign temp_a_fp[port_index][writer] =
                 fp_hi22_t'(words_fp[TEMP_INDEX_BITS'(read_a[port_index] - 6'd8)]);
             assign temp_b_fp[port_index][writer] =
@@ -258,9 +270,7 @@ module rrf
 `ifndef SYNTHESIS
         // synthesis translate_off
         for (genvar fp_i = 0; fp_i < 8; fp_i++) begin : sim_fp_bank_out
-            temporary_t sim_fp_w;
-            assign sim_fp_w = temporary_t'(words[24 + fp_i]);
-            assign sim_bank_data[writer][fp_i] = sim_fp_w.data;
+            assign sim_bank_data[writer][fp_i] = words_data[24 + fp_i];
             assign sim_bank_fp[writer][fp_i]   = fp_hi22_t'(words_fp[24 + fp_i]);
         end
         // synthesis translate_on
@@ -457,9 +467,10 @@ module rrf
 
     // 22H: six asynchronous data reads; A also carries local predicates and count packets.
     for (genvar lane = 0; lane < READ_LANES; lane++) begin : reads
-        temporary_t a_temp, b_temp;
-        fp_hi22_t   a_tfp, b_tfp;
-        logic       a_is_gpr, b_is_gpr, a_arch_fp, b_arch_fp, a_use_temp, b_use_temp;
+        logic [63:0] a_tdata, b_tdata;
+        temp_meta_t  a_tmeta;
+        fp_hi22_t    a_tfp, b_tfp;
+        logic        a_is_gpr, b_is_gpr, a_arch_fp, b_arch_fp, a_use_temp, b_use_temp;
         logic [TEMP_INDEX_BITS-1:0] a_tidx, b_tidx;
         assign a_is_gpr   = read_a[lane] < 6'd8;
         assign b_is_gpr   = read_b[lane] < 6'd8;
@@ -469,8 +480,9 @@ module rrf
         assign b_tidx     = TEMP_INDEX_BITS'(read_b[lane] - 6'd8);
         assign a_use_temp = !a_arch_fp && !a_is_gpr && int'(read_a[lane]) < NLOG && temp_valid_q[a_tidx];
         assign b_use_temp = !b_arch_fp && !b_is_gpr && int'(read_b[lane]) < NLOG && temp_valid_q[b_tidx];
-        assign a_temp     = temp_a[lane][temp_writer_q[a_tidx]];
-        assign b_temp     = temp_b[lane][temp_writer_q[b_tidx]];
+        assign a_tdata    = temp_a_data[lane][temp_writer_q[a_tidx]];
+        assign b_tdata    = temp_b_data[lane][temp_writer_q[b_tidx]];
+        assign a_tmeta    = temp_a_meta[lane][temp_writer_q[a_tidx]];
         assign a_tfp      = temp_a_fp[lane][temp_writer_q[a_tidx]];
         assign b_tfp      = temp_b_fp[lane][temp_writer_q[b_tidx]];
 
@@ -485,9 +497,9 @@ module rrf
                    (fp_assist_active_q && read_b[lane] == REG_23) ? fp_assist_r23_data_q[63:32] : 32'd0;
 
             data_a[lane] = a_is_gpr   ? {32'd0, values_q[read_a[lane][2:0]]} :
-                           a_use_temp ? a_temp.data : {a_hi, a_lo};
+                           a_use_temp ? a_tdata : {a_hi, a_lo};
             data_b[lane] = b_is_gpr   ? {32'd0, values_q[read_b[lane][2:0]]} :
-                           b_use_temp ? b_temp.data : {b_hi, b_lo};
+                           b_use_temp ? b_tdata : {b_hi, b_lo};
 
             data_a_fp[lane] = a_use_temp ? a_tfp :
                               (!a_arch_fp && fp_assist_active_q && read_a[lane] == REG_21) ?
@@ -500,9 +512,9 @@ module rrf
                               (!b_arch_fp && fp_assist_active_q && read_b[lane] == REG_23) ?
                                   fp_assist_r23_fp_q : '0;
 
-            count_packet_a[lane] = a_use_temp ? a_temp.count_packet : '0;
+            count_packet_a[lane] = a_use_temp ? a_tmeta.count_packet : '0;
             local_flags_a[lane]  = a_is_gpr   ? gpr_local_flags_q[read_a[lane][2:0]] :
-                                   a_use_temp ? a_temp.local_flags :
+                                   a_use_temp ? a_tmeta.local_flags :
                                    (!a_arch_fp && fp_assist_active_q && read_a[lane] == REG_21) ?
                                        '{value: 6'd0, valid: 6'h3f} :
                                    (!a_arch_fp && fp_assist_active_q && read_a[lane] == REG_23) ?

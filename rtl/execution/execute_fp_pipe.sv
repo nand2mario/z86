@@ -269,12 +269,13 @@ module execute_fp_pipe
                 shared_norm_a_ea  = signed'({2'b00, ca.exp17});
             end
 
-            use_cvt_b  = 1'b0;
+            use_cvt_b  = is_cvt;
             norm_sel_a = 1'b0;
-            clz68_in   = {cb.m67, 1'b0};
+            clz68_in   = use_cvt_b ? cvt_clz_in : {cb.m67, 1'b0};
             lzb_raw    = fp_clz68(clz68_in);
-            shl68_in   = {1'b0, cb.m67};
-            shl68_amt  = lzb_raw;
+            shl68_in   = use_cvt_b ? cvt_shl_in : {1'b0, cb.m67};
+            shl68_amt  = use_cvt_b ? ((op == FP_PIPE_SHIFT_EXP) ? cvt_shl_exp_amt : (lzb_raw - 7'd1))
+                                   : lzb_raw;
             shl68_out  = shl68_in << shl68_amt;
             cvt_ext_clz = lzb_raw;
             cvt_ext_shl = shl68_out;
@@ -479,10 +480,10 @@ module execute_fp_pipe
     );
 
     // 4b. 2-cycle registered shift / normalize / int-to-fp / fp-to-fix converter
-    // (shares B-channel CLZ68 + left shifter when COMPACT_FP_DIV == 1; standalone on FULL).
+    // (shares B-channel CLZ68 + left shifter across all profiles; mutually exclusive with cmp/mul/ds).
     fp_convert #(
         .META_W(META_W),
-        .USE_EXT_NORM(COMPACT_FP_DIV),
+        .USE_EXT_NORM(1'b1),
         .USE_EXT_SHR(1'b1),
         .USE_EXT_CB_CLS(1'b1)
     ) u_cvt (

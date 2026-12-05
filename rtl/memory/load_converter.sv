@@ -17,8 +17,7 @@ module load_converter
     input  logic                    lb_reserve_ready,
     input  logic [$clog2(LOADS)-1:0] lb_tail_idx,
     input  logic [1:0]              lb_reserve_rrf_merge_mode,
-    input  logic [2:0]              lb_reserve_rrf_merge_gpr,
-    input  logic [31:0]             rrf_working_gpr[8],
+    input  logic [23:0]             lb_reserve_rrf_merge_data,
     input  logic                    lb_address_valid,
     input  logic                    arriving_slot_hit,
     input  logic [$clog2(LOADS)-1:0] arriving_slot_index,
@@ -45,10 +44,11 @@ module load_converter
     localparam int LB_IDX_BITS = $clog2(LOADS);
 
     // 21L / 41: sidecar upper-bit merge metadata per LB slot for partial loads:
-    //   - `lb_rrf_merge_*`: upper bytes match committed RRF `values_q[r]` (zero dependency).
+    //   - `lb_rrf_merge_data_mem`: invariant committed RRF upper 24 bits captured at Stage 21L
+    //     (eliminates 256 cross-die `rrf_working_gpr` wires and 8:1 muxes on Stage-82 bypass).
     //   - `lb_inflight_merge_*`: old 32-bit dest forwarded via AGU (`arrival_merge_data`).
     logic [1:0]  lb_rrf_merge_mode_q[LOADS];
-    logic [2:0]  lb_rrf_merge_gpr_q[LOADS];
+    (* ram_style = "distributed" *) logic [23:0] lb_rrf_merge_data_mem[LOADS];
     logic [1:0]  lb_inflight_merge_mode_q[LOADS];
     (* ram_style = "distributed" *) logic [31:0] lb_inflight_merge_data_mem[LOADS];
 
@@ -58,7 +58,7 @@ module load_converter
         input logic [1:0]  inflight_mode,
         input logic [31:0] inflight_old,
         input logic [1:0]  rrf_mode,
-        input logic [31:0] rrf_old
+        input logic [23:0] rrf_hi24
     );
         logic [31:0] res;
         res = raw32;
@@ -71,8 +71,8 @@ module load_converter
             endcase
         end else begin
             case (rrf_mode)
-                2'd1: res[31:8]  = rrf_old[31:8];
-                2'd2: res[31:16] = rrf_old[31:16];
+                2'd1: res[31:8]  = rrf_hi24;
+                2'd2: res[31:16] = rrf_hi24[23:8];
                 default: ;
             endcase
         end
@@ -84,7 +84,6 @@ module load_converter
         if (!reset_n || init_valid || rat_clear) begin
             for (int i = 0; i < LOADS; i++) begin
                 lb_rrf_merge_mode_q[i]      <= 2'd0;
-                lb_rrf_merge_gpr_q[i]       <= 3'd0;
                 lb_inflight_merge_mode_q[i] <= 2'd0;
             end
         end else begin
@@ -94,8 +93,9 @@ module load_converter
                     else $fatal(1, "MOB lb_tail_idx=%0d pointed to non-free LB row", lb_tail_idx);
 `endif
                 lb_rrf_merge_mode_q[lb_tail_idx]      <= lb_reserve_rrf_merge_mode;
-                lb_rrf_merge_gpr_q[lb_tail_idx]       <= lb_reserve_rrf_merge_gpr;
                 lb_inflight_merge_mode_q[lb_tail_idx] <= 2'd0;
+                if (lb_reserve_rrf_merge_mode != 2'd0)
+                    lb_rrf_merge_data_mem[lb_tail_idx] <= lb_reserve_rrf_merge_data;
             end
             if (lb_address_valid && arriving_slot_hit) begin
                 lb_inflight_merge_mode_q[arriving_slot_index] <= arrival_merge_mode;
@@ -152,7 +152,7 @@ module load_converter
                 lb_inflight_merge_mode_q[lb_publish_index],
                 lb_inflight_merge_data_mem[lb_publish_index],
                 lb_rrf_merge_mode_q[lb_publish_index],
-                rrf_working_gpr[lb_rrf_merge_gpr_q[lb_publish_index]]
+                lb_rrf_merge_data_mem[lb_publish_index]
             );
         end
 
@@ -165,7 +165,7 @@ module load_converter
             lb_inflight_merge_mode_q[b_idx],
             lb_inflight_merge_data_mem[b_idx],
             lb_rrf_merge_mode_q[b_idx],
-            rrf_working_gpr[lb_rrf_merge_gpr_q[b_idx]]
+            lb_rrf_merge_data_mem[b_idx]
         )};
 
         if (load_request && comp_fp_mode != FP_LD_NONE) begin

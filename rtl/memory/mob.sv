@@ -44,8 +44,7 @@ module mob
     input  logic                 d1_nonspec,
     input  logic                 lb_reserve,
     input  logic [1:0]           lb_reserve_rrf_merge_mode = 2'd0,
-    input  logic [2:0]           lb_reserve_rrf_merge_gpr = 3'd0,
-    input  logic [31:0]          rrf_working_gpr[8] = '{default: 32'd0},
+    input  logic [23:0]          lb_reserve_rrf_merge_data = 24'd0,
     input  logic                 sb_reserve,
     input  logic                 sb_spill_request,
     input  uop_tag_t             sb_spill_macro,
@@ -61,6 +60,7 @@ module mob
     output logic [$clog2(NL + 1)-1:0]  lb_used_out,
     output logic [$clog2(NST + 1)-1:0] sb_used,
     output logic [$clog2(NST + 1)-1:0] sb_senior_used_out,
+    output logic                 sb_has_senior_out,
     output logic [3:0]           commit_store_id_next,
     output logic [3:0]           commit_store_id_out,
     input  logic                 sb_commit,
@@ -296,14 +296,15 @@ module mob
     logic held_memory_drained;
     assign held_memory_drained = !held_presented && memory_outstanding == 32'd0;
     // Tag senior stores with [31:30]=2'b01 + SB idx in [19:16], and loads with
-    // [31:29]=3'b001 + LB idx in [19:16] (IO uses [31:16]=0, PMH uses [31]=1).
+    // [31:29]=3'b001 + 4b slot_gen in [23:20] + LB idx in [19:16] (IO uses [31:16]=0, PMH uses [31]=1).
+    logic [NL-1:0][3:0] lb_slot_gen;
     assign d_req = '{
         valid:  d_valid,
         addr:   memory_request.address,
         id:     (memory_request.owner == MEMORY_STORE) ?
                 {2'b01, 10'd0, 4'(memory_request.index), memory_request.tag} :
                 (memory_request.owner == MEMORY_LOAD) ?
-                {2'b00, 1'b1, 9'd0, 4'(memory_request.index), memory_request.tag} :
+                {2'b00, 1'b1, 5'd0, lb_slot_gen[memory_request.index], 4'(memory_request.index), memory_request.tag} :
                 32'(memory_request.tag),
         data:   memory_request.data,
         be:     memory_request.be,
@@ -320,14 +321,19 @@ module mob
     // (`paged_direct_q -> sb_forwarded_have -> d_valid`) from `sb_accept` (Cone #5).
     assign sb_accept = reset_n && !init_valid && memory_candidate_ready_no_direct &&
                        sb_fragment_valid && !sb_fragment_discard;
-    logic sb_sta_rot_busy;
+    logic sb_sta_rot_busy, sb_has_senior, sb_any_cm_senior, sb_any_cm_spec;
+    uop_tag_t sb_oldest_cm_tag;
+    logic [31:0] sb_head_data;
+    logic [7:0][$clog2(NST)-1:0] sb_fwd_bank_idx;
+    logic [7:0][7:0]             sb_fwd_bank_byte;
     store_queue #(
         .STORES            (NST),
         .DATA_BYTES        (DCU_BYTES),
         .CACHEABLE_LIMIT   (CACHEABLE_LIMIT),
         .PIPELINE_STORES   (!SHARED_AGU),
         .USE_RAW_DATA_VALID(1'b1),
-        .SINGLE_ROTATOR    (STORE_SINGLE_ROTATOR)
+        .SINGLE_ROTATOR    (STORE_SINGLE_ROTATOR),
+        .USE_DATA_RAM      (NST > 4)
     ) store_queue (
         .clk,
         .reset_n             (reset_n && !init_valid),
@@ -382,8 +388,15 @@ module mob
         .entries             (sb_entries),
         .used                (sb_used),
         .senior_count        (sb_senior_used),
+        .has_senior          (sb_has_senior),
+        .any_cm_senior       (sb_any_cm_senior),
+        .any_cm_spec         (sb_any_cm_spec),
+        .oldest_cm_tag       (sb_oldest_cm_tag),
         .head                (sb_head),
         .issue_index         (sb_issue_index),
+        .head_data_out       (sb_head_data),
+        .fwd_bank_idx        (sb_fwd_bank_idx),
+        .fwd_bank_byte       (sb_fwd_bank_byte),
         .commit_store_id_next(commit_store_id_next),
         .commit_store_id_out (commit_store_id_out),
         .fragment_valid      (sb_fragment_valid),
@@ -411,6 +424,7 @@ module mob
         .sta_rot_busy        (sb_sta_rot_busy)
     );
     assign sb_senior_used_out   = sb_senior_used;
+    assign sb_has_senior_out    = sb_has_senior;
     assign dtlb_maint_valid_out = dtlb_maint_valid;
     logic [NL-1:0] lb_wait_complete_out;
     logic [63:0] lb_comp_read_data;
@@ -418,7 +432,8 @@ module mob
         .LOADS            (NL),
         .DATA_BYTES       (DCU_BYTES),
         .CACHEABLE_LIMIT  (CACHEABLE_LIMIT),
-        .USE_DATA_RAM     (NL > 4)
+        .USE_DATA_RAM     (NL > 4),
+        .USE_SLOT_GEN     (1'b1)
     ) load_buffer (
         .clk,
         .reset_n         (reset_n && !init_valid),
@@ -478,6 +493,7 @@ module mob
         .comp_read_data  (lb_comp_read_data),
         .entries         (lb_entries),
         .wait_complete_out(lb_wait_complete_out),
+        .slot_gen_out    (lb_slot_gen),
         .used            (lb_used),
         .head            (lb_head)
     );
@@ -539,12 +555,12 @@ module mob
     assign d_vipt_wake_hint   = fwd_select_arrival &&
         (({1'b0, arrival_direct_q.address[2:0]} + (4'd1 << arrival_direct_q.size)) <= 4'd8);
     assign d_vipt_wake_addr   = a20(arrival_direct_q.address, a20_enable);
-    assign d_vipt_wake_id     = {2'b00, 1'b1, 9'd0, 4'(arrival_direct_q.index), arrival_direct_q.tag};
+    assign d_vipt_wake_id     = {2'b00, 1'b1, 5'd0, lb_slot_gen[arrival_direct_q.index], 4'(arrival_direct_q.index), arrival_direct_q.tag};
     assign load_wake_valid    = reset_n && !init_valid && d_hit_wake_valid &&
         (d_hit_wake_vipt ? 1'b1 :
          (d_hit_wake_id[31:29] == 3'b001 &&
           lb_wait_complete_out[d_hit_wake_idx[LB_IDX_BITS-1:0]] &&
-          lb_entries[d_hit_wake_idx[LB_IDX_BITS-1:0]].tag == d_hit_wake_id[15:0]));
+          lb_slot_gen[d_hit_wake_idx[LB_IDX_BITS-1:0]] == d_hit_wake_id[23:20]));
     assign load_wake_tag      = d_hit_wake_id[15:0];
 
     // Stage 41 -> 42: register non-device arriving load (paged or unpaged) for next-cycle direct bypass.
@@ -655,7 +671,8 @@ module mob
         assign forward_store_next_qword[row] = sb_entries[row].next_qword;
     end
     load_forward_prealigned #(
-        .STORES      (NST)
+        .STORES            (NST),
+        .EXTERNAL_BANK_DATA(NST > 4)
     ) load_forwarding (
         .a20_enable,
         .protect_uma,
@@ -676,6 +693,8 @@ module mob
         .store_qword1       (shared_store_qword1),
         .store_bank_byte    (shared_store_bank_byte),
         .store_bank_valid   (shared_store_bank_valid),
+        .ext_bank_byte      (sb_fwd_bank_byte),
+        .fwd_bank_idx       (sb_fwd_bank_idx),
         .blocked            (forwarding_blocked),
         .forwarded_have     (sb_forwarded_have),
         .forwarded_data     (sb_forwarded_data)
@@ -784,8 +803,10 @@ module mob
             status_fault_inflight_q <= 1'b0;
             status_fault_tag_q      <= '0;
         end else begin
-            logic     next_sf_valid;
+            logic     next_sf_valid, any_new_mob_fault;
             uop_tag_t next_sf_tag;
+            any_new_mob_fault = (status_request && status_candidate.fault != 8'd0) ||
+                                (sta_status_request && sta_status_fault != 8'd0);
             next_sf_valid = status_fault_inflight_q;
             next_sf_tag   = status_fault_tag_q;
             if (status_request && status_candidate.fault != 8'd0) begin
@@ -802,11 +823,14 @@ module mob
             end
             status_fault_inflight_q <= next_sf_valid;
             status_fault_tag_q      <= next_sf_tag;
+            // Compare strictly against registered `status_fault_tag_q` (keeping Stage-41
+            // AGU/DTLB fault tags off the 16x16b comparator bank); on the rare fault edge
+            // itself (`any_new_mob_fault`), hold off device loads for 1 cycle while latching.
             for (int j = 0; j < NL; j++) begin
                 logic older_rob_fault, older_mob_fault;
                 older_rob_fault = rob_any_fault && (rob_oldest_fault_tag < lb_entries[j].tag);
-                older_mob_fault = next_sf_valid && (next_sf_tag < lb_entries[j].tag);
-                lb_is_oldest_q[j] <= oldest_valid && !older_rob_fault && !older_mob_fault &&
+                older_mob_fault = status_fault_inflight_q && (status_fault_tag_q < lb_entries[j].tag);
+                lb_is_oldest_q[j] <= oldest_valid && !any_new_mob_fault && !older_rob_fault && !older_mob_fault &&
                                      (lb_entries[j].phase == LB_READY) &&
                                      (rob_oldest_macro_tag == lb_entries[j].macrotag);
             end
@@ -909,13 +933,13 @@ module mob
     // Keep `direct_valid` (and upstream `rat_clear -> agu/valid -> lb_address_valid`)
     // out of RS dispatch's `paired_store_ready` and top-level drain/idle checks;
     // `!memory_valid` uses the registered AGU holder directly and guarantees `!direct_valid`.
-    assign paired_store_ready = sb_used != 0 && sb_senior_used == 0 &&
+    assign paired_store_ready = sb_used != 0 && !sb_has_senior &&
         sb_head_entry.valid && !sb_head_entry.senior &&
         sb_head_entry.dr && !sb_head_entry.ar &&
         held_memory_drained && !arrival_direct_q.valid;
     assign paired_store_tag = sb_head_entry.tag;
     assign drained = sb_used == 0 && held_memory_drained && !memory_valid && !arrival_direct_q.valid && io_drained && !load_selected_valid;
-    assign restart_drained = sb_senior_used == 0 && held_memory_drained && !memory_valid && !arrival_direct_q.valid && io_drained && !load_selected_valid;
+    assign restart_drained = !sb_has_senior && held_memory_drained && !memory_valid && !arrival_direct_q.valid && io_drained && !load_selected_valid;
 `ifndef SYNTHESIS
     // Simulation check: store/IO accept and fence-pop conditions are independent of `direct_valid`.
     always_ff @(posedge clk) if (reset_n && !init_valid) begin
@@ -950,8 +974,7 @@ module mob
         .lb_reserve_ready,
         .lb_tail_idx,
         .lb_reserve_rrf_merge_mode,
-        .lb_reserve_rrf_merge_gpr,
-        .rrf_working_gpr,
+        .lb_reserve_rrf_merge_data,
         .lb_address_valid,
         .arriving_slot_hit  (|arriving_slot_match),
         .arriving_slot_index,
@@ -993,6 +1016,7 @@ module mob
         .device_mmio_enable, .device_mmio_base, .device_mmio_mask,
         .d0_nonspec, .d1_nonspec,
         .dtlb_maint_valid, .dtlb_maint_all, .dtlb_maint_linear,
+        .sb_any_cm_senior, .sb_any_cm_spec, .sb_oldest_cm_tag,
         .sb_entries,
         .memory_valid, .memory_execute, .memory_execute_raw_mob, .memory_fault,
         .memory_payload, .memory_consume,
@@ -1098,7 +1122,7 @@ module mob
             older_store(memory_payload.tag, sb_entries);
         io_launch = 0;
         io_launch_data = memory_payload.op == IO_WRITE_PAIRED ?
-            sb_head_entry.data[31:0] : memory_payload.data[31:0];
+            sb_head_data : memory_payload.data[31:0];
         memory_consume = memory_payload_valid_raw && !memory_live;
         sta_consume = sta_valid && !sta_live;
         sb_data_valid = 0;

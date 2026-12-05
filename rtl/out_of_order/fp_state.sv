@@ -26,7 +26,7 @@ module fp_state
     input  logic [RETIRE_LANES-1:0] retire_is_fp_uop = '0,
     input  fp_retire_t              retire_fp[RETIRE_LANES],
     input  logic [63:0]             retire_data[RETIRE_LANES],
-    input  logic [31:0]             retire_flags[RETIRE_LANES] = '{default: '0},
+    input  logic [31:0]             retire_flags[RETIRE_LANES],
     input  logic [5:0]              retire_slot[RETIRE_LANES],
     input  logic [31:0]             retire_macro_pc[RETIRE_LANES],
     input  logic [10:0]             retire_macro_fop11[RETIRE_LANES],

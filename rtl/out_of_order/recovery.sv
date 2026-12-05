@@ -11,7 +11,7 @@ module recovery
     input  uop_tag_t    event_tag,
     input  uop_tag_t    event_last_tag,
     input  logic [31:0] event_target,
-    output logic        accept,
+    (* max_fanout = 48 *) output logic accept,
     output logic        active,
     output uop_tag_t    cutoff,
     output logic [31:0] target

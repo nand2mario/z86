@@ -58,7 +58,7 @@ module mob_xlate_port
     logic        pf_latched, pf_now, replay_latched, replay_now;
     logic        step_advance, xlate_done;
     logic [31:0] cur_phys;
-    logic        cur_mmio, cur_dev, cur_uma;
+    logic        cur_mmio, cur_dev, cur_uma, unused_req_next_qword_bit;
     paddr_cfg_t  paddr_cfg;
     paddr_attr_t cur_attr;
     assign paddr_cfg = '{
@@ -123,9 +123,12 @@ module mob_xlate_port
             needs_translation ? (on_page1 ? phys0_q[31:12] : cur_phys[31:12]) : req_address[31:12],
             req_address[11:0]
         };
+        // Compute non-paged `next_qword` from registered `req_address[31:3]` in Stage 41
+        // rather than chaining a 29-bit CARRY8 after `linear` in Stage-33 AGU.
         res.resolved_next_qword = (needs_translation && !canceled) ?
             (on_page1 ? cur_phys[31:3] : {cur_phys[31:12], req_address[11:3] + 9'd1}) :
-            req_next_qword;
+            (req_address[31:3] + 29'd1);
+        unused_req_next_qword_bit = ^req_next_qword;
         res.resolved_dev = needs_translation ?
             (on_page1 ? dev0_q : cur_dev) :
             (req_device || is_low_1mb_uc(req_address, LOW_1MB_UC_MASK));

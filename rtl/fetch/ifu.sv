@@ -225,6 +225,7 @@ module ifu
         .init_valid,
         .init_ip,
         .cs_base(cs_base_s11),
+        .cs_base_p16(cs_base_p16_s11),
         .code32,
         .a20_enable     (linear_a20_enable),
         .phys_a20_enable(a20_enable),

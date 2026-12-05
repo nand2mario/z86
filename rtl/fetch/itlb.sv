@@ -42,7 +42,8 @@ module itlb
 
     tlb_array #(
         .PORTS        (1),
-        .USE_INV_PAGE (1'b0)
+        .USE_INV_PAGE (1'b0),
+        .HAS_WD       (1'b0)
     ) u_array (
         .clk,
         .reset_n,

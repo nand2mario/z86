@@ -385,7 +385,7 @@ module core
     logic [31:0] redirect_target;
     logic [NL-1:0] allocated_loads;
     logic [NST-1:0] allocated_stores;
-    writeback_t integer_candidate, integer1_candidate;
+    writeback_t integer_candidate, integer_bypass_candidate, integer1_candidate, integer1_bypass_candidate;
     logic integer_supported, integer1_supported;
     rob_owner_t wb_owner[WB_LANES];
     logic [31:0] active_cr0, cr2_val, cr3_val, cr4_val, cr0_write_data;
@@ -395,10 +395,11 @@ module core
     logic hw_cr2_we, itlb_inv_valid, dtlb_maint_valid, d0_nonspec, d1_nonspec, rob_exec_idle, rob_any_fault;
     uop_tag_t rob_oldest_fault_tag;
     logic replay_request, replay_serialize_q, cs_d_bit;
-    (* keep = "true", max_fanout = 16 *) logic code32_ifu, code32_id, code32_rob;
+    (* max_fanout = 24 *) logic code32_ifu, code32_id, code32_rob;
     logic [31:0] hw_cr2_data;
     logic [3:0] itlb_inv_cmd;
     logic [$clog2(NST + 1)-1:0] sb_senior_used;
+    logic sb_has_senior;
     logic mob_memory_drained;
     logic [15:0] mob_sta_fault_error;
     logic [31:0] mob_sta_fault_cr2;
@@ -411,7 +412,7 @@ module core
     dcu_req_t mob_d_req;
     dcu_resp_t mob_d_resp;
     logic mob_d_ready, mob_d_vipt_probe_valid, mob_d_resp_ready;
-    logic [1:0] d_hold_owner_q;
+    (* max_fanout = 32 *) logic [1:0] d_hold_owner_q;
 
     // x87 fRAT/RfRAT, Port-0 FP execution, and committed FP state interconnect.
     psrc_t fp_a_psrc[RENAME_LANES], fp_b_psrc[RENAME_LANES];
@@ -1027,14 +1028,14 @@ module core
                            is_eu_bypass_producer(execution_payload[PORT_P0].u) &&
                            ((execution_payload[PORT_P0].flags_valid & execution_payload[PORT_P0].u.required_flags) ==
                             execution_payload[PORT_P0].u.required_flags)),
-        .eu_bypass0_payload (integer_candidate),
+        .eu_bypass0_payload (integer_bypass_candidate),
         .eu_bypass1_valid (!SINGLE_ALU && execution_valid[PORT_P1] && !execution_kill[PORT_P1] &&
                            is_eu_bypass_producer(execution_payload[PORT_P1].u) &&
                            !is_port0_only_uop(execution_payload[PORT_P1].u.kind, execution_payload[PORT_P1].u.op) &&
                            execution_payload[PORT_P1].u.size != 2'd3 &&
                            ((execution_payload[PORT_P1].flags_valid & execution_payload[PORT_P1].u.required_flags) ==
                             execution_payload[PORT_P1].u.required_flags)),
-        .eu_bypass1_payload (integer1_candidate),
+        .eu_bypass1_payload (integer1_bypass_candidate),
         .load_wake_valid    (load_wake_valid),
         .load_wake_tag      (load_wake_tag),
         .eu_bypass2_valid    (load_bypass_valid),
@@ -1114,8 +1115,8 @@ module core
         .serial_active,
         .single_step,
         .pmc_inc0, .pmc_inc1, .perfevtsel0, .perfevtsel1,
-        .wb_grants, .integer_candidate, .integer_supported,
-        .integer1_candidate, .integer1_supported, .md_candidate,
+        .wb_grants, .integer_candidate, .integer_bypass_candidate, .integer_supported,
+        .integer1_candidate, .integer1_bypass_candidate, .integer1_supported, .md_candidate,
         .md_response_live (1'b1),
         .md_execute_ready, .md_req, .md_ready, .fp_div_ready, .p0_async_accept,
         .md_resp, .md_rtag, .md_drained, .md_wake_valid, .md_wake_tag,
@@ -1245,17 +1246,23 @@ module core
         if (reset_n && !init_valid && execution_valid[PORT_P0] && !execution_kill[PORT_P0] &&
             is_eu_bypass_producer(execution_payload[PORT_P0].u) &&
             ((execution_payload[PORT_P0].flags_valid & execution_payload[PORT_P0].u.required_flags) ==
-             execution_payload[PORT_P0].u.required_flags))
+             execution_payload[PORT_P0].u.required_flags)) begin
             assert (integer_candidate.fault == 8'd0)
             else $fatal(1, "eu_bypass0_valid asserted on faulting P0 integer uop");
+            assert (integer_bypass_candidate === integer_candidate)
+            else $fatal(1, "integer_bypass_candidate diverged from integer_candidate");
+        end
         if (reset_n && !init_valid && execution_valid[PORT_P1] && !execution_kill[PORT_P1] &&
             is_eu_bypass_producer(execution_payload[PORT_P1].u) &&
             !is_port0_only_uop(execution_payload[PORT_P1].u.kind, execution_payload[PORT_P1].u.op) &&
             execution_payload[PORT_P1].u.size != 2'd3 &&
             ((execution_payload[PORT_P1].flags_valid & execution_payload[PORT_P1].u.required_flags) ==
-             execution_payload[PORT_P1].u.required_flags))
+             execution_payload[PORT_P1].u.required_flags)) begin
             assert (integer1_candidate.fault == 8'd0)
             else $fatal(1, "eu_bypass1_valid asserted on faulting P1 integer uop");
+            assert (integer1_bypass_candidate === integer1_candidate)
+            else $fatal(1, "integer1_bypass_candidate diverged from integer1_candidate");
+        end
 `endif
     end
     assign memory_consume = mob_memory_consume || (segment_result_valid && status_accept);
@@ -1284,8 +1291,7 @@ module core
         .d1_nonspec,
         .lb_reserve                (load_reserve),
         .lb_reserve_rrf_merge_mode (load_reserve_rrf_merge_mode),
-        .lb_reserve_rrf_merge_gpr  (load_reserve_rrf_merge_gpr),
-        .rrf_working_gpr           (rrf_working_gpr),
+        .lb_reserve_rrf_merge_data (rrf_working_gpr[load_reserve_rrf_merge_gpr][31:8]),
         .sb_reserve                (store_reserve),
         .emitting_tag       (load_reserve_tag),
         .sb_reserve_tag     (store_reserve_tag),
@@ -1299,6 +1305,7 @@ module core
         .lb_used_out        (lb_used),
         .sb_used,
         .sb_senior_used_out (sb_senior_used),
+        .sb_has_senior_out  (sb_has_senior),
         .commit_store_id_next,
         .commit_store_id_out,
         .sb_spill_request,
@@ -1415,7 +1422,7 @@ module core
         .clk             (clk),
         .reset_n         (reset_n && !init_valid),
         .tlb_invalidate  (dtlb_maint_valid || itlb_inv_valid || !paging_enable),
-        .stores_drained  ((sb_senior_used == '0) && !mob_d_req.write && writes_drained),
+        .stores_drained  (!sb_has_senior && !mob_d_req.write && writes_drained),
         .cr0_wp          (active_cr0[16]),
         .cr3             (cr3_val),
         .cr4_pse         (cr4_val[4]),
@@ -1443,7 +1450,8 @@ module core
     );
 
     localparam logic [31:0] PMH_DCU_ID = 32'h8000_0000;
-    logic use_pmh_d, unused_core_signals;
+    (* max_fanout = 32 *) logic use_pmh_d;
+    logic unused_core_signals;
     assign unused_core_signals = mob_memory_drained;
     assign d_vipt_probe_valid = mob_d_vipt_probe_valid && !use_pmh_d;
     // 42: lock the presented DCU requester across backpressure cycles; otherwise prefer PMH walks.
@@ -1588,7 +1596,8 @@ module core
 `else
     assign issue_live = '1;
 `endif
-    for (genvar port_index = 0; port_index < DISPATCH_PORTS; port_index++) begin
+`ifndef SYNTHESIS
+    for (genvar port_index = 0; port_index < DISPATCH_PORTS; port_index++) begin : rob_dispatch_checks
         localparam int EXEC_RP = port_index == PORT_P0 ? RP_INTEGER :
             port_index == PORT_P1 ? RP_INTEGER1 : RP_STD;
         assign dispatch_live[port_index] = rob_query[RP_DISPATCH+port_index].valid;
@@ -1603,6 +1612,9 @@ module core
                 else $fatal(1, "Execution slot lost its unfinished ROB owner");
         end
     end
+`else
+    assign dispatch_live = '1;
+`endif
     function automatic logic [ROB_READ_PORTS-1:0] build_rob_port_mask();
         logic [ROB_READ_PORTS-1:0] m;
         m = '1;
@@ -1614,15 +1626,28 @@ module core
             m[RP_STA_ADDRESS]         = 1'b0;
             m[RP_DISPATCH + PORT_P3]  = 1'b0;
         end
+`ifdef SYNTHESIS
+        // Dispatch-stage macrotags come directly from `dispatch_macro_out` (P2/P3)
+        // and `dispatch_macro_slot_p1` (branch port); `rob_query[RP_DISPATCH+*]` is sim-only.
+        m[RP_DISPATCH +: DISPATCH_PORTS] = '0;
+`endif
         return m;
     endfunction
     localparam logic [ROB_READ_PORTS-1:0] ROB_ACTIVE_PORT_MASK = build_rob_port_mask();
+`ifdef SYNTHESIS
+    // Only AGU ports P2 (load/EA) and P3 (STA, when !SHARED_AGU) consume dispatch macrotag in hardware.
+    localparam logic [DISPATCH_PORTS-1:0] ROB_DISPATCH_MACRO_MASK =
+        (DISPATCH_PORTS'(1) << PORT_P2) | (SHARED_AGU ? '0 : (DISPATCH_PORTS'(1) << PORT_P3));
+`else
+    localparam logic [DISPATCH_PORTS-1:0] ROB_DISPATCH_MACRO_MASK = '1;
+`endif
     (* keep_hierarchy = "soft" *) rob #(
-        .ROB_READ_PORTS   (ROB_READ_PORTS),
-        .RP_DISPATCH      (RP_DISPATCH),
-        .RP_REDIRECT      (RP_REDIRECT),
-        .PORT_ACTIVE_MASK (ROB_ACTIVE_PORT_MASK),
-        .ENABLE_LEGACY_619(z86_microcode_image_pkg::ENABLE_LEGACY_619)
+        .ROB_READ_PORTS      (ROB_READ_PORTS),
+        .RP_DISPATCH         (RP_DISPATCH),
+        .RP_REDIRECT         (RP_REDIRECT),
+        .PORT_ACTIVE_MASK    (ROB_ACTIVE_PORT_MASK),
+        .DISPATCH_MACRO_MASK (ROB_DISPATCH_MACRO_MASK),
+        .ENABLE_LEGACY_619   (z86_microcode_image_pkg::ENABLE_LEGACY_619)
     ) reorder_buffer (
         // Clock, reset and fixture initialization.
         .clk,
@@ -1996,27 +2021,78 @@ module core
         pmu_ev.l2_hit                = l2_hit_pulse;
         pmu_ev.l2_miss               = l2_miss_pulse;
     end
+    // Non-pipelined PMU bundle local 1-cycle staging register (breaks cross-die
+    // control/bus cones into perf.sv without altering architectural state).
+    pmu_events_t pmu_ev_stage_q;
+    logic [1:0]  pmu_cpl_stage_q;
+    always_ff @(posedge clk) begin : pmu_stage_ff
+        if (!reset_n || init_valid) begin
+            pmu_ev_stage_q  <= '0;
+            pmu_cpl_stage_q <= 2'd0;
+        end else begin
+            pmu_ev_stage_q  <= pmu_ev;
+            pmu_cpl_stage_q <= active_cr0[0] ? (eflags[17] ? 2'd3 : segments[1][1:0]) : 2'd0;
+        end
+    end
     perf pmu (
         .clk,
         .reset_n          (reset_n && !init_valid),
         .perfevtsel0,
         .perfevtsel1,
-        .cpl              (active_cr0[0] ? (eflags[17] ? 2'd3 : segments[1][1:0]) : 2'd0),
-        .ev               (pmu_ev),
+        .cpl              (pmu_cpl_stage_q),
+        .ev               (pmu_ev_stage_q),
         .pmc_inc0,
         .pmc_inc1,
         .fast_rep_chunks  (perf_fast_rep_chunks),
         .scalar_rep_elems (perf_scalar_rep_elems)
     );
 
-    // Non-pipelined hardware debug mux: read-only indirect architectural and pipeline state
-    // (registered externally on always-running aclk in z86_hw_debug so reads work while frozen).
+    // Non-pipelined hardware debug mux: pre-register late combinational IFU/ID/ROB/MOB/DCU
+    // probe words locally on `clk` so `dbg_data` stays readable while `clk_cpu` is
+    // frozen without exporting multi-unit combinational cones to `z86_hw_debug`.
+    logic [31:0] dbg_h13_q, dbg_h15_q, dbg_h16_q, dbg_h17_q, dbg_h18_q, dbg_h19_q, dbg_h1a_q;
+    always_ff @(posedge clk) begin : dbg_comb_snap_ff
+        if (!reset_n) begin
+            dbg_h13_q <= 32'd0;
+            dbg_h15_q <= 32'd0;
+            dbg_h16_q <= 32'd0;
+            dbg_h17_q <= 32'd0;
+            dbg_h18_q <= 32'd0;
+            dbg_h19_q <= 32'd0;
+            dbg_h1a_q <= 32'd0;
+        end else begin
+            logic [5:0] dbg_rob_head_d;
+            dbg_rob_head_d = (rob_tail >= rob_used) ? (rob_tail - rob_used) : (rob_tail + 6'(NR) - rob_used);
+            dbg_h13_q <= {rob_bias, 2'd0, rob_tail, 2'd0, dbg_rob_head_d, 2'd0,
+                          rob_used, rob_any_fault, rob_exec_idle};
+            dbg_h15_q <= {rob_oldest_fault_tag_d, 7'd0, rob_oldest_fault_valid_d,
+                          retirement_pending, retirement_data_pending, fault_request,
+                          assist_request, software_request, replay_request,
+                          replay_serialize_q, rob_release};
+            dbg_h16_q <= {ms_row.row_uip, 1'b0, issue_drained, serial_active,
+                          streaming_active, 1'b0, md_ready, fp_div_ready,
+                          flags_state_busy, tag_draining, recovery_active,
+                          decode_stream_active, ms_row_valid, smc_busy,
+                          2'(smc_state), rs_free_valid[0]};
+            dbg_h17_q <= {ms_stop_target, 3'd0, frontend_stop_fetch, bac_busy,
+                          window_waiting_marks, window_request_valid, decode_valid[0],
+                          5'(execution_valid), status_held_valid, sta_std_held_valid,
+                          micro_result_drained};
+            dbg_h18_q <= {2'd0, 6'(sb_senior_used), 2'd0, 6'(sb_used), 2'd0, 6'(lb_used),
+                          lb_reserve_ready, sb_reserve_ready, mob_drained,
+                          mob_restart_drained, pmh_busy, pmh_i_req.valid,
+                          pmh_d0_req.valid, pmh_d1_req.valid};
+            dbg_h19_q <= d_req.addr;
+            dbg_h1a_q <= {i_req.addr[31:16], 1'b0, d_req.valid, d_ready, d_req.write, d_req.io,
+                          d_req.bypass, d_resp.valid, i_req.valid, i_ready, i_resp.valid,
+                          writes_drained, i_snoop_busy, memory_valid, sta_valid,
+                          address_drained, segment_owned};
+        end
+    end
     assign dbg_ms_uip      = ms_row.row_uip;
     assign dbg_fetch_valid = window_request_valid;
     assign dbg_fetch_pc    = window_request_pc;
     always_comb begin : dbg_state_mux
-        logic [5:0] dbg_rob_head;
-        dbg_rob_head = (rob_tail >= rob_used) ? (rob_tail - rob_used) : (rob_tail + 6'(NR) - rob_used);
         case (dbg_sel)
             5'h00: dbg_data = gpr[0];
             5'h01: dbg_data = gpr[1];
@@ -2039,31 +2115,14 @@ module core
             5'h12: dbg_data = {event_vector, fault_vector, 4'd0, triple_fault_reset,
                                event_delivered, event_busy, event_flush, faulted, halted,
                                stack32, code32, paging_enable, active_cr0[0], committed_cpl};
-            5'h13: dbg_data = {rob_bias, 2'd0, rob_tail, 2'd0, dbg_rob_head, 2'd0,
-                               rob_used, rob_any_fault, rob_exec_idle};
+            5'h13: dbg_data = dbg_h13_q;
             5'h14: dbg_data = {rob_oldest_macro_tag, rob_oldest_tag};
-            5'h15: dbg_data = {rob_oldest_fault_tag_d, 7'd0, rob_oldest_fault_valid_d,
-                               retirement_pending, retirement_data_pending, fault_request,
-                               assist_request, software_request, replay_request,
-                               replay_serialize_q, rob_release};
-            5'h16: dbg_data = {ms_row.row_uip, 1'b0, issue_drained, serial_active,
-                               streaming_active, 1'b0, md_ready, fp_div_ready,
-                               flags_state_busy, tag_draining, recovery_active,
-                               decode_stream_active, ms_row_valid, smc_busy,
-                               2'(smc_state), rs_free_valid[0]};
-            5'h17: dbg_data = {ms_stop_target, 3'd0, frontend_stop_fetch, bac_busy,
-                               window_waiting_marks, window_request_valid, decode_valid[0],
-                               5'(execution_valid), status_held_valid, sta_std_held_valid,
-                               micro_result_drained};
-            5'h18: dbg_data = {2'd0, 6'(sb_senior_used), 2'd0, 6'(sb_used), 2'd0, 6'(lb_used),
-                               lb_reserve_ready, sb_reserve_ready, mob_drained,
-                               mob_restart_drained, pmh_busy, pmh_i_req.valid,
-                               pmh_d0_req.valid, pmh_d1_req.valid};
-            5'h19: dbg_data = d_req.addr;
-            5'h1a: dbg_data = {i_req.addr[31:16], 1'b0, d_req.valid, d_ready, d_req.write, d_req.io,
-                               d_req.bypass, d_resp.valid, i_req.valid, i_ready, i_resp.valid,
-                               writes_drained, i_snoop_busy, memory_valid, sta_valid,
-                               address_drained, segment_owned};
+            5'h15: dbg_data = dbg_h15_q;
+            5'h16: dbg_data = dbg_h16_q;
+            5'h17: dbg_data = dbg_h17_q;
+            5'h18: dbg_data = dbg_h18_q;
+            5'h19: dbg_data = dbg_h19_q;
+            5'h1a: dbg_data = dbg_h1a_q;
             5'h1b: dbg_data = window_request_pc;
             5'h1c: dbg_data = cycles;
             5'h1d: dbg_data = retired;

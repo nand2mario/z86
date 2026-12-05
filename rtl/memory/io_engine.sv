@@ -47,29 +47,30 @@ module io_engine
         candidate.tag = state_q.tag;
         candidate.data = {32'd0, state_q.result};
     end
-    // Service an old request before forming the next fragment, as before the
-    // extraction. A newly launched operation cannot issue on its launch edge.
+    // 41/42: advance response state from registered `state_q` without routing `accepted`
+    // (`d_ready`) through the response/fragment address adders. Real bus/cache responses
+    // always arrive >= 1 cycle after acceptance.
     always_comb begin : response_progress
         logic [31:0] address;
         int bytes_left;
         progress_state = state_q;
         address = 0;
         bytes_left = 0;
-        if (accepted) progress_state.waiting = 1;
-        if (response_valid && progress_state.pending && progress_state.waiting &&
-            32'(progress_state.tag) == response_tag) begin
-            address = progress_state.address + 32'(progress_state.progress);
-            bytes_left = (1 << progress_state.size) - int'(progress_state.progress);
+        if (response_valid && state_q.pending && state_q.waiting &&
+            32'(state_q.tag) == response_tag) begin
+            address = state_q.address + 32'(state_q.progress);
+            bytes_left = (1 << state_q.size) - int'(state_q.progress);
             if (bytes_left > 4 - int'(address & 3)) bytes_left = 4 - int'(address & 3);
             for (int z = 0; z < 4; z++)
                 if (z < bytes_left)
-                    progress_state.result[(int'(progress_state.progress)+z)*8+:8] =
+                    progress_state.result[(int'(state_q.progress)+z)*8+:8] =
                         response_data[(int'(address&3)+z)*8+:8];
             progress_state.progress += 3'(bytes_left);
             progress_state.waiting = 0;
-            if (int'(progress_state.progress) == (1 << progress_state.size)) progress_state.complete = 1;
+            if (int'(progress_state.progress) == (1 << state_q.size)) progress_state.complete = 1;
         end
     end
+    // 41/42: form next I/O fragment strictly from registered/response state (independent of `accepted`).
     always_comb begin : next_fragment
         logic [31:0] address;
         address = progress_state.address + 32'(progress_state.progress);
@@ -84,9 +85,10 @@ module io_engine
         request.io = 1;
         request.bypass = 1;
     end
-    // 41/42: capture launched I/O request and retire completed state.
+    // 41/42: capture launched I/O request, mark accepted fragments waiting, and retire completed state.
     always_comb begin
         state_d = progress_state;
+        if (accepted) state_d.waiting = 1'b1;
         if (launch) begin
             state_d.pending = 1;
             state_d.complete = 0;
