@@ -31,10 +31,13 @@ module mob
     input  logic                 reset_n,
     input  logic                 init_valid,
     input  logic                 rat_clear,
+    input  logic                 micro_clear = 1'b0,
+    input  uop_tag_t             micro_cutoff = '0,
     input  logic                 rob_restart,
     input  logic                 a20_enable,
     input  logic                 protect_uma,
     input  logic                 paging_enable,
+    input  logic                 cr0_cd,
     input  logic                 cr0_wp,
     input  logic                 cr4_pge,
     input  logic                 device_mmio_enable,
@@ -63,6 +66,8 @@ module mob
     output logic                 sb_has_senior_out,
     output logic [3:0]           commit_store_id_next,
     output logic [3:0]           commit_store_id_out,
+    output logic [3:0]           tail_store_id_next,
+    output logic [3:0]           tail_store_id_out,
     input  logic                 sb_commit,
     input  uop_tag_t             sb_commit_macro,
     input  logic                 sb_commit_bounded,
@@ -126,6 +131,11 @@ module mob
     output logic                 load_bypass_int_valid,
     output uop_tag_t             load_bypass_int_tag,
     output logic [63:0]          load_bypass_int_data,
+    output logic                 load_spec_wake_valid,
+    output uop_tag_t             load_spec_wake_tag,
+    output logic                 load_spec_bypass_valid,
+    output uop_tag_t             load_spec_bypass_tag,
+    output logic [31:0]          load_spec_bypass_data,
     output writeback_t           status_candidate,
     output writeback_t           io_candidate,
     input  logic                 load_grant,
@@ -139,14 +149,27 @@ module mob
     input  logic                 d_ready,
     output logic                 d_vipt_probe_valid,
     output logic [6:0]           d_vipt_probe_set,
+    output logic                 d_vipt_probe_bank,
     output logic [3:0]           d_req_lb_idx,
     output logic                 d_vipt_wake_hint,
     output logic [31:0]          d_vipt_wake_addr,
     output logic [31:0]          d_vipt_wake_id,
+    output logic                 d_st_req_valid,
+    output logic [31:0]          d_st_req_addr,
+    output logic [63:0]          d_st_req_data,
+    output logic [7:0]           d_st_req_be,
+    output logic                 d_st_req_wide,
+    output logic                 d_st_req_rev_dword,
+    output logic                 d_held_valid,
+    output logic                 d_held_write,
+    output logic [31:0]          d_held_addr,
+    input  logic                 d_st_req_ready   = 1'b0,
     input  logic                 d_hit_wake_valid = 1'b0,
     input  logic                 d_hit_wake_vipt  = 1'b0,
     input  logic [31:0]          d_hit_wake_id    = 32'd0,
     input  logic [3:0]           d_hit_wake_idx   = 4'd0,
+    input  logic                 d_vipt_fast_hit  = 1'b0,
+    input  logic [31:0]          d_vipt_fast_data32 = 32'd0,
     input  dcu_resp_t            d_resp,
     output logic                 d_resp_ready,
     input  logic [3:0]           d_resp_slot_fast,
@@ -242,6 +265,7 @@ module mob
     // with Stage-41 VIPT pre-read on FULL for 3c L1D hits, and speeds up LITE paged loads (-1c).
     typedef struct packed {
         logic                  valid;
+        logic                  fast_alu_ok;
         logic [$clog2(NL)-1:0] index;
         uop_tag_t              tag;
         logic [31:0]           address;
@@ -249,6 +273,7 @@ module mob
         logic [1:0]            size;
     } arrival_direct_t;
     arrival_direct_t arrival_direct_q;
+    logic arriving_no_rrf_merge, arriving_fast_alu_ok;
     logic [NL-1:0] arriving_slot_match;
     logic [$clog2(NL)-1:0] arriving_slot_index;
     logic arrival_direct_live, fwd_select_arrival, arrival_fwd_active;
@@ -272,7 +297,7 @@ module mob
 
     logic d_valid;
     logic memory_candidate_ready_no_direct;
-    memory_access #(.ENABLE_SKID(1'b1)) memory_access (
+    memory_access #(.ENABLE_SKID(1'b0)) memory_access (
         .clk,
         .reset_n        (reset_n && !init_valid),
         .candidate_valid(memory_candidate_valid),
@@ -302,9 +327,9 @@ module mob
         valid:  d_valid,
         addr:   memory_request.address,
         id:     (memory_request.owner == MEMORY_STORE) ?
-                {2'b01, 10'd0, 4'(memory_request.index), memory_request.tag} :
+                {2'b01, 6'd0, memory_request.slot_gen, 4'(memory_request.index), memory_request.tag} :
                 (memory_request.owner == MEMORY_LOAD) ?
-                {2'b00, 1'b1, 5'd0, lb_slot_gen[memory_request.index], 4'(memory_request.index), memory_request.tag} :
+                {2'b00, 1'b1, 5'd0, memory_request.slot_gen, 4'(memory_request.index), memory_request.tag} :
                 32'(memory_request.tag),
         data:   memory_request.data,
         be:     memory_request.be,
@@ -316,12 +341,29 @@ module mob
     };
     // Senior stores are non-speculative once captured into memory_access's registered
     // holder, so store_queue advances its issue cursor on holder capture (1 store/clk).
-    // Because `direct_valid` already requires `!sb_fragment_valid`, `candidate_ready_no_direct`
-    // is bit-for-bit identical whenever `sb_fragment_valid == 1` while severing `load_forwarding`
-    // (`paged_direct_q -> sb_forwarded_have -> d_valid`) from `sb_accept` (Cone #5).
+    // With `memory_access #(.ENABLE_SKID(1))`, `candidate_ready === candidate_ready_no_direct`,
+    // allowing non-conflicting Stage-42 `direct_valid` loads to preempt senior stores
+    // while simultaneously capturing the store into `held_request`/`skid_request_q`
+    // (decoupling both `sb_accept` and `sb_discard` from the 20-level STLF cone).
+    logic sb_sta_rot_busy, sb_has_senior, sb_any_cm_senior, sb_any_cm_spec, sb_fragment_rev_dword;
+    logic sb_fast_pipe_ready, sb_fast_accept;
+    assign d_held_valid       = held_presented;
+    assign d_held_write       = held_request.write;
+    assign d_held_addr        = held_request.address;
+    assign d_st_req_valid     = L1D_VIPT_FAST_HIT_EN && reset_n && !init_valid &&
+                                sb_fragment_valid && !sb_fragment_discard &&
+                                !sb_fragment_device && !sb_fragment_alloc && sb_fast_pipe_ready &&
+                                !io_fragment_valid &&
+                                !(held_presented && held_request.owner == MEMORY_STORE) &&
+                                l2_cacheable(sb_fragment_address, CACHEABLE_LIMIT);
+    assign d_st_req_addr      = sb_fragment_address;
+    assign d_st_req_data      = 64'(sb_fragment_data);
+    assign d_st_req_be        = 8'(sb_fragment_be);
+    assign d_st_req_wide      = sb_fragment_wide;
+    assign d_st_req_rev_dword = sb_fragment_rev_dword;
+    assign sb_fast_accept     = d_st_req_valid && d_st_req_ready;
     assign sb_accept = reset_n && !init_valid && memory_candidate_ready_no_direct &&
-                       sb_fragment_valid && !sb_fragment_discard;
-    logic sb_sta_rot_busy, sb_has_senior, sb_any_cm_senior, sb_any_cm_spec;
+                       sb_fragment_valid && !sb_fragment_discard && !sb_fast_accept;
     uop_tag_t sb_oldest_cm_tag;
     logic [31:0] sb_head_data;
     logic [7:0][$clog2(NST)-1:0] sb_fwd_bank_idx;
@@ -333,14 +375,19 @@ module mob
         .PIPELINE_STORES   (!SHARED_AGU),
         .USE_RAW_DATA_VALID(1'b1),
         .SINGLE_ROTATOR    (STORE_SINGLE_ROTATOR),
-        .USE_DATA_RAM      (NST > 4)
+        .COALESCE_QWORD    (DCU_BYTES == 8 && !SHARED_AGU),
+        .USE_DATA_RAM      (NST > 4),
+        .SAME_CYCLE_PIPE_RESP(1'b0)
     ) store_queue (
         .clk,
         .reset_n             (reset_n && !init_valid),
         .clear               (rat_clear),
+        .micro_clear         (micro_clear),
+        .micro_cutoff        (micro_cutoff),
         .restart_identity    (rob_restart),
         .a20_enable,
         .protect_uma,
+        .cr0_cd,
         .reserve_valid       (sb_reserve),
         .reserve_ready       (sb_reserve_ready),
         .reserve_tag         (sb_reserve_tag),
@@ -378,6 +425,7 @@ module mob
         .spill_macro         (sb_spill_macro),
         .memory_drained      (held_memory_drained),
         .accept_valid        (sb_accept),
+        .fast_accept         (sb_fast_accept),
         .accept_tag          (sb_fragment_tag),
         .accept_bytes        (SB_ACCEPT_BITS'($countones(sb_fragment_be))),
         .response_valid      (d_resp.valid),
@@ -394,16 +442,20 @@ module mob
         .oldest_cm_tag       (sb_oldest_cm_tag),
         .head                (sb_head),
         .issue_index         (sb_issue_index),
+        .fast_pipe_ready     (sb_fast_pipe_ready),
         .head_data_out       (sb_head_data),
         .fwd_bank_idx        (sb_fwd_bank_idx),
         .fwd_bank_byte       (sb_fwd_bank_byte),
         .commit_store_id_next(commit_store_id_next),
         .commit_store_id_out (commit_store_id_out),
+        .tail_store_id_next  (tail_store_id_next),
+        .tail_store_id_out   (tail_store_id_out),
         .fragment_valid      (sb_fragment_valid),
         .fragment_discard    (sb_fragment_discard),
         .fragment_device     (sb_fragment_device),
         .fragment_wide       (sb_fragment_wide),
         .fragment_alloc      (sb_fragment_alloc),
+        .fragment_rev_dword  (sb_fragment_rev_dword),
         .fragment_tag        (sb_fragment_tag),
         .fragment_address    (sb_fragment_address),
         .fragment_data       (sb_fragment_data),
@@ -428,6 +480,14 @@ module mob
     assign dtlb_maint_valid_out = dtlb_maint_valid;
     logic [NL-1:0] lb_wait_complete_out;
     logic [63:0] lb_comp_read_data;
+    wire [2:0] lb_address_fp_mode =
+        (memory_payload.op == LD_FP_REAL32)  ? 3'd1 :
+        (memory_payload.op == LD_FP_REAL64)  ? 3'd2 :
+        (memory_payload.op == LD_FP_SINT16)  ? 3'd3 :
+        (memory_payload.op == LD_FP_SEXPT16) ? 3'd4 :
+        (memory_payload.op == LD_FP_RAW32)   ? 3'd5 :
+        (memory_payload.op == LD_FP_RAW64)   ? 3'd6 :
+        (memory_payload.op == LD_FP_MANT64)  ? 3'd7 : 3'd0;
     load_buffer #(
         .LOADS            (NL),
         .DATA_BYTES       (DCU_BYTES),
@@ -452,13 +512,7 @@ module mob
         .address_size    (lb_address_size),
         .address_device  (lb_address_device),
         .address_sign_extend(memory_payload.op inside {LD_SX8, LD_SX16, LD_FP_SINT16}),
-        .address_fp_mode (memory_payload.op == LD_FP_REAL32  ? 3'd1 :
-                          memory_payload.op == LD_FP_REAL64  ? 3'd2 :
-                          memory_payload.op == LD_FP_SINT16  ? 3'd3 :
-                          memory_payload.op == LD_FP_SEXPT16 ? 3'd4 :
-                          memory_payload.op == LD_FP_RAW32   ? 3'd5 :
-                          memory_payload.op == LD_FP_RAW64   ? 3'd6 :
-                          memory_payload.op == LD_FP_MANT64  ? 3'd7 : 3'd0),
+        .address_fp_mode (lb_address_fp_mode),
         .address_canceled(memory_payload.canceled),
         .address_set_cf  (memory_payload.op == MEM_ATOMIC && memory_payload.size == 2'd3),
         .address_counted (memory_payload.counted),
@@ -550,6 +604,7 @@ module mob
     assign d_vipt_probe_valid = memory_payload_valid_raw && !memory_payload.canceled &&
                                 !held_presented && !arrival_direct_q.valid;
     assign d_vipt_probe_set   = memory_payload.address[11:5];
+    assign d_vipt_probe_bank  = memory_payload.address[3];
     assign d_req_lb_idx       = 4'(memory_request.index);
     // Stage 42 VIPT 1-cycle-early load-hit wakeup hint (pure registered FFs, off forwarding/rat_clear).
     assign d_vipt_wake_hint   = fwd_select_arrival &&
@@ -563,20 +618,69 @@ module mob
           lb_slot_gen[d_hit_wake_idx[LB_IDX_BITS-1:0]] == d_hit_wake_id[23:20]));
     assign load_wake_tag      = d_hit_wake_id[15:0];
 
+    // Stage 41 -> 31H: speculative 3-cycle load->ALU wakeup (US5721855 Fig. 29 / Stage 41):
+    // wake HAS_SLOT=1 Port-0/1 consumers strictly from registered `memory_payload` +
+    // 1-shot `load_spec_wake_sent_q` (completely off `d0_nonspec` / `p0_res.ready` / `rat_clear`,
+    // severing the 40-level `head_identity -> d0_nonspec -> load_spec_wake_valid -> rs_scheduler`
+    // cascade). Stage 42 validates `arrival_direct_q.fast_alu_ok && d_vipt_fast_hit` with zero
+    // STLF overlap, or deasserts `load_spec_bypass_valid` on miss/replay/STLF to cancel cleanly.
+    logic lb_address_valid_raw, arriving_fast_alu_ok_raw, load_spec_wake_sent_q;
+    logic [6:0] load_spec_wake_tag_q;
+    wire load_spec_wake_already_sent = load_spec_wake_sent_q &&
+        (memory_payload.tag[6:0] == load_spec_wake_tag_q);
+    assign arriving_fast_alu_ok_raw = L1D_VIPT_FAST_HIT_EN && lb_address_valid_raw &&
+        !p0_res.resolved_dev && !p0_res.dtlb_pcd && !memory_payload.canceled && (|arriving_slot_match) &&
+        d_vipt_probe_valid && (lb_address_size == 2'd2) && (lb_address_value[1:0] == 2'b00) &&
+        l2_cacheable(lb_address_value, CACHEABLE_LIMIT) &&
+        (memory_payload.merge_mode == 2'd0) && arriving_no_rrf_merge &&
+        (lb_address_fp_mode == FP_LD_NONE) && !memory_payload.counted &&
+        !(memory_payload.op == MEM_ATOMIC && memory_payload.size == 2'd3);
+    assign arriving_fast_alu_ok   = arriving_fast_alu_ok_raw && lb_address_valid;
+    // 41: fire speculative load->ALU wakeup once per arriving aligned 32-bit integer load
+    // (tag[6:0] compare avoids pulling `memory_consume` onto `load_spec_wake_sent_q/R`).
+    always_ff @(posedge clk) begin : load_spec_wake_once
+        if (!reset_n || init_valid || rat_clear || !memory_payload_valid_raw) begin
+            load_spec_wake_sent_q <= 1'b0;
+            load_spec_wake_tag_q  <= 7'd0;
+        end else if (load_spec_wake_valid) begin
+            load_spec_wake_sent_q <= 1'b1;
+            load_spec_wake_tag_q  <= memory_payload.tag[6:0];
+        end
+    end
+    assign load_spec_wake_valid   = reset_n && !init_valid && L1D_VIPT_FAST_HIT_EN &&
+        d_vipt_probe_valid && !load_spec_wake_already_sent &&
+        (memory_payload.kind == U_LD) && (memory_payload.fault == FAULT_NONE) &&
+        (lb_address_size == 2'd2) && (memory_payload.address[1:0] == 2'b00) &&
+        (memory_payload.merge_mode == 2'd0) && !memory_payload.counted &&
+        (lb_address_fp_mode == FP_LD_NONE) &&
+        !(memory_payload.op == MEM_ATOMIC && memory_payload.size == 2'd3);
+    assign load_spec_wake_tag     = lb_address_tag;
+    // 41/42: gate 3-cycle speculative load->ALU bypass with `!sb_fragment_valid` (instead of
+    // `!(sb_fragment_valid && !sb_fast_accept)`) to sever the 41-level `d_st_req_valid -> dcu ->
+    // d_st_req_ready -> load_spec_bypass_valid -> rs_buffer -> rs_ready` feedback loop.
+    assign load_spec_bypass_valid = L1D_VIPT_FAST_HIT_EN && arrival_direct_q.valid &&
+        arrival_direct_q.fast_alu_ok && arrival_fwd_active && !forwarding_blocked &&
+        !sb_fragment_valid && !held_presented && d_vipt_fast_hit &&
+        ((sb_forwarded_have & 8'h0f) == 8'h00);
+    assign load_spec_bypass_tag   = arrival_direct_q.tag;
+    assign load_spec_bypass_data  = d_vipt_fast_data32;
+
     // Stage 41 -> 42: register non-device arriving load (paged or unpaged) for next-cycle direct bypass.
     always_ff @(posedge clk) begin : arrival_direct_reg
         if (!reset_n || init_valid || rat_clear) begin
             arrival_direct_q <= '0;
         end else if (lb_address_valid && !p0_res.resolved_dev && !memory_payload.canceled &&
                      (|arriving_slot_match)) begin
-            arrival_direct_q.valid      <= 1'b1;
-            arrival_direct_q.index      <= arriving_slot_index;
-            arrival_direct_q.tag        <= lb_address_tag;
-            arrival_direct_q.address    <= lb_address_value;
-            arrival_direct_q.next_qword <= lb_address_next_qword;
-            arrival_direct_q.size       <= lb_address_size;
+            arrival_direct_q.valid       <= 1'b1;
+            arrival_direct_q.fast_alu_ok <= arriving_fast_alu_ok;
+            arrival_direct_q.index       <= arriving_slot_index;
+            arrival_direct_q.tag         <= lb_address_tag;
+            arrival_direct_q.address     <= lb_address_value;
+            arrival_direct_q.next_qword  <= lb_address_next_qword;
+            arrival_direct_q.size        <= lb_address_size;
         end else begin
-            arrival_direct_q.valid <= 1'b0;
+            arrival_direct_q.valid       <= 1'b0;
+            arrival_direct_q.fast_alu_ok <= 1'b0;
         end
     end
     logic [28:0]      shared_store_qword0[NST];
@@ -627,7 +731,7 @@ module mob
         direct_required_bytes = size_to_byte_mask(arrival_direct_q.size);
         direct_size_bytes     = 4'd1 << arrival_direct_q.size;
         direct_phys = a20(arrival_direct_q.address, a20_enable);
-        direct_use_wide = WIDE_DCU && l2_cacheable(direct_phys, CACHEABLE_LIMIT);
+        direct_use_wide = WIDE_DCU && !cr0_cd && l2_cacheable(direct_phys, CACHEABLE_LIMIT);
         direct_request = '0;
         direct_request.tag = arrival_direct_q.tag;
         direct_request.address = direct_use_wide ?
@@ -635,15 +739,16 @@ module mob
         direct_request.owner = MEMORY_LOAD;
         direct_request.wide = direct_use_wide;
         direct_request.index = arrival_direct_q.index;
+        direct_request.slot_gen = lb_slot_gen[arrival_direct_q.index];
         direct_request.be = direct_use_wide ?
             (direct_required_bytes << arrival_direct_q.address[2:0]) :
             {4'd0, direct_required_bytes[3:0] << arrival_direct_q.address[1:0]};
-        direct_valid = arrival_fwd_active && !forwarding_blocked &&
+        direct_valid = arrival_fwd_active && !forwarding_blocked && !(sb_fragment_valid && !sb_fast_accept) &&
             (direct_use_wide ?
                 ({1'b0, arrival_direct_q.address[2:0]} + direct_size_bytes <= 4'd8) :
                 ({2'b00, arrival_direct_q.address[1:0]} + direct_size_bytes <= 4'd4)) &&
             ((sb_forwarded_have & direct_required_bytes) != direct_required_bytes) &&
-            !sb_fragment_valid && io_drained;
+            io_drained;
     end
     memory_retry retry_selection (
         .clk,
@@ -709,7 +814,7 @@ module mob
         .has_next_qword  (1'b1),
         .size            (lb_entries[dispatch_index].size),
         .have            (lb_entries[dispatch_index].have),
-        .wide_enable     (WIDE_DCU && !lb_entries[dispatch_index].device),
+        .wide_enable     (WIDE_DCU && !cr0_cd && !lb_entries[dispatch_index].device),
         .use_precomputed_cacheable(1'b1),
         .q0_cacheable    (lb_entries[dispatch_index].q0_cacheable),
         .q1_cacheable    (lb_entries[dispatch_index].q1_cacheable),
@@ -996,7 +1101,8 @@ module mob
         .load_bypass_payload,
         .load_bypass_int_valid,
         .load_bypass_int_tag,
-        .load_bypass_int_data
+        .load_bypass_int_data,
+        .arriving_no_rrf_merge
     );
     // -------------------------------------------------------------------------
     // Stage 41/42: Dual-port DTLB lookup, split-page sequencing (E146), and PMH miss/fault handoff
@@ -1065,7 +1171,7 @@ module mob
         end else if (memory_payload.kind == U_CHECK_ADDR &&
                      memory_payload.op == CHECK_WB_PROBE &&
                      memory_payload.needs_translation &&
-                     (!WB_CACHEABLE || !l2_cacheable(p0_res.resolved_addr, CACHEABLE_LIMIT) ||
+                     (!WB_CACHEABLE || cr0_cd || !l2_cacheable(p0_res.resolved_addr, CACHEABLE_LIMIT) ||
                       p0_res.resolved_dev || p0_res.dtlb_pcd || p0_res.dtlb_pwt ||
                       (protect_uma && is_uma_rom(p0_res.resolved_addr)))) begin
             // 619 E269: paged CHECK_MEM_WB diverts to 2C5D scalar assist on PCD/PWT/MMIO/non-WB pages.
@@ -1095,8 +1201,31 @@ module mob
         .std_status_request,
         .std_status_candidate
     );
-    assign lb_address_valid = reset_n && !init_valid && memory_execute && p0_res.ready &&
+    // Stage 41/42: 1-cycle registered AGU pause (`lb_retry_capture_q`) when an older
+    // `LB_READY` retry load (`dispatch_valid`) is genuinely starved behind >=3 consecutive
+    // `arrival_direct_q` loads: transient 1-2 load bursts in normal code drain naturally on
+    // the next idle AGU beat with zero AGU stalls, while sustained 1/clk load streams
+    // (`mem_ld_*_tp`, `mem_add_rm_tp`) drain older retry loads with zero VIPT cascade.
+    logic [1:0] retry_capt_wait_q;
+    logic       lb_retry_capture_q;
+    always_ff @(posedge clk) begin : lb_retry_capture_ff
+        if (!reset_n || init_valid || rat_clear) begin
+            retry_capt_wait_q  <= 2'd0;
+            lb_retry_capture_q <= 1'b0;
+        end else begin
+            logic retry_starved_now;
+            retry_starved_now = dispatch_valid && fragment_needed &&
+                !held_presented && !sb_fragment_valid && !io_fragment_valid && arrival_direct_q.valid;
+            if (lb_retry_capture_q || !retry_starved_now)
+                retry_capt_wait_q <= 2'd0;
+            else if (retry_capt_wait_q != 2'd3)
+                retry_capt_wait_q <= retry_capt_wait_q + 2'd1;
+            lb_retry_capture_q <= !lb_retry_capture_q && retry_starved_now && (retry_capt_wait_q == 2'd1);
+        end
+    end
+    assign lb_address_valid_raw = reset_n && !init_valid && memory_execute_raw && p0_res.ready && !lb_retry_capture_q &&
         !memory_fault && !p0_res.has_pf && !p0_res.has_replay && !p0_res.attr_bad && memory_payload.kind == U_LD;
+    assign lb_address_valid = lb_address_valid_raw && memory_execute;
     assign lb_address_tag = memory_payload.tag;
     assign lb_address_value = p0_res.resolved_addr;
     assign lb_address_next_qword = p0_res.resolved_next_qword;
@@ -1109,7 +1238,6 @@ module mob
         store_index = -1;
         for (int x = NST - 1; x >= 0; x--) begin
             if (sb_entries[x].valid && !sb_entries[x].senior &&
-                sb_entries[x].macrotag == sta_payload.macrotag &&
                 sb_entries[x].store_id[3:0] == sta_payload.sb_idx) store_index = x;
         end
         sb_store_index = store_index >= 0 ? ($clog2(NST))'(store_index) : '0;
@@ -1132,7 +1260,7 @@ module mob
             sta_status_grant && !smc_probe2_valid_q &&
             (sta_payload.fault == 0) && !p1_res.has_pf && !p1_res.has_replay && !p1_res.attr_bad &&
             (sta_payload.kind == U_STA);
-        sb_address_alloc = sta_payload.alloc_line && !p1_res.resolved_dev &&
+        sb_address_alloc = sta_payload.alloc_line && !cr0_cd && !p1_res.resolved_dev &&
             !(sta_payload.needs_translation && p1_res.dtlb_pwt);
         sb_address_cache_maint = sta_payload.cache_maint;
         sb_data_macro = std_payload.macrotag;
@@ -1156,7 +1284,7 @@ module mob
                 memory_consume = 1;
             end else if (!memory_fault && !p0_res.has_pf && !p0_res.has_replay && !p0_res.attr_bad) begin
                 if (memory_payload.kind == U_LD) begin
-                    memory_consume = 1;
+                    if (!lb_retry_capture_q) memory_consume = 1;
                 end else if (memory_payload.kind == U_IO && !io_blocked && io_launch_ready) begin
                     io_launch = memory_execute;
                     memory_consume = 1;
@@ -1214,11 +1342,11 @@ module mob
         std_store_found_sim   = 1'b0;
         for (int x = 0; x < NST; x++) begin
             if (sb_entries[x].valid && !sb_entries[x].senior &&
-                sb_entries[x].macrotag == sta_payload.macrotag &&
+                (Z86_HW_PATH_EN || sb_entries[x].macrotag == sta_payload.macrotag) &&
                 sb_entries[x].store_id[3:0] == sta_payload.sb_idx)
                 store_owner_found_sim = 1'b1;
             if (sb_entries[x].valid && !sb_entries[x].senior &&
-                sb_entries[x].macrotag == std_payload.macrotag &&
+                (Z86_HW_PATH_EN || sb_entries[x].macrotag == std_payload.macrotag) &&
                 sb_entries[x].store_id[3:0] == std_payload.u.sb_idx)
                 std_store_found_sim = 1'b1;
         end
@@ -1245,7 +1373,7 @@ module mob
         memory_candidate_valid = 0;
         candidate_want = 1'b0;
         sb_discard = 0;
-        if (sb_fragment_valid) begin
+        if (sb_fragment_valid && !sb_fast_accept) begin
             memory_candidate.address = sb_fragment_address;
             memory_candidate.tag = sb_fragment_tag;
             memory_candidate.owner = MEMORY_STORE;
@@ -1256,11 +1384,13 @@ module mob
             memory_candidate.bypass = sb_fragment_device;
             memory_candidate.wide = sb_fragment_wide;
             memory_candidate.alloc_line = sb_fragment_alloc;
+            memory_candidate.slot_gen = {3'd0, sb_fragment_rev_dword};
             candidate_want = !sb_fragment_discard;
         end else if (io_fragment_valid && !held_presented) begin
             memory_candidate = io_fragment;
             candidate_want = 1'b1;
-        end else if (dispatch_valid && fragment_needed) begin
+        end else if (dispatch_valid && fragment_needed && !sb_fragment_valid &&
+                     (held_presented || !direct_valid || lb_retry_capture_q)) begin
             // dispatch_eligible already excludes a row with a live
             // d_valid request outstanding for it (load_eligibility).
             memory_candidate.address = load_fragment_address;
@@ -1268,6 +1398,7 @@ module mob
             memory_candidate.tag = lb_entries[dispatch_index].tag;
             memory_candidate.owner = MEMORY_LOAD;
             memory_candidate.index = ($clog2(NL))'(dispatch_index);
+            memory_candidate.slot_gen = lb_slot_gen[dispatch_index];
             memory_candidate.bypass = lb_entries[dispatch_index].device;
             memory_candidate.wide = load_fragment_wide;
             candidate_want = 1'b1;
@@ -1279,12 +1410,10 @@ module mob
                 lb_forward_valid = !forwarding_blocked;
                 load_selected_consume = 1'b1;
             end
-            if (memory_candidate_ready) begin
-                if (sb_fragment_valid && sb_fragment_discard)
-                    sb_discard = 1'b1;
-                else
-                    memory_candidate_valid = candidate_want;
-            end
+            if (memory_candidate_ready_no_direct && sb_fragment_valid && sb_fragment_discard)
+                sb_discard = 1'b1;
+            else if (memory_candidate_ready)
+                memory_candidate_valid = candidate_want;
         end
     end
 

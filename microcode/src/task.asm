@@ -103,7 +103,7 @@ ms_task_install_avail_r2:
 ms_task_check_incoming_limit:
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TEMP0)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_task_chk_lim16)
+    U_JCC_N.Z(TMP0, ms_task_chk_lim16)
     TMP1 := MOVE.DSZ32(#0x67)
     SINK := ADDR_ADD(ZERO_OFFSET, TMP1, SEG_TEMP0)
     .goto ms_task_save_old
@@ -125,7 +125,7 @@ ms_task_save_old:
 ms_task_save_dispatch:
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TR)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_task_save_old16)
+    U_JCC_N.Z(TMP0, ms_task_save_old16)
 
     ; --- Save into 32-bit outgoing TSS ---
     STRD.DSZ32(ZERO_VAL, TMP4)
@@ -258,7 +258,7 @@ ms_task_commit_tr:
     ; Branch on incoming TSS width (32-bit vs 16-bit)
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TR)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_task_load_in16)
+    U_JCC_N.Z(TMP0, ms_task_load_in16)
 
     ; --- Load incoming 32-bit TSS ---
     TMPC := MOVE.DSZ32(#1)
@@ -322,72 +322,36 @@ ms_task_load_gprs32:
     SystemFlags := MOVE.DSZ32(TMP5)
     ; Check if incoming EFLAGS.VM == 1 (VM86 incoming task!)
     TMP0 := AND.DSZ32(TMP5, CROM(MASK_EFLAGS_VM))
-    U_JCC_T.NZ(TMP0, ms_task_load_vm86_segs)
-    ; Protected-mode 32-bit incoming task: validate/load SS, DS, ES, FS, GS, CS
+    U_JCC_N.NZ(TMP0, ms_task_load_vm86_segs)
+    ; Protected-mode 32-bit incoming task: validate/load SS, DS, ES, FS, GS, CS via DESC_READ_TI
     ; Load SS ([SEG_TR + 0x50])
     TMP2 := LOAD.DSZ16(OFFSET(0x50), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_ss32_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_ss32_build
-ms_task_ss32_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_ss32_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, SS))
     ; Load DS ([SEG_TR + 0x54])
     TMP2 := LOAD.DSZ16(OFFSET(0x54), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_ds32_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_ds32_build
-ms_task_ds32_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_ds32_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, DS))
     ; Load ES ([SEG_TR + 0x48])
     TMP2 := LOAD.DSZ16(OFFSET(0x48), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_es32_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_es32_build
-ms_task_es32_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_es32_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, ES))
     ; Load FS ([SEG_TR + 0x58])
     TMP2 := LOAD.DSZ16(OFFSET(0x58), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_fs32_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_fs32_build
-ms_task_fs32_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_fs32_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, FS))
     ; Load GS ([SEG_TR + 0x5C])
     TMP2 := LOAD.DSZ16(OFFSET(0x5C), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_gs32_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_gs32_build
-ms_task_gs32_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_gs32_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, GS))
-    ; Load CS ([SEG_TR + 0x4C], SEGBUILD_JMP_GATE_CS -> IA04.079; task_committed enforces RPL == CPL -> #TS!)
+    ; Load CS ([SEG_TR + 0x4C], SEGBUILD_JMP_GATE_CS; task_committed enforces RPL == CPL -> #TS!)
     TMP2 := LOAD.DSZ16(OFFSET(0x4C), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_cs32_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_cs32_build
-ms_task_cs32_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_cs32_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(JMP_GATE_CS, CS))
     .goto ms_task_finish
@@ -461,45 +425,21 @@ ms_task_load_gprs16:
     TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(LDTR, LDTR))
-    ; Validate/load SS, DS, ES, CS; nullify FS, GS
+    ; Validate/load SS, DS, ES, CS via DESC_READ_TI; nullify FS, GS
     TMP2 := LOAD.DSZ16(OFFSET(0x26), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_ss16_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_ss16_build
-ms_task_ss16_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_ss16_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, SS))
     TMP2 := LOAD.DSZ16(OFFSET(0x28), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_ds16_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_ds16_build
-ms_task_ds16_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_ds16_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, DS))
     TMP2 := LOAD.DSZ16(OFFSET(0x22), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_es16_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_es16_build
-ms_task_es16_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_es16_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, ES))
     TMP2 := LOAD.DSZ16(OFFSET(0x24), ZERO_VAL, SEG_TR)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_task_cs16_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_task_cs16_build
-ms_task_cs16_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_task_cs16_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(JMP_GATE_CS, CS))
     ; Nullify FS and GS for 16-bit TSS
@@ -520,7 +460,7 @@ ms_task_finish:
     U_JCC_T.Z(TMP0, ms_task_check_tbit)
     TMP1 := SHR.DSZ32(TMP6, #16)
     TMP0 := OR.DSZ32(TMPC, TMPC)
-    U_JCC_T.Z(TMP0, ms_task_err16)
+    U_JCC_N.Z(TMP0, ms_task_err16)
     TMP2 := SUB.DSZ32(ESP, #4)
     STRD.DSZ32(ZERO_VAL, TMP1)
     STA.DSZ32(ZERO_OFFSET, TMP2, SEG_SS)

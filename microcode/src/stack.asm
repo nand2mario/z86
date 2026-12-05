@@ -355,21 +355,24 @@ ms_call_mem_tail:
 ; Full IA-32 Vol. 2/3 Real Mode, Protected Mode (CPL/IOPL/PVI) & VM86/VME.
 ; -----------------------------------------------------------------------------
 ms_push_flags:
-    [BOM] TMP0 := PSELECT_VM_NO_VME(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
-    TMP0 := PSELECT_VME(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP0, ms_push_flags_vme)
+    [BOM] TMP0 := PSELECT_VM86(#1, ZERO_VAL)
+    U_JCC_N.NZ(TMP0, ms_push_flags_vm86)
+ms_push_flags_std:
     TMP0 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_PUSHF_CLEAR_VM_RF))
     STRD.DSZ32(ZERO_VAL, TMP0)
     STA.OPSZ.ASZ16.SC2(OFFSET(-1), ESP_SASZ, SEG_SS, OA_SCALE_DSZ_ASZ)
     [EOM] ESP_SASZ := SUB.DSZ16(ESP_SASZ, M_OPSZ, OA_DSZ)
 
-ms_push_flags_vme:
+ms_push_flags_vm86:
+    TMP0 := PSELECT_IOPL(#1, ZERO_VAL)
+    U_JCC_T.NZ(TMP0, ms_push_flags_std)
+    TMP0 := PSELECT_VME(#1, ZERO_VAL)
+    U_JCC_N.Z(TMP0, ms_pm_gp0_fault)
     ; VM86 + IOPL<3 + CR4.VME=1: 32-bit PUSHFD raises #GP(0); 16-bit PUSHF virtualizes IF=VIF, IOPL=3
     TMP1 := MOVE.DSZ32(M_OPSZ)
     TMP1 := SUB.DSZ32(TMP1, #4)
-    U_JCC_T.Z(TMP1, ms_pm_gp0_fault)
+    U_JCC_N.Z(TMP1, ms_pm_gp0_fault)
     TMP0 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
     TMP1 := AND.DSZ32(TMP0, CROM(MASK_CLR_IF))
     TMP1 := OR.DSZ32(TMP1, CROM(MASK_PM_IRET_IOPL))
@@ -381,27 +384,19 @@ ms_push_flags_vme:
     [EOM] ESP_SASZ := SUB.DSZ16(ESP_SASZ, #2, OA_DSZ)
 
 ms_pop_flags_word:
-    [BOM] TMP0 := PSELECT_VM_NO_VME(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
-    TMP0 := PSELECT_VME(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP0, ms_pop_flags_word_vme)
+    [BOM] TMP0 := PSELECT_VM86(#1, ZERO_VAL)
+    U_JCC_N.NZ(TMP0, ms_pop_flags_word_vm86)
     TMP0 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
     TMP1 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
-    TMP3 := PSELECT_VM86(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP3, ms_pop_flags_word_vm86_iopl3)
+    ; Branchless RM/PM privilege mask: clear IOPL if CPL>0, clear IF if CPL>IOPL
     TMP2 := MOVE.DSZ32(CROM(MASK_POPF_STD_16))
-    TMP3 := PSELECT_PM(#1, ZERO_VAL)
-    U_JCC_T.Z(TMP3, ms_pop_flags_word_apply)
-    TMP3 := PSELECT_CPL0(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP3, ms_pop_flags_word_chk_iopl)
-    TMP2 := AND.DSZ32(TMP2, CROM(MASK_CLR_IOPL_BIT))
-ms_pop_flags_word_chk_iopl:
-    TMP3 := PSELECT_IOPL(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP3, ms_pop_flags_word_apply)
-    TMP2 := AND.DSZ32(TMP2, CROM(MASK_CLR_IF))
-    .goto ms_pop_flags_word_apply
-ms_pop_flags_word_vm86_iopl3:
-    TMP2 := MOVE.DSZ32(CROM(MASK_POPF_VM86_16))
+    TMP3 := PSELECT_CPL0(ZERO_VAL, #3)
+    TMP3 := SHL.DSZ32(TMP3, #12)
+    TMP4 := PSELECT_IOPL(ZERO_VAL, #1)
+    TMP4 := SHL.DSZ32(TMP4, #9)
+    TMP3 := OR.DSZ32(TMP3, TMP4)
+    TMP3 := XOR.DSZ32(TMP3, #-1)
+    TMP2 := AND.DSZ32(TMP2, TMP3)
 ms_pop_flags_word_apply:
     TMP3 := XOR.DSZ32(TMP2, #-1)
     TMP1 := AND.DSZ32(TMP1, TMP3)
@@ -412,16 +407,26 @@ ms_pop_flags_word_apply:
     SystemFlags := OR.DSZ32(TMP0, ZERO_VAL)
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, #2, OA_DSZ)
 
-ms_pop_flags_word_vme:
+ms_pop_flags_word_vm86:
+    TMP0 := PSELECT_IOPL(#1, ZERO_VAL)
+    U_JCC_N.Z(TMP0, ms_pop_flags_word_vm86_chk_vme)
+    TMP0 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
+    TMP1 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
+    TMP2 := MOVE.DSZ32(CROM(MASK_POPF_VM86_16))
+    .goto ms_pop_flags_word_apply
+
+ms_pop_flags_word_vm86_chk_vme:
+    TMP0 := PSELECT_VME(#1, ZERO_VAL)
+    U_JCC_N.Z(TMP0, ms_pm_gp0_fault)
     ; VM86 + IOPL<3 + VME: #GP(0) if popped TF=1 or (popped IF=1 && VIP=1); else copy IF->VIF
     TMP0 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
     TMP3 := AND.DSZ32(TMP0, CROM(MASK_TF_BIT_IO))
-    U_JCC_T.NZ(TMP3, ms_pm_gp0_fault)
+    U_JCC_N.NZ(TMP3, ms_pm_gp0_fault)
     TMP1 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
     TMP3 := AND.DSZ32(TMP0, CROM(MASK_IF_BIT_IO))
     U_JCC_T.Z(TMP3, ms_pop_flags_word_vme_ok)
     TMP4 := AND.DSZ32(TMP1, CROM(MASK_VIP_BIT_IO))
-    U_JCC_T.NZ(TMP4, ms_pm_gp0_fault)
+    U_JCC_N.NZ(TMP4, ms_pm_gp0_fault)
 ms_pop_flags_word_vme_ok:
     TMP1 := AND.DSZ32(TMP1, CROM(MASK_VME_POPF_KEEP))
     TMP2 := AND.DSZ32(TMP0, CROM(MASK_VME_POPF_TAKE))
@@ -433,27 +438,19 @@ ms_pop_flags_word_vme_ok:
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, #2, OA_DSZ)
 
 ms_pop_flags_dword:
-    [BOM] TMP0 := PSELECT_VM_NO_VME(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
-    TMP0 := PSELECT_VME(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
+    [BOM] TMP0 := PSELECT_VM86(#1, ZERO_VAL)
+    U_JCC_N.NZ(TMP0, ms_pop_flags_dword_vm86)
     TMP0 := LOAD.DSZ32.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
     TMP1 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
-    TMP3 := PSELECT_VM86(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP3, ms_pop_flags_dword_vm86_iopl3)
+    ; Branchless RM/PM privilege mask: clear IOPL if CPL>0, clear IF if CPL>IOPL
     TMP2 := MOVE.DSZ32(CROM(MASK_POPF_STD_32))
-    TMP3 := PSELECT_PM(#1, ZERO_VAL)
-    U_JCC_T.Z(TMP3, ms_pop_flags_dword_apply)
-    TMP3 := PSELECT_CPL0(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP3, ms_pop_flags_dword_chk_iopl)
-    TMP2 := AND.DSZ32(TMP2, CROM(MASK_CLR_IOPL_BIT))
-ms_pop_flags_dword_chk_iopl:
-    TMP3 := PSELECT_IOPL(#1, ZERO_VAL)
-    U_JCC_T.NZ(TMP3, ms_pop_flags_dword_apply)
-    TMP2 := AND.DSZ32(TMP2, CROM(MASK_CLR_IF))
-    .goto ms_pop_flags_dword_apply
-ms_pop_flags_dword_vm86_iopl3:
-    TMP2 := MOVE.DSZ32(CROM(MASK_POPF_VM86_32))
+    TMP3 := PSELECT_CPL0(ZERO_VAL, #3)
+    TMP3 := SHL.DSZ32(TMP3, #12)
+    TMP4 := PSELECT_IOPL(ZERO_VAL, #1)
+    TMP4 := SHL.DSZ32(TMP4, #9)
+    TMP3 := OR.DSZ32(TMP3, TMP4)
+    TMP3 := XOR.DSZ32(TMP3, #-1)
+    TMP2 := AND.DSZ32(TMP2, TMP3)
 ms_pop_flags_dword_apply:
     TMP3 := XOR.DSZ32(TMP2, #-1)
     TMP1 := AND.DSZ32(TMP1, TMP3)
@@ -464,30 +461,35 @@ ms_pop_flags_dword_apply:
     SystemFlags := OR.DSZ32(TMP0, ZERO_VAL)
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, #4, OA_DSZ)
 
+ms_pop_flags_dword_vm86:
+    TMP0 := PSELECT_IOPL(#1, ZERO_VAL)
+    U_JCC_N.Z(TMP0, ms_pm_gp0_fault)
+    TMP0 := LOAD.DSZ32.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
+    TMP1 := FLAG_EXTRACT(ArithFLAGS, SystemFlags, F_EFLAGS)
+    TMP2 := MOVE.DSZ32(CROM(MASK_POPF_VM86_32))
+    .goto ms_pop_flags_dword_apply
+
 ms_cli:
     [BOM] TMP0 := PSELECT_IOPL(#1, ZERO_VAL)
-    U_JCC_T.Z(TMP0, ms_cli_vif)
-    SystemFlags := BTR.DSZ32(SystemFlags, #9, F_SYS)
-    [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
+    U_JCC_N.Z(TMP0, ms_cli_vif)
+    [EOM] SystemFlags := BTR.DSZ32(SystemFlags, #9, F_SYS)
 ms_cli_vif:
     TMP0 := PSELECT_VIRTUAL_IF(#1, ZERO_VAL)
-    U_JCC_T.Z(TMP0, ms_pm_gp0_fault)
-    SystemFlags := BTR.DSZ32(SystemFlags, #19, F_SYS)
-    [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
+    U_JCC_N.Z(TMP0, ms_pm_gp0_fault)
+    [EOM] SystemFlags := BTR.DSZ32(SystemFlags, #19, F_SYS)
 
 ms_sti:
     [BOM] TMP0 := PSELECT_IOPL(#1, ZERO_VAL)
-    U_JCC_T.Z(TMP0, ms_sti_vif)
+    U_JCC_N.Z(TMP0, ms_sti_vif)
     SystemFlags := BTS.DSZ32(SystemFlags, #9, F_SYS)
     TMP0 := MOVE.DSZ32(#16)
     [EOM] MOVETOCREG(CR_EVENT_COMMIT, TMP0)
 ms_sti_vif:
     TMP0 := PSELECT_VIRTUAL_IF(#1, ZERO_VAL)
-    U_JCC_T.Z(TMP0, ms_pm_gp0_fault)
+    U_JCC_N.Z(TMP0, ms_pm_gp0_fault)
     TMP1 := BTEST.DSZ32(SystemFlags, #20)
-    U_JCC_T.C(TMP1, ms_pm_gp0_fault)
-    SystemFlags := BTS.DSZ32(SystemFlags, #19, F_SYS)
-    [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
+    U_JCC_N.C(TMP1, ms_pm_gp0_fault)
+    [EOM] SystemFlags := BTS.DSZ32(SystemFlags, #19, F_SYS)
 
 ; -----------------------------------------------------------------------------
 ; Shared TSS I/O Permission Bitmap Check (IA-32 Vol. 1 §18.5.2)
@@ -498,7 +500,7 @@ ms_sti_vif:
 ms_iopb_check:
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TR)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_pm_gp0_fault)
+    U_JCC_N.Z(TMP0, ms_pm_gp0_fault)
     TMP3 := LOAD.DSZ16(OFFSET(0x66), ZERO_VAL, SEG_TR)
     TMP5 := SHR.DSZ32(TMP1, #3)
     TMP3 := ADD.DSZ32(TMP3, TMP5)
@@ -509,7 +511,7 @@ ms_iopb_check:
     TMP3 := SHL.DSZ32(TMP3, TMP2)
     TMP3 := SUB.DSZ32(TMP3, #1)
     TMP5 := AND.DSZ32(TMP5, TMP3)
-    U_JCC_T.NZ(TMP5, ms_pm_gp0_fault)
+    U_JCC_N.NZ(TMP5, ms_pm_gp0_fault)
     U_JMP_INDIR(ZERO_VAL, TMP7)
 
 ; -----------------------------------------------------------------------------

@@ -10,6 +10,7 @@ module macro_table
     input  logic       clk,
     input  logic       reset_n,
     input  logic       clear,
+    input  logic       micro_clear = 1'b0,
     input  logic [5:0] bias,
 
     input  logic [LANES-1:0]  reserve_valid,
@@ -401,16 +402,24 @@ module macro_table
     end
 
     // 21L reserve/close, 93 release, recovery clear: persistent stream context.
+    // On micro_clear (US5729728 ROClear), keep the active streaming macro alive
+    // and reopen it (`closed <= 0`) in case wrong-path [EOM] had already closed it.
     always_ff @(posedge clk) begin
-        if (!reset_n || clear) stream_q <= '0;
+        if (!reset_n || (clear && !micro_clear)) stream_q <= '0;
+        else if (micro_clear) stream_q.closed <= 1'b0;
         else begin
             for (int lane = 0; lane < LANES; lane++) begin
                 if (reserve_valid[lane] && reserve_payload[lane].streaming) begin
+                    logic same_cycle_close;
+                    same_cycle_close = 1'b0;
+                    for (int cl = 0; cl < LANES; cl++)
+                        if (close_valid[cl] && close_tag[cl] == reserve_payload[lane].tag)
+                            same_cycle_close = 1'b1;
                     assert (!stream_q.valid && $countones(reserve_valid) == 1)
                         else $fatal(1, "Overlapping streamed instructions");
                     stream_q <= reserve_payload[lane];
                     stream_q.valid <= 1;
-                    stream_q.closed <= close_valid[lane];
+                    stream_q.closed <= same_cycle_close;
                 end
                 if (close_valid[lane] && stream_q.valid && close_tag[lane] == stream_q.tag)
                     stream_q.closed <= 1;

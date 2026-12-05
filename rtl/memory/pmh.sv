@@ -17,12 +17,15 @@ module pmh
     input  logic        tlb_invalidate,
     input  logic        stores_drained,
 
-    // Live control-register paging profile.
+    // Live control-register paging profile and MTRR write snoop (US5561814).
     input  logic        cr0_wp,
     input  logic [31:0] cr3,
     input  logic        cr4_pse,
     input  logic        cr4_pge,
     input  logic        a20_enable,
+    input  logic        mtrr_wr_valid,
+    input  logic [8:0]  mtrr_wr_index,
+    input  logic [31:0] mtrr_wr_data,
 
     // Client 0/1/2 PMH miss request & response channels (DTLB0, DTLB1, ITLB).
     input  pmh_req_t    d0_req,
@@ -64,6 +67,7 @@ module pmh
         PMH_WAIT_WRITE_PDE,
         PMH_WRITE_PTE,
         PMH_WAIT_WRITE_PTE,
+        PMH_MTRR,
         PMH_FILL,
         PMH_FAULT
     } pmh_state_t;
@@ -120,6 +124,145 @@ module pmh
     logic [19:0] spec_defer_vpn_q[3];
     logic        mem_held_q;
 
+    // MTRR physical memory-type evaluation state (US5561814; IA-32 Vol. 3A §11.11).
+    // Evaluated strictly in the dedicated multi-cycle PMH_MTRR state (0 Stage-41/42 cost).
+    // Reset default E=0 falls back to z86's platform l2_cacheable() / PTE PCD+PWT attributes;
+    // when software sets IA32_MTRR_DEF_TYPE.E=1, fixed (<1 MiB when FE=1), 8 variable MTRRs
+    // (UC > WC > WT > WP > WB overlap precedence), and default type combine with PTE PCD/PWT
+    // per IA-32 Vol. 3A Table 11-7 (and 4 MiB PSE pages crossing MTRR boundaries split to 4 KiB).
+    logic        mtrr_en_q, mtrr_fe_q;
+    logic [2:0]  mtrr_def_type_q;
+    logic [7:0]  mtrr_var_valid_q;
+    logic [23:0] mtrr_var_base_q [8];
+    logic [23:0] mtrr_var_mask_q [8];
+    logic [2:0]  mtrr_var_type_q [8];
+    (* ram_style = "distributed" *) logic [11:0] mtrr_fix_ram [32];
+    logic [31:0] mtrr_fix_valid_q;
+    logic        mtrr_fix_we;
+    logic [4:0]  mtrr_fix_waddr, mtrr_fix_raddr;
+    logic [11:0] mtrr_fix_wdata, mtrr_fix_rdata;
+    logic [1:0]  mtrr_fix_rsel;
+    logic [19:0] mtrr_pfn_eff;
+    logic [2:0]  mtrr_eval_type;
+    logic        mtrr_pcd_eff, mtrr_pwt_eff, mtrr_splits_4m;
+    wire         pmh_tlb_inv = tlb_invalidate || mtrr_wr_valid;
+
+    // Non-pipelined MTRR write decode and PMH_MTRR memory-type evaluation (US5561814).
+    always_comb begin : mtrr_ctrl_and_eval
+        logic [2:0] fix_t;
+        logic       any_var_hit, any_uc, any_wc, any_wt, any_wp, is_uc, is_wt;
+        mtrr_fix_we    = 1'b0;
+        mtrr_fix_waddr = 5'd0;
+        mtrr_fix_wdata = {mtrr_wr_data[26:24], mtrr_wr_data[18:16], mtrr_wr_data[10:8], mtrr_wr_data[2:0]};
+        if (mtrr_wr_valid) begin
+            if (mtrr_wr_index == CREG_MTRR_FIX64K_LOW || mtrr_wr_index == CREG_MTRR_FIX64K_HIGH) begin
+                mtrr_fix_we    = 1'b1;
+                mtrr_fix_waddr = {4'b0000, mtrr_wr_index[0]};
+            end else if (mtrr_wr_index >= CREG_MTRR_FIX16K_FIRST && mtrr_wr_index <= CREG_MTRR_FIX16K_LAST) begin
+                mtrr_fix_we    = 1'b1;
+                mtrr_fix_waddr = {3'b001, mtrr_wr_index[1:0]};
+            end else if (mtrr_wr_index >= CREG_MTRR_FIX4K_FIRST && mtrr_wr_index <= CREG_MTRR_FIX4K_LAST) begin
+                mtrr_fix_we    = 1'b1;
+                mtrr_fix_waddr = {1'b1, mtrr_wr_index[3:0]};
+            end
+        end
+
+        mtrr_pfn_eff = large_q ? {pfn_q[19:10], linear_q[21:12]} : pfn_q;
+        if (!mtrr_pfn_eff[7]) begin
+            mtrr_fix_raddr = {4'b0000, mtrr_pfn_eff[6]};
+            mtrr_fix_rsel  = mtrr_pfn_eff[5:4];
+        end else if (!mtrr_pfn_eff[6]) begin
+            mtrr_fix_raddr = {3'b001, mtrr_pfn_eff[5:4]};
+            mtrr_fix_rsel  = mtrr_pfn_eff[3:2];
+        end else begin
+            mtrr_fix_raddr = {1'b1, mtrr_pfn_eff[5:2]};
+            mtrr_fix_rsel  = mtrr_pfn_eff[1:0];
+        end
+        mtrr_fix_rdata = mtrr_fix_ram[mtrr_fix_raddr];
+        fix_t          = mtrr_fix_valid_q[mtrr_fix_raddr] ? mtrr_fix_rdata[mtrr_fix_rsel*3 +: 3] : 3'd0;
+
+        any_var_hit    = 1'b0;
+        any_uc         = 1'b0;
+        any_wc         = 1'b0;
+        any_wt         = 1'b0;
+        any_wp         = 1'b0;
+        mtrr_splits_4m = mtrr_en_q && mtrr_fe_q && (pfn_q[19:10] == 10'd0);
+        for (int i = 0; i < 8; i++) begin
+            logic hit_i, overlap_4m_i;
+            hit_i = mtrr_var_valid_q[i] &&
+                (({4'd0, mtrr_pfn_eff} & mtrr_var_mask_q[i]) == (mtrr_var_base_q[i] & mtrr_var_mask_q[i]));
+            if (hit_i) begin
+                any_var_hit = 1'b1;
+                if (mtrr_var_type_q[i] == 3'd0) any_uc = 1'b1;
+                if (mtrr_var_type_q[i] == 3'd1) any_wc = 1'b1;
+                if (mtrr_var_type_q[i] == 3'd4) any_wt = 1'b1;
+                if (mtrr_var_type_q[i] == 3'd5) any_wp = 1'b1;
+            end
+            overlap_4m_i = mtrr_var_valid_q[i] && (mtrr_var_mask_q[i][9:0] != 10'd0) &&
+                (({4'd0, pfn_q[19:10]} & mtrr_var_mask_q[i][23:10]) ==
+                 (mtrr_var_base_q[i][23:10] & mtrr_var_mask_q[i][23:10]));
+            if (mtrr_en_q && overlap_4m_i)
+                mtrr_splits_4m = 1'b1;
+        end
+
+        if (mtrr_fe_q && (mtrr_pfn_eff[19:8] == 12'd0))
+            mtrr_eval_type = fix_t;
+        else if (any_var_hit)
+            mtrr_eval_type = any_uc ? 3'd0 : any_wc ? 3'd1 : any_wt ? 3'd4 : any_wp ? 3'd5 : 3'd6;
+        else
+            mtrr_eval_type = mtrr_def_type_q;
+
+        is_uc        = mtrr_en_q && (mtrr_eval_type == 3'd0 || mtrr_eval_type == 3'd1);
+        is_wt        = mtrr_en_q && (mtrr_eval_type == 3'd4 || mtrr_eval_type == 3'd5);
+        mtrr_pcd_eff = pcd_q || is_uc;
+        mtrr_pwt_eff = !mtrr_pcd_eff && (pwt_q || is_wt);
+    end
+
+    // Non-pipelined MTRR fixed-range LUTRAM write (resetless 32x12b distributed RAM).
+    always_ff @(posedge clk) begin : mtrr_fix_ram_wr
+        if (mtrr_fix_we)
+            mtrr_fix_ram[mtrr_fix_waddr] <= mtrr_fix_wdata;
+    end
+
+    // Non-pipelined MTRR configuration registers updated via CRBUS write snoop.
+    always_ff @(posedge clk) begin : mtrr_state_regs
+        if (!reset_n) begin
+            mtrr_en_q        <= 1'b0;
+            mtrr_fe_q        <= 1'b0;
+            mtrr_def_type_q  <= 3'd0;
+            mtrr_var_valid_q <= 8'd0;
+            mtrr_fix_valid_q <= 32'd0;
+            for (int i = 0; i < 8; i++) begin
+                mtrr_var_base_q[i] <= 24'd0;
+                mtrr_var_mask_q[i] <= 24'd0;
+                mtrr_var_type_q[i] <= 3'd0;
+            end
+        end else if (mtrr_wr_valid) begin
+            if (mtrr_fix_we)
+                mtrr_fix_valid_q[mtrr_fix_waddr] <= 1'b1;
+            if (mtrr_wr_index == CREG_MTRR_DEFTYPE_LOW) begin
+                mtrr_en_q       <= mtrr_wr_data[11];
+                mtrr_fe_q       <= mtrr_wr_data[10];
+                mtrr_def_type_q <= mtrr_wr_data[2:0];
+            end else if (mtrr_wr_index <= CREG_MTRR_PHYS_LAST) begin
+                logic [2:0] idx;
+                idx = mtrr_wr_index[4:2];
+                case (mtrr_wr_index[1:0])
+                    2'd0: begin
+                        mtrr_var_base_q[idx][19:0] <= mtrr_wr_data[31:12];
+                        mtrr_var_type_q[idx]       <= mtrr_wr_data[2:0];
+                    end
+                    2'd1: mtrr_var_base_q[idx][23:20] <= mtrr_wr_data[3:0];
+                    2'd2: begin
+                        mtrr_var_mask_q[idx][19:0] <= mtrr_wr_data[31:12];
+                        mtrr_var_valid_q[idx]      <= mtrr_wr_data[11];
+                    end
+                    2'd3: mtrr_var_mask_q[idx][23:20] <= mtrr_wr_data[3:0];
+                endcase
+            end
+        end
+    end
+
     logic        active_nonspec, active_abort;
     logic        d0_elig, d1_elig, i_elig, d0_spec_defer, d1_spec_defer;
     logic [1:0]  ifu_nonspec_cnt_q;
@@ -147,7 +290,7 @@ module pmh
     always_comb begin : l2tlb_port_ctrl
         l2_raddr = linear_q[21:12];
         l2_we    = reset_n && (l2_scrub_q ||
-                   (state_q == PMH_FILL && l2_from_walk_q && !large_q && !aborted_q && !tlb_invalidate));
+                   (state_q == PMH_FILL && l2_from_walk_q && !large_q && !aborted_q && !pmh_tlb_inv));
         l2_waddr = l2_scrub_q ? l2_scrub_idx_q : linear_q[21:12];
         l2_wdata = l2_scrub_q ? '0 : l2tlb_entry_t'{
             epoch: l2_epoch_q,
@@ -234,7 +377,7 @@ module pmh
         // locally (`p0_xlate_active` / `p1_xlate_active` / `state_q.held && !redirect_valid`),
         // and page/attribute tag matching prevents stale fault aliasing across back-to-back ops.
         dtlb_fill = '{
-            valid:      (state_q == PMH_FILL) && !aborted_q && !tlb_invalidate && (client_q != CLIENT_I),
+            valid:      (state_q == PMH_FILL) && !aborted_q && !pmh_tlb_inv && (client_q != CLIENT_I),
             linear:     linear_q,
             pfn:        pfn_q,
             large_page: large_q,
@@ -246,7 +389,7 @@ module pmh
             pwt:        pwt_q
         };
         itlb_fill       = dtlb_fill;
-        itlb_fill.valid = (state_q == PMH_FILL) && !aborted_q && !tlb_invalidate && (client_q == CLIENT_I);
+        itlb_fill.valid = (state_q == PMH_FILL) && !aborted_q && !pmh_tlb_inv && (client_q == CLIENT_I);
 
         d0_resp = '{
             valid:      (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_D0) &&
@@ -316,7 +459,7 @@ module pmh
                 else
                     l2_scrub_idx_q <= l2_scrub_idx_q + 10'd1;
             end
-            if (tlb_invalidate) begin
+            if (pmh_tlb_inv) begin
                 spec_defer_q <= 3'b000;
                 if (l2_any_written_q && !l2_scrub_q) begin
                     l2_any_written_q <= 1'b0;
@@ -338,14 +481,14 @@ module pmh
                 if (i_req.cancel || !i_req.valid || (i_req.linear[31:12] != spec_defer_vpn_q[2]) || (i_nonspec_eff && stores_drained))
                     spec_defer_q[2] <= 1'b0;
             end
-            if (state_q != PMH_IDLE && (active_abort || tlb_invalidate))
+            if (state_q != PMH_IDLE && (active_abort || pmh_tlb_inv))
                 aborted_q <= 1'b1;
 
             case (state_q)
                 PMH_IDLE: begin
                     aborted_q      <= 1'b0;
                     l2_from_walk_q <= 1'b1;
-                    if (!tlb_invalidate) begin
+                    if (!pmh_tlb_inv) begin
                         // Prioritize non-speculative clients over speculative prefetches/walks so an
                         // older ROB instruction never waits behind a younger walk.
                         if (d0_elig && (d0_req.nonspec || !(d1_elig && d1_req.nonspec) && !(i_elig && i_nonspec_eff))) begin
@@ -380,14 +523,14 @@ module pmh
                 end
 
                 PMH_L2_READ: begin
-                    if (aborted_q || active_abort || tlb_invalidate)
+                    if (aborted_q || active_abort || pmh_tlb_inv)
                         state_q <= PMH_IDLE;
                     else
                         state_q <= PMH_L2_REG;
                 end
 
                 PMH_L2_REG: begin
-                    if (aborted_q || active_abort || tlb_invalidate)
+                    if (aborted_q || active_abort || pmh_tlb_inv)
                         state_q <= PMH_IDLE;
                     else
                         state_q <= PMH_L2_CHECK;
@@ -400,7 +543,7 @@ module pmh
                     l2_perm_ok  = (!user_q || l2_rdata_q.u) &&
                                   (!write_q || l2_rdata_q.w || (!user_q && !cr0_wp));
                     l2_dirty_ok = (!dirty_q || l2_rdata_q.d);
-                    if (aborted_q || active_abort || tlb_invalidate) begin
+                    if (aborted_q || active_abort || pmh_tlb_inv) begin
                         state_q <= PMH_IDLE;
                     end else if (l2_hit && l2_perm_ok && l2_dirty_ok) begin
                         large_q        <= 1'b0;
@@ -421,7 +564,7 @@ module pmh
                 PMH_READ_PDE: begin
                     if (mem_valid && mem_ready) begin
                         state_q <= PMH_WAIT_PDE;
-                    end else if (!mem_valid && (aborted_q || active_abort || tlb_invalidate)) begin
+                    end else if (!mem_valid && (aborted_q || active_abort || pmh_tlb_inv)) begin
                         state_q <= PMH_IDLE;
                     end
                 end
@@ -433,7 +576,7 @@ module pmh
                         pde_v = mem_resp_data;
                         pde_u = pde_v[2];
                         pde_w = pde_v[1];
-                        if (aborted_q || active_abort || tlb_invalidate) begin
+                        if (aborted_q || active_abort || pmh_tlb_inv) begin
                             state_q <= PMH_IDLE;
                         end else if (!pde_v[0]) begin
                             pf_err_q <= {12'd0, 1'b0, user_q, write_q, 1'b0};
@@ -459,13 +602,13 @@ module pmh
                                 pwt_q            <= pde_v[3];
                                 pde_wdata_q      <= pde_v | 32'h0000_0020 | (dirty_q ? 32'h0000_0040 : 32'd0);
                                 need_pte_write_q <= 1'b0;
-                                if (need_upd && !(active_nonspec && stores_drained)) begin
+                                if (need_upd && !active_nonspec) begin
                                     // US5680565: release shared PMH on speculative A/D miss; retry once non-speculative.
                                     spec_defer_q[client_q]     <= 1'b1;
                                     spec_defer_vpn_q[client_q] <= linear_q[31:12];
                                     state_q                    <= PMH_IDLE;
                                 end else begin
-                                    state_q <= need_upd ? PMH_WRITE_PDE : PMH_FILL;
+                                    state_q <= need_upd ? PMH_WRITE_PDE : PMH_MTRR;
                                 end
                             end
                         end else begin
@@ -480,7 +623,7 @@ module pmh
                 PMH_READ_PTE: begin
                     if (mem_valid && mem_ready) begin
                         state_q <= PMH_WAIT_PTE;
-                    end else if (!mem_valid && (aborted_q || active_abort || tlb_invalidate)) begin
+                    end else if (!mem_valid && (aborted_q || active_abort || pmh_tlb_inv)) begin
                         state_q <= PMH_IDLE;
                     end
                 end
@@ -496,7 +639,7 @@ module pmh
                         same_entry = (pde_addr_q == pte_addr_q);
                         need_pde_w = !pde_q[5] && !same_entry;
                         need_pte_w = !pte_v[5] || (dirty_q && !pte_v[6]) || (!pde_q[5] && same_entry);
-                        if (aborted_q || active_abort || tlb_invalidate) begin
+                        if (aborted_q || active_abort || pmh_tlb_inv) begin
                             state_q <= PMH_IDLE;
                         end else if (!pte_v[0]) begin
                             pf_err_q <= {12'd0, 1'b0, user_q, write_q, 1'b0};
@@ -516,7 +659,7 @@ module pmh
                             pde_wdata_q      <= pde_q | 32'h0000_0020;
                             pte_wdata_q      <= pte_v | 32'h0000_0020 | (dirty_q ? 32'h0000_0040 : 32'd0);
                             need_pte_write_q <= need_pte_w;
-                            if ((need_pde_w || need_pte_w) && !(active_nonspec && stores_drained)) begin
+                            if ((need_pde_w || need_pte_w) && !active_nonspec) begin
                                 // US5680565: release shared PMH on speculative A/D miss; retry once non-speculative.
                                 spec_defer_q[client_q]     <= 1'b1;
                                 spec_defer_vpn_q[client_q] <= linear_q[31:12];
@@ -526,7 +669,7 @@ module pmh
                             end else if (need_pte_w) begin
                                 state_q <= PMH_WRITE_PTE;
                             end else begin
-                                state_q <= PMH_FILL;
+                                state_q <= PMH_MTRR;
                             end
                         end
                     end
@@ -535,31 +678,45 @@ module pmh
                 PMH_WRITE_PDE: begin
                     if (mem_valid && mem_ready) begin
                         state_q <= PMH_WAIT_WRITE_PDE;
-                    end else if (!mem_valid && (aborted_q || active_abort || tlb_invalidate)) begin
+                    end else if (!mem_valid && (aborted_q || active_abort || pmh_tlb_inv)) begin
                         state_q <= PMH_IDLE;
                     end
                 end
 
                 PMH_WAIT_WRITE_PDE: begin
                     if (mem_resp_valid) begin
-                        if (aborted_q || active_abort || tlb_invalidate)
+                        if (aborted_q || active_abort || pmh_tlb_inv)
                             state_q <= PMH_IDLE;
                         else
-                            state_q <= need_pte_write_q ? PMH_WRITE_PTE : PMH_FILL;
+                            state_q <= need_pte_write_q ? PMH_WRITE_PTE : PMH_MTRR;
                     end
                 end
 
                 PMH_WRITE_PTE: begin
                     if (mem_valid && mem_ready) begin
                         state_q <= PMH_WAIT_WRITE_PTE;
-                    end else if (!mem_valid && (aborted_q || active_abort || tlb_invalidate)) begin
+                    end else if (!mem_valid && (aborted_q || active_abort || pmh_tlb_inv)) begin
                         state_q <= PMH_IDLE;
                     end
                 end
 
                 PMH_WAIT_WRITE_PTE: begin
                     if (mem_resp_valid) begin
-                        state_q <= (aborted_q || active_abort || tlb_invalidate) ? PMH_IDLE : PMH_FILL;
+                        state_q <= (aborted_q || active_abort || pmh_tlb_inv) ? PMH_IDLE : PMH_MTRR;
+                    end
+                end
+
+                PMH_MTRR: begin
+                    if (aborted_q || active_abort || pmh_tlb_inv) begin
+                        state_q <= PMH_IDLE;
+                    end else begin
+                        pcd_q <= mtrr_pcd_eff;
+                        pwt_q <= mtrr_pwt_eff;
+                        if (large_q && mtrr_splits_4m) begin
+                            large_q <= 1'b0;
+                            pfn_q   <= mtrr_pfn_eff;
+                        end
+                        state_q <= PMH_FILL;
                     end
                 end
 

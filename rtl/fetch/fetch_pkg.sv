@@ -228,6 +228,7 @@ package z86_fetch_pkg;
 
     typedef struct packed {
         logic valid, rsb_spec_applied;
+        logic [3:0] rsb_spec_offset;
         logic [31:0] linear_base;
         logic [3:0] lookup_offset;
         logic [15:0] hit_marks;
@@ -235,15 +236,66 @@ package z86_fetch_pkg;
         logic [3:0] end_offset;
         logic [1:0] kind;
         logic [31:0] target;
+        logic taken2;
+        logic [3:0] end_offset2;
+        logic [1:0] kind2;
+        logic [31:0] target2;
+        logic taken3;
+        logic [3:0] end_offset3;
+        logic [1:0] kind3;
+        logic [31:0] target3;
+        logic has_more_taken;
         logic [10:0] ghr;
     } btb_block_t;
 
     function automatic logic btb_result_covers(input btb_block_t result,
                                                 input logic [31:0] linear_pc);
+        logic [3:0] off;
+        off = linear_pc[3:0];
         return result.valid &&
             result.linear_base == {linear_pc[31:4], 4'b0} &&
-            result.lookup_offset <= linear_pc[3:0] &&
-            (!result.taken || result.end_offset >= linear_pc[3:0]);
+            result.lookup_offset <= off &&
+            (!result.taken || result.end_offset >= off ||
+             ((DECODE_WIDTH > 1) && result.taken2 && result.end_offset2 >= off) ||
+             ((DECODE_WIDTH > 1) && result.taken3 && result.end_offset3 >= off) ||
+             !result.has_more_taken);
+    endfunction
+
+    function automatic btb_block_t btb_slice_for_pc(input btb_block_t result,
+                                                     input logic [31:0] linear_pc);
+        btb_block_t s;
+        logic [3:0] off;
+        s   = result;
+        off = linear_pc[3:0];
+        s.taken2 = 1'b0; s.end_offset2 = 4'd0; s.kind2 = 2'd0; s.target2 = 32'd0;
+        s.taken3 = 1'b0; s.end_offset3 = 4'd0; s.kind3 = 2'd0; s.target3 = 32'd0;
+        s.has_more_taken = 1'b0;
+        if (result.taken ? (result.end_offset >= off) :
+                           (result.kind == 2'b01 && result.end_offset >= off)) begin
+            s.rsb_spec_applied = result.rsb_spec_applied && result.taken &&
+                                 (result.end_offset == result.rsb_spec_offset);
+        end else if ((DECODE_WIDTH > 1) && result.taken2 && result.end_offset2 >= off) begin
+            s.taken            = 1'b1;
+            s.end_offset       = result.end_offset2;
+            s.kind             = result.kind2;
+            s.target           = result.target2;
+            s.rsb_spec_applied = result.rsb_spec_applied &&
+                                 (result.end_offset2 == result.rsb_spec_offset);
+        end else if ((DECODE_WIDTH > 1) && result.taken3 && result.end_offset3 >= off) begin
+            s.taken            = 1'b1;
+            s.end_offset       = result.end_offset3;
+            s.kind             = result.kind3;
+            s.target           = result.target3;
+            s.rsb_spec_applied = result.rsb_spec_applied &&
+                                 (result.end_offset3 == result.rsb_spec_offset);
+        end else begin
+            s.taken            = 1'b0;
+            s.end_offset       = 4'd0;
+            s.kind             = 2'd0;
+            s.target           = 32'd0;
+            s.rsb_spec_applied = 1'b0;
+        end
+        return s;
     endfunction
 
     typedef struct packed {
@@ -374,6 +426,7 @@ package z86_fetch_pkg;
         logic [1:0] mark_epoch;
         logic marks_self_only;
         logic marks_from_zero;
+        logic marks_cached;
     } fetch_line_t;
 
     typedef struct packed {
@@ -552,13 +605,35 @@ package z86_fetch_pkg;
         logic [31:0] bac_pc;
     } frontend_restart_t;
 
+    // Co-located L1I BRAM ILD mark cache line/writeback records (Stage 11-13).
     typedef struct packed {
-        logic        lookup_valid;
-        logic [31:0] lookup_linear;
-        logic [31:0] lookup_id;
         logic        valid;
-        logic [31:0] addr;
-        logic [31:0] id;
+        logic        code32;
+        logic [4:0]  marked_end;
+        logic [15:0] start;
+        logic [15:0] opcode;
+        logic [15:0] last;
+    } icache_mark_line_t;
+
+    typedef struct packed {
+        logic        valid;
+        logic [5:0]  block_id;
+        logic        code32;
+        logic [4:0]  marked_end;
+        logic [15:0] start;
+        logic [15:0] opcode;
+        logic [15:0] last;
+    } icache_mark_wb_t;
+
+    typedef struct packed {
+        logic            lookup_valid;
+        logic [31:0]     lookup_linear;
+        logic [31:0]     lookup_id;
+        logic            valid;
+        logic [31:0]     addr;
+        logic [31:0]     id;
+        logic            bypass;
+        icache_mark_wb_t mark_wb;
     } icache_fetch_req_t;
 
     typedef struct packed {
@@ -566,5 +641,6 @@ package z86_fetch_pkg;
         logic [31:0]          id;
         logic [127:0]         data;
         ild_byte_pre_t [15:0] pre;
+        icache_mark_line_t    marks;
     } icache_fetch_resp_t;
 endpackage

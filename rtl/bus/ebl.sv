@@ -35,6 +35,7 @@ module ebl
     input  logic [1:0]   req_write,
     input  logic [1:0]   req_line,
     input  logic [1:0]   req_io,
+    input  logic [1:0]   req_bypass,
     input  logic [3:0]   req_id[2],
     output logic [1:0]   req_posted,        // accepted write completes now (BBL or posted UC FIFO)
     output logic [1:0]   done,
@@ -148,7 +149,7 @@ module ebl
 
         bq_writes_pending = |(bq_valid_q & bq_write_q);
         for (int c = 0; c < 2; c++) begin
-            to_bbl[c]     = L2 && !req_io[c] && l2_cacheable(req_addr[c], CACHEABLE_LIMIT);
+            to_bbl[c]     = L2 && !req_io[c] && !req_bypass[c] && l2_cacheable(req_addr[c], CACHEABLE_LIMIT);
             to_uc_fifo[c] = !to_bbl[c] && req_write[c] && !req_line[c] && !req_io[c];
             if (to_bbl[c]) begin
                 eligible[c] = req_valid[c] && !warm_cpu_drop && (bq_count < 3'd4);

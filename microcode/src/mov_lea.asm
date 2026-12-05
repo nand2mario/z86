@@ -218,5 +218,5 @@
 @inst setnle_reg op=0F9F modrm=reg [SIMPLE]
     @REG_sss := SETCC.CC(ArithFLAGS, #1, OA_OP)
 
-@inst bswap32 op=0FC8/F8 osz=32 [XLAT4]
+@inst bswap32 op=0FC8/F8 osz=32 [SIMPLE]
     .expand BSWAP_REGISTER

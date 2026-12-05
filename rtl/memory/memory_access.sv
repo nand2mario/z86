@@ -42,12 +42,16 @@ module memory_access
     assign request = held_valid ? held_request : direct_request;
     assign accepted = request_valid && request_ready;
     assign direct_ready = !held_valid;
-    // When ENABLE_SKID=1, a 1-entry skid behind `held_request` severs `request_ready`
-    // (`d_ready` from L1D) completely from `candidate_ready` -> MOB/SB/LB arbitration.
-    assign candidate_ready = ENABLE_SKID ? (held_valid ? !skid_valid_q : !direct_valid)
-                                         : (held_valid ? request_ready : !direct_valid);
-    assign candidate_ready_no_direct = ENABLE_SKID ? (!held_valid || !skid_valid_q)
-                                                   : (!held_valid || request_ready);
+    // When ENABLE_SKID=1 (store-preemption mode), non-urgent senior stores (`MEMORY_STORE`)
+    // never depend on `direct_valid` (20-lvl STLF cone): if `!held_valid && direct_valid`,
+    // `direct_request` wins the bus while a simultaneous `MEMORY_STORE` captures into
+    // `held_request` (`request_ready`) or `skid_request_q` (`!request_ready`). Retry loads
+    // (`MEMORY_LOAD`) never enter `skid_request_q`, preserving strict age-order retry selection
+    // across L1D misses.
+    assign candidate_ready_no_direct = !skid_valid_q && (!held_valid || request_ready);
+    assign candidate_ready = (ENABLE_SKID && candidate.owner == MEMORY_STORE) ?
+        candidate_ready_no_direct :
+        (!skid_valid_q && (held_valid ? request_ready : !direct_valid));
     // Local LB/SB/IO owners always accept or discard tagged responses directly.
     // This counter establishes drain; it is not an associative response table.
     assign response_ready = 1'b1;
@@ -55,7 +59,7 @@ module memory_access
     assign held_presented_request = held_request;
     assign drained = !request_valid && outstanding == 0;
 
-    // 41–43: advance 1-entry or 2-entry skid transport holder and response drain counter.
+    // 41–43: advance 1-entry holder (plus 1-entry store preemption skid) and drain counter.
     always_ff @(posedge clk) begin
         if (!reset_n) begin
             held_valid <= 0;
@@ -69,28 +73,34 @@ module memory_access
             if (ENABLE_SKID) begin
                 if (!held_valid) begin
                     if (direct_valid) begin
-                        held_valid <= !request_ready;
-                        held_request <= direct_request;
+                        if (request_ready) begin
+                            if (candidate_valid && candidate.owner == MEMORY_STORE) begin
+                                held_valid   <= 1'b1;
+                                held_request <= candidate;
+                            end else begin
+                                held_valid <= 1'b0;
+                            end
+                        end else begin
+                            held_valid   <= 1'b1;
+                            held_request <= direct_request;
+                            if (candidate_valid && candidate.owner == MEMORY_STORE) begin
+                                skid_valid_q   <= 1'b1;
+                                skid_request_q <= candidate;
+                            end
+                        end
                     end else begin
                         held_valid <= candidate_valid;
                         if (candidate_valid) held_request <= candidate;
                     end
                 end else if (skid_valid_q) begin
                     if (request_ready) begin
-                        held_valid <= 1'b1;
+                        held_valid   <= 1'b1;
                         held_request <= skid_request_q;
                         skid_valid_q <= 1'b0;
                     end
-                end else begin
-                    // 41–43: preload skid payload independent of late `request_ready` (`d_ready`);
-                    // when `request_ready` is high, `skid_valid_q` stays 0 so the preload is dead.
-                    if (candidate_valid) skid_request_q <= candidate;
-                    if (request_ready) begin
-                        held_valid <= candidate_valid;
-                        if (candidate_valid) held_request <= candidate;
-                    end else if (candidate_valid) begin
-                        skid_valid_q <= 1'b1;
-                    end
+                end else if (request_ready) begin
+                    held_valid <= candidate_valid;
+                    if (candidate_valid) held_request <= candidate;
                 end
             end else begin
                 if (direct_valid && direct_ready) begin

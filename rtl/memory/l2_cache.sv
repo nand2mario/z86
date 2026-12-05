@@ -63,6 +63,8 @@ module l2_cache
     output logic [TAG_W-1:0]   response_tag,
     output logic               writes_pending,  // an accepted write not yet performed
     input  logic               flush,
+    input  logic               flush_no_wb,
+    input  logic               cr0_cd,
     output logic               flush_done,
     output logic               idle,
     output logic               error,
@@ -159,7 +161,7 @@ module l2_cache
     logic [3:0] install_index, drain_index;
     logic [127:0] install_line_word, drain_line_word;
     logic [3:0] m_beat_got [MSHRS];
-    logic m_issued [MSHRS], m_evicting [MSHRS], m_installed [MSHRS];
+    logic m_issued [MSHRS], m_evicting [MSHRS], m_installed [MSHRS], m_no_alloc [MSHRS];
     logic m_waiter [MSHRS][WAITERS];
     logic [TAG_W-1:0] m_waiter_tag [MSHRS][WAITERS];
     logic [1:0] m_waiter_word [MSHRS][WAITERS];
@@ -224,7 +226,7 @@ module l2_cache
     logic any_line, any_set_other, any_free;
     logic [1:0] line_m, free_m;
     logic [2:0] free_mshr_count;
-    logic b_hit, b_retry, b_read_hit, b_write_hit, b_join_read, b_join_write, b_allocate;
+    logic b_hit, b_retry, b_read_hit, b_write_hit, b_join_read, b_join_write, b_allocate, b_no_alloc;
     logic waiter_free;
     logic [$clog2(WAITERS)-1:0] waiter_slot;
     always_comb begin
@@ -275,9 +277,12 @@ module l2_cache
         b_join_write = b_valid && any_line && b_req.write && m_state[line_m] == M_FILL;
         // A miss needs a free buffer, no other active miss in the same set,
         // the tag port, and the eviction engine for a dirty victim.
+        // Under CR0.CD=1 (`b_no_alloc`), misses skip tag/PLRU/victim eviction and never install in L2.
+        b_no_alloc = cr0_cd && !b_req.prefetch;
         b_allocate = b_valid && !any_line && !any_set_other && !b_hit && any_free &&
                      !(install_active && install_word == 3) &&
-                     !(victim_dirty && (evict_active || wb_busy || b_req.prefetch));
+                     !(!b_no_alloc && victim_dirty && (evict_active || wb_busy || b_req.prefetch ||
+                                                       (install_active && m_no_alloc[install_m])));
         b_retry = b_valid && !b_req.prefetch && !b_read_hit && !b_write_hit &&
                   !b_join_read && !b_join_write && !b_allocate;
     end
@@ -289,7 +294,7 @@ module l2_cache
     assign request_ready = reset_n && !scrubbing && !evict_active && !flush_active && !flush_seen &&
                            !(flush && !flush_seen) && retry_count == 0 && !b_retry;
     wire a_new = request_valid && request_ready;
-    wire a_from_pf = PREFETCH && pf_req_valid_q && !request_valid && request_ready &&
+    wire a_from_pf = PREFETCH && !cr0_cd && pf_req_valid_q && !request_valid && request_ready &&
                      !wb_busy && (free_mshr_count >= 3'd2);
     wire a_take = a_from_retry || a_new || a_from_pf;
     wire request_t a_next = a_from_retry ? retry[0] :
@@ -313,13 +318,15 @@ module l2_cache
     end
     wire drain = drain_found && !b_read_hit;
 
-    // L2 Install arbiter: one filled buffer at a time whose victim copy is done.
+    // L2 Install arbiter: one filled buffer at a time whose victim copy is done
+    // (a dirty CR0.CD no-alloc MSHR waits for evict_buffer/WB idle to stream straight to AXI).
     logic install_found;
     logic [1:0] install_pick;
     always_comb begin
         install_found = 0; install_pick = 0;
         for (int k = MSHRS - 1; k >= 0; k--)
-            if (m_valid[k] && m_state[k] == M_FILLED && !m_evicting[k]) begin
+            if (m_valid[k] && m_state[k] == M_FILLED && !m_evicting[k] &&
+                (!m_no_alloc[k] || (!wb_busy && !evict_active && !evict_copy_valid))) begin
                 install_found = 1; install_pick = 2'(k);
             end
     end
@@ -433,7 +440,7 @@ module l2_cache
             tag_we = {WAYS{1'b1}}; tag_wa = scrub_set;
             plru_we = 1'b1; plru_wa = scrub_set; plru_wd = 3'b000;
         end else begin
-            if (install_active) begin
+            if (install_active && !m_no_alloc[install_m]) begin
                 data_we[m_way[install_m]] = 1'b1;
                 data_wa = {m_line[install_m][SET_BITS-1:0], install_word};
                 data_wd = install_line_word;
@@ -457,11 +464,11 @@ module l2_cache
                     tag_wd = '{dirty: 1, valid: 1, tag: b_tag[hit_way].tag};
                 end
             end
-            if (b_allocate) begin
+            if (b_allocate && !b_no_alloc) begin
                 tag_we[victim_way] = 1'b1; tag_wa = b_set; tag_wd = 0;
                 plru_we = 1'b1; plru_wa = b_set; plru_wd = plru_update(b_plru, victim_way);
             end
-            if (fstate == F_CHECK && !(tag_q[flush_way].valid && tag_q[flush_way].dirty)) begin
+            if (fstate == F_CHECK && (flush_no_wb || !(tag_q[flush_way].valid && tag_q[flush_way].dirty))) begin
                 tag_we[flush_way] = 1'b1; tag_wa = flush_set; tag_wd = 0;
             end
             if (fstate == F_WAIT && writeback_done) begin
@@ -522,7 +529,7 @@ module l2_cache
             end
             for (int k = 0; k < MSHRS; k++) begin
                 m_valid[k] <= 0; m_state[k] <= M_FILL; m_line[k] <= 0; m_way[k] <= 0;
-                m_beat_got[k] <= 0; m_issued[k] <= 0; m_evicting[k] <= 0; m_installed[k] <= 0;
+                m_beat_got[k] <= 0; m_issued[k] <= 0; m_evicting[k] <= 0; m_installed[k] <= 0; m_no_alloc[k] <= 0;
                 for (int w = 0; w < 4; w++) m_written[k][w] <= 0;
                 for (int w = 0; w < WAITERS; w++) begin
                     m_waiter[k][w] <= 0; m_waiter_tag[k][w] <= 0; m_waiter_word[k][w] <= 0;
@@ -557,9 +564,9 @@ module l2_cache
             ev_miss <= b_allocate && !b_req.prefetch;
             if (b_read_hit || b_write_hit) hit_count <= hit_count + 1'b1;
             if (b_allocate && !b_req.prefetch) miss_count <= miss_count + 1'b1;
-            if (a_from_pf || flush) pf_req_valid_q <= 1'b0;
+            if (a_from_pf || flush || cr0_cd) pf_req_valid_q <= 1'b0;
             if (flush) pf_tbl_valid_q <= '0;
-            if (PREFETCH && b_allocate && !b_req.write && !b_req.prefetch && !flush) begin
+            if (PREFETCH && !cr0_cd && b_allocate && !b_req.write && !b_req.prefetch && !flush) begin
                 logic        pf_hit;
                 logic [2:0]  pf_idx;
                 logic [5:0]  cur_off;
@@ -613,7 +620,8 @@ module l2_cache
                 m_valid[free_m] <= 1; m_state[free_m] <= M_FILL; m_line[free_m] <= b_req.address[31:6];
                 m_way[free_m] <= victim_way;
                 m_beat_got[free_m] <= 4'b0000; m_issued[free_m] <= 0; m_installed[free_m] <= 0;
-                m_evicting[free_m] <= victim_dirty;
+                m_no_alloc[free_m] <= b_no_alloc;
+                m_evicting[free_m] <= !b_no_alloc && victim_dirty;
                 for (int w = 0; w < 4; w++) m_written[free_m][w] <= 0;
                 for (int w = 0; w < WAITERS; w++) m_waiter[free_m][w] <= 0;
                 if (b_req.write) begin
@@ -623,7 +631,7 @@ module l2_cache
                     m_waiter_tag[free_m][0] <= b_req.tag;
                     m_waiter_word[free_m][0] <= b_req.address[5:4];
                 end
-                if (victim_dirty) begin
+                if (!b_no_alloc && victim_dirty) begin
                     evict_active <= 1; evict_word <= 0; evict_way <= victim_way;
                     evict_line <= {victim_tag.tag, b_set};
                 end
@@ -651,17 +659,36 @@ module l2_cache
             // Fill requests and beats.
             if (read_valid && read_ready) m_issued[issue_m] <= 1;
             if (beat_valid) begin
+                logic beat_has_wr;
+                beat_has_wr = |{m_written[beat_owner][0], m_written[beat_owner][1],
+                                m_written[beat_owner][2], m_written[beat_owner][3]} ||
+                              (b_join_write && line_m == beat_owner);
                 m_beat_got[beat_owner][beat_index] <= 1'b1;
                 if (beat_error) error <= 1;
-                if (beat_index == 3) m_state[beat_owner] <= M_FILLED;
+                if (beat_index == 3) begin
+                    if (m_no_alloc[beat_owner] && !beat_has_wr) begin
+                        m_installed[beat_owner] <= 1'b1;
+                        m_state[beat_owner]     <= M_DRAIN;
+                    end else begin
+                        m_state[beat_owner] <= M_FILLED;
+                    end
+                end
             end
-            // Install: four words, then the tag (dirty if a write merged).
+            // Install: four words, then the tag (dirty if a write merged), or stream
+            // dirty CR0.CD no-alloc MSHRs straight into evict_buffer -> AXI writeback.
             if (install_active) begin
+                if (m_no_alloc[install_m])
+                    evict_buffer[install_word*128 +: 128] <= install_line_word;
                 install_word <= install_word + 1'b1;
                 if (install_word == 3) begin
                     install_active <= 0;
                     m_installed[install_m] <= 1;
                     m_state[install_m] <= M_DRAIN;
+                    if (m_no_alloc[install_m]) begin
+                        wb_busy <= 1'b1;
+                        wb_sent <= 1'b0;
+                        wb_line <= m_line[install_m];
+                    end
                 end
             end else if (install_found) begin
                 install_active <= 1; install_m <= install_pick; install_word <= 0;
@@ -699,14 +726,15 @@ module l2_cache
                     waiting |= m_waiter[k][w] && !(drain_take && drain_m == 2'(k) && drain_w == $clog2(WAITERS)'(w));
                 if (m_valid[k] && m_installed[k] && !waiting) m_valid[k] <= 0;
             end
-            // Flush: walk all sets and ways once idle, writing back dirty lines.
+            // Flush: walk all sets and ways once idle, writing back dirty lines unless flush_no_wb (INVD).
             if (flush && !flush_seen && !flush_active && idle_for_flush) begin
                 flush_seen <= 1; fstate <= F_READ; flush_set <= 0; flush_way <= 0;
+                pf_tbl_valid_q <= '0;
             end
             if (!flush) flush_seen <= 0;
             case (fstate)
                 F_READ: fstate <= F_CHECK;
-                F_CHECK: if (tag_q[flush_way].valid && tag_q[flush_way].dirty) begin
+                F_CHECK: if (!flush_no_wb && tag_q[flush_way].valid && tag_q[flush_way].dirty) begin
                     evict_active <= 1; evict_word <= 0; evict_way <= flush_way;
                     evict_line <= {tag_q[flush_way].tag, flush_set};
                     fstate <= F_EVICT;
@@ -751,7 +779,7 @@ module l2_cache
         else $fatal(1, "L2: fill beat for an idle miss buffer");
         assert (!(b_allocate && install_active && install_word == 3)) else $fatal(1, "L2: two tag writers");
         assert (!(b_write_hit && install_active)) else $fatal(1, "L2: two data writers");
-        assert (!(evict_active && b_allocate && victim_dirty))
+        assert (!(evict_active && b_allocate && !b_no_alloc && victim_dirty))
         else $fatal(1, "L2: second eviction while one copies");
         assert (!(b_retry && retry_count == 2)) else $fatal(1, "L2: retry buffer overflow");
         assert (!(evict_copy_valid && wb_busy && wb_sent)) else $fatal(1, "L2: victim changed during its writeback");

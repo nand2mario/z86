@@ -155,9 +155,11 @@ module writeback
             wb_requests[WB_MULDIV] = md_resp;
             wb_requests[WB_LOAD] = load_request;
             wb_requests[WB_INTEGER] = integer_execute && !(integer_payload.u.kind inside {U_MUL, U_DIV, U_FP_PIPE}) &&
-                (!SINGLE_ALU || !has_ms_feedback(integer_payload.u.kind, integer_payload.u.op) || micro_result_ready);
+                (!SINGLE_ALU || !has_ms_feedback(integer_payload.u.kind, integer_payload.u.op) ||
+                 (integer_payload.u.kind == U_MICROBRANCH && integer_payload.u.counted) || micro_result_ready);
             wb_requests[WB_INTEGER1] = integer1_execute &&
-                (!has_ms_feedback(integer1_payload.u.kind, integer1_payload.u.op) || micro_result_ready);
+                (!has_ms_feedback(integer1_payload.u.kind, integer1_payload.u.op) ||
+                 (integer1_payload.u.kind == U_MICROBRANCH && integer1_payload.u.counted) || micro_result_ready);
             wb_requests[WB_MEMORY] = status_held_valid;
             wb_requests[WB_IO] = io_request;
         end

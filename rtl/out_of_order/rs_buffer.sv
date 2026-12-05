@@ -29,7 +29,8 @@ module rs_buffer
     parameter bit WB_LANE1_32BIT = 1'b0,
     parameter bit USE_REG_AGU_BYPASS = 1'b0,
     parameter bit AGU_LD_BYPASS      = 1'b1,
-    parameter bit SHARED_AGU    = 1'b0
+    parameter bit SHARED_AGU    = 1'b0,
+    parameter bit CIRCULAR_ALLOC = 1'b0
 ) (
     input  logic clk,
     input  logic reset_n,
@@ -81,6 +82,9 @@ module rs_buffer
     input  logic [63:0]           eu_bypass2_int_data = 64'd0,
     input  logic                  eu_bypass3_valid = 1'b0,
     input  writeback_t            eu_bypass3_payload = '0,
+    input  logic                  eu_bypass4_valid = 1'b0,
+    input  uop_tag_t              eu_bypass4_tag = '0,
+    input  logic [31:0]           eu_bypass4_data = 32'd0,
     input  logic [INDEX_BITS-1:0] preview_index[PREVIEW_PORTS],
     output rs_entry_t             preview_entry[PREVIEW_PORTS],
     input  logic [INDEX_BITS-1:0] dispatch_read_index[DISPATCH_PORTS],
@@ -226,10 +230,38 @@ module rs_buffer
             free_valid[lane] = free_cap3 > 2'(lane);
     end
 
-    // Stage 21: select lowest LANES free physical indices from registered state.
+    // Stage 21: select LANES free physical indices from registered state.
+    // When CIRCULAR_ALLOC=1, scan circularly from `alloc_ptr_q` so freed low
+    // slots cannot repeatedly cut ahead of older entries inside a 4-slot
+    // scheduler group (US5519864).
+    logic [INDEX_BITS-1:0] alloc_ptr_q;
+    function automatic logic [INDEX_BITS-1:0] wrap_rs_idx(input int v);
+        return INDEX_BITS'((v >= ENTRIES) ? (v - ENTRIES) : v);
+    endfunction
+
+    // 21L: advance circular RS allocation cursor past the youngest inserted slot.
+    always_ff @(posedge clk) begin : alloc_cursor_ff
+        if (!reset_n || clear) begin
+            alloc_ptr_q <= '0;
+        end else if (CIRCULAR_ALLOC && (|insert_valid)) begin
+            logic [INDEX_BITS-1:0] last_idx;
+            last_idx = alloc_ptr_q;
+            for (int lane = 0; lane < LANES; lane++)
+                if (insert_valid[lane]) last_idx = insert_index[lane];
+            alloc_ptr_q <= (int'(last_idx) == ENTRIES - 1) ? '0 : (last_idx + INDEX_BITS'(1));
+        end
+    end
+
     always_comb begin : free_slots
-        logic [ENTRIES-1:0] rem, sel;
-        rem = free_mask;
+        logic [ENTRIES-1:0] rot_free, rem, sel;
+        if (CIRCULAR_ALLOC) begin
+            rot_free = '0;
+            for (int row = 0; row < ENTRIES; row++)
+                rot_free[row] = free_mask[wrap_rs_idx(row + int'(alloc_ptr_q))];
+        end else begin
+            rot_free = free_mask;
+        end
+        rem = rot_free;
         free_index = '{default: '0};
         for (int lane = 0; lane < LANES; lane++) begin
             sel = '0;
@@ -237,7 +269,10 @@ module rs_buffer
                 sel[row] = rem[row] && ((rem & ((ENTRIES'(1) << row) - ENTRIES'(1))) == '0);
             end
             for (int row = 0; row < ENTRIES; row++)
-                if (sel[row]) free_index[lane] |= INDEX_BITS'(row);
+                if (sel[row])
+                    free_index[lane] |= CIRCULAR_ALLOC
+                        ? wrap_rs_idx(row + int'(alloc_ptr_q))
+                        : INDEX_BITS'(row);
             rem &= ~sel;
         end
     end
@@ -277,14 +312,14 @@ module rs_buffer
     // it; rs.sv checks that invariant in simulation.
     localparam int CAM_TAG_BITS = (NR <= 16) ? 5 : (NR <= 32) ? 6 : 7;
     function automatic uop_tag_t pack_src_tag(input uop_tag_t t);
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
         return uop_tag_t'({{(16 - CAM_TAG_BITS - 1){1'b0}}, |t, t[CAM_TAG_BITS-1:0]});
 `else
         return t;
 `endif
     endfunction
     function automatic logic src_tag_eq(input uop_tag_t src_tag, input uop_tag_t prod_tag);
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
         return src_tag[CAM_TAG_BITS] && (src_tag[CAM_TAG_BITS-1:0] == prod_tag[CAM_TAG_BITS-1:0]);
 `else
         return (|src_tag) && (src_tag[CAM_TAG_BITS-1:0] == prod_tag[CAM_TAG_BITS-1:0]);
@@ -756,24 +791,44 @@ module rs_buffer
             if (clear) entries_d[row].valid = 0;
         end
     end
-    // Shared RS control/tag/flag state: 21L control, 22L initial ready, later WB/release/clear.
-    always_ff @(posedge clk) begin
+    // Shared RS control/tag/flag state: split 5-bit resettable lifecycle bits (`rs_ctrl_q`)
+    // from resetless datapath tags/uops (`rs_pay_q`) in synthesis to strip ~1,500 FFs off
+    // per-row `{CE, SR}` control sets.
+    typedef struct packed {
+        logic valid, initialized, a_ready, b_ready, f_ready;
+    } rs_row_ctrl_t;
+    typedef struct packed {
+        logic          port1;
+        uop_tag_t      tag;
+        execute_t      u;
+        uop_tag_t      a_tag, b_tag, f_tag;
+        logic          a_device, b_device;
+        count_packet_t count_packet;
+    } rs_row_pay_t;
+    rs_row_ctrl_t rs_ctrl_q[ENTRIES];
+    (* extract_reset = "no" *) rs_row_pay_t rs_pay_q[ENTRIES];
+    // 21L/22L/31H: combine resettable lifecycle bits and resetless row payload into `resident`
+    // (per-field `assign` avoids multi-driving `a.data`/`b.data`/`f.data` owned by the RAM readout).
+    for (genvar row = 0; row < ENTRIES; row++) begin : combine_rs_resident
+        assign resident[row].valid        = rs_ctrl_q[row].valid;
+        assign resident[row].initialized  = rs_ctrl_q[row].initialized;
+        assign resident[row].port1        = rs_pay_q[row].port1;
+        assign resident[row].tag          = rs_pay_q[row].tag;
+        assign resident[row].u            = rs_pay_q[row].u;
+        assign resident[row].a.ready      = rs_ctrl_q[row].a_ready;
+        assign resident[row].a.tag        = rs_pay_q[row].a_tag;
+        assign resident[row].a.device     = rs_pay_q[row].a_device;
+        assign resident[row].b.ready      = rs_ctrl_q[row].b_ready;
+        assign resident[row].b.tag        = rs_pay_q[row].b_tag;
+        assign resident[row].b.device     = rs_pay_q[row].b_device;
+        assign resident[row].f.ready      = rs_ctrl_q[row].f_ready;
+        assign resident[row].f.tag        = rs_pay_q[row].f_tag;
+        assign resident[row].count_packet = rs_pay_q[row].count_packet;
+    end
+    always_ff @(posedge clk) begin : register_rs_ctrl
         for (int row = 0; row < ENTRIES; row++) begin
             if (!reset_n) begin
-                resident[row].valid <= 0;
-                resident[row].initialized <= 0;
-                resident[row].port1 <= 0;
-                resident[row].tag <= '0;
-                resident[row].u <= '0;
-                resident[row].a.ready <= 0;
-                resident[row].a.tag <= '0;
-                resident[row].a.device <= 0;
-                resident[row].b.ready <= 0;
-                resident[row].b.tag <= '0;
-                resident[row].b.device <= 0;
-                resident[row].f.ready <= 0;
-                resident[row].f.tag <= '0;
-                resident[row].count_packet <= '0;
+                rs_ctrl_q[row] <= '0;
                 a_src_q[row] <= 3'd0;
                 b_src_q[row] <= 3'd0;
                 f_src_q[row] <= 3'd0;
@@ -784,20 +839,11 @@ module rs_buffer
                 sim_f_local_q[row] <= 1'b0;
 `endif
             end else begin
-                resident[row].valid <= entries_d[row].valid;
-                resident[row].initialized <= entries_d[row].initialized;
-                resident[row].port1 <= entries_d[row].port1;
-                resident[row].tag <= entries_d[row].tag;
-                resident[row].u <= entries_d[row].u;
-                resident[row].a.ready <= entries_d[row].a.ready;
-                resident[row].a.tag <= entries_d[row].a.tag;
-                resident[row].a.device <= entries_d[row].a.device;
-                resident[row].b.ready <= entries_d[row].b.ready;
-                resident[row].b.tag <= entries_d[row].b.tag;
-                resident[row].b.device <= entries_d[row].b.device;
-                resident[row].f.ready <= entries_d[row].f.ready;
-                resident[row].f.tag <= entries_d[row].f.tag;
-                resident[row].count_packet <= entries_d[row].count_packet;
+                rs_ctrl_q[row].valid       <= entries_d[row].valid;
+                rs_ctrl_q[row].initialized <= entries_d[row].initialized;
+                rs_ctrl_q[row].a_ready     <= entries_d[row].a.ready;
+                rs_ctrl_q[row].b_ready     <= entries_d[row].b.ready;
+                rs_ctrl_q[row].f_ready     <= entries_d[row].f.ready;
                 if (a_src_we[row]) a_src_q[row] <= a_src_d[row];
                 if (b_src_we[row]) b_src_q[row] <= b_src_d[row];
                 if (f_src_we[row]) f_src_q[row] <= f_src_d[row];
@@ -824,6 +870,45 @@ module rs_buffer
             end
         end
     end
+    // 21L: explicit per-row insert write-enable and lane selector so `register_rs_payload`
+    // maps to true FDRE `CE` pins instead of 16x100b combinational feedback hold-mux LUTs.
+    localparam int INS_LANE_BITS = (LANES > 1) ? $clog2(LANES) : 1;
+    logic [ENTRIES-1:0]       row_ins_we;
+    logic [INS_LANE_BITS-1:0] row_ins_lane[ENTRIES];
+    always_comb begin : calc_row_ins_ce
+        row_ins_we = '0;
+        for (int row = 0; row < ENTRIES; row++) begin
+            row_ins_lane[row] = '0;
+            for (int lane = 0; lane < LANES; lane++) begin
+                if (insert_valid[lane] && insert_index[lane] == INDEX_BITS'(row)) begin
+                    row_ins_we[row]   = 1'b1;
+                    row_ins_lane[row] = INS_LANE_BITS'(lane);
+                end
+            end
+        end
+    end
+    always_ff @(posedge clk) begin : register_rs_payload
+        for (int row = 0; row < ENTRIES; row++) begin
+`ifndef SYNTHESIS
+            if (!reset_n) begin
+                rs_pay_q[row] <= '0;
+            end else
+`endif
+            begin
+                if (row_ins_we[row]) begin
+                    rs_pay_q[row].port1 <= incoming[row_ins_lane[row]].port1;
+                    rs_pay_q[row].tag   <= incoming[row_ins_lane[row]].tag;
+                    rs_pay_q[row].u     <= incoming[row_ins_lane[row]].u;
+                    rs_pay_q[row].a_tag <= incoming[row_ins_lane[row]].a.tag;
+                    rs_pay_q[row].b_tag <= incoming[row_ins_lane[row]].b.tag;
+                    rs_pay_q[row].f_tag <= incoming[row_ins_lane[row]].f.tag;
+                end
+                rs_pay_q[row].a_device     <= entries_d[row].a.device;
+                rs_pay_q[row].b_device     <= entries_d[row].b.device;
+                rs_pay_q[row].count_packet <= entries_d[row].count_packet;
+            end
+        end
+    end
 `ifndef SYNTHESIS
     // Simulation-only invariant checks: verify 128-entry WB LUTRAM slot non-collision and Port-1 32-bit bound.
     always_ff @(posedge clk) begin : sim_wb_bank_invariants
@@ -847,7 +932,7 @@ module rs_buffer
                 end
             end
             for (int lane = 0; lane < WB_LANES; lane++) begin
-                if (wb_bank_we[lane]) begin
+                if (!Z86_HW_PATH_EN && wb_bank_we[lane]) begin
                     logic [WB_IDX_BITS-1:0] w_slot;
                     w_slot = wb_payload[lane].tag[WB_IDX_BITS-1:0];
                     for (int row = 0; row < ENTRIES; row++) begin
@@ -872,7 +957,7 @@ module rs_buffer
     end
 `endif
     for (genvar row = 0; row < ENTRIES; row++) begin : bind_operand_data
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
         assign resident[row].a.data = 64'd0;
         assign resident[row].b.data = 64'd0;
         assign resident[row].a.fp_hi = '0;
@@ -1121,7 +1206,7 @@ module rs_buffer
     function automatic preview_sel_t encode_preview_src(
         input logic row_ready, input logic row_dev, input uop_tag_t row_tag,
         input logic [2:0] src_q, input logic [WB_LANES-1:0] wb_m,
-        input logic b0_ok, input logic b1_ok, input logic b2_ok, input logic b3_ok
+        input logic b0_ok, input logic b1_ok, input logic b2_ok, input logic b3_ok, input logic b4_ok
     );
         preview_sel_t r;
         r.ram_sel = COMPACT_MUX8 ? dense_src3(src_q) : src_q;
@@ -1145,6 +1230,8 @@ module rs_buffer
                 r.byp_sel = 3'd4; r.use_byp = 1'b1; r.ready = 1'b1; r.dev = eu_bypass2_payload.device;
             end else if (b3_ok && src_tag_eq(row_tag, eu_bypass3_payload.tag)) begin
                 r.byp_sel = 3'd5; r.use_byp = 1'b1; r.ready = 1'b1; r.dev = eu_bypass3_payload.device;
+            end else if (b4_ok && src_tag_eq(row_tag, eu_bypass4_tag)) begin
+                r.byp_sel = 3'd6; r.use_byp = 1'b1; r.ready = 1'b1; r.dev = 1'b0;
             end
         end
         return r;
@@ -1194,7 +1281,7 @@ module rs_buffer
         return '{data: {hi, lo}, fp_hi: fp};
     endfunction
     function automatic preview_val_t mux_preview_byp(
-        input logic [2:0] byp_sel, input logic only32
+        input logic [2:0] byp_sel, input logic only32, input bit has_b4
     );
         logic [31:0] lo, hi;
         fp_hi22_t fp;
@@ -1206,14 +1293,26 @@ module rs_buffer
                 default: begin lo = eu_bypass3_payload.data[31:0]; hi = eu_bypass3_payload.data[63:32]; fp = eu_bypass3_payload.fp_hi; end
             endcase
         end else begin
-            case (byp_sel)
-                3'd0:    lo = wb_payload[0].data[31:0];
-                3'd1:    lo = wb_payload[1].data[31:0];
-                3'd2:    lo = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
-                3'd3:    lo = eu_bypass1_payload.data[31:0];
-                3'd4:    lo = eu_bypass2_payload.data[31:0];
-                default: lo = eu_bypass3_payload.data[31:0];
-            endcase
+            if (has_b4) begin
+                case (byp_sel)
+                    3'd0:    lo = wb_payload[0].data[31:0];
+                    3'd1:    lo = wb_payload[1].data[31:0];
+                    3'd2:    lo = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
+                    3'd3:    lo = eu_bypass1_payload.data[31:0];
+                    3'd4:    lo = eu_bypass2_payload.data[31:0];
+                    3'd5:    lo = eu_bypass3_payload.data[31:0];
+                    default: lo = eu_bypass4_data;
+                endcase
+            end else begin
+                case (byp_sel)
+                    3'd0:    lo = wb_payload[0].data[31:0];
+                    3'd1:    lo = wb_payload[1].data[31:0];
+                    3'd2:    lo = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
+                    3'd3:    lo = eu_bypass1_payload.data[31:0];
+                    3'd4:    lo = eu_bypass2_payload.data[31:0];
+                    default: lo = eu_bypass3_payload.data[31:0];
+                endcase
+            end
             if (only32) begin
                 hi = 32'd0;
                 fp = fp_hi22_t'('0);
@@ -1242,23 +1341,24 @@ module rs_buffer
         (* max_fanout = 32 *) logic [2:0] a_ram_sel, a_byp_sel, b_ram_sel, b_byp_sel;
         (* max_fanout = 32 *) logic       a_use_eu0, a_use_byp, b_use_eu0, b_use_byp;
         preview_sel_t ps_a_w, ps_b_w, ps_f_w;
-        logic b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w;
+        logic b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w, b4_ok_w;
         assign b0_ok_w = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass0_valid;
         assign b1_ok_w = (p != 2 || RS_STD_EU_BYPASS) && !SINGLE_ALU && eu_bypass1_valid;
         assign b2_ok_w = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass2_valid;
         assign b3_ok_w = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass3_valid;
+        assign b4_ok_w = L1D_VIPT_FAST_HIT_EN && !COMPACT_MUX8 && (p < 2) && eu_bypass4_valid;
         assign ps_a_w  = encode_preview_src(
             resident[preview_index[p]].a.ready, resident[preview_index[p]].a.device,
             resident[preview_index[p]].a.tag, a_src_q[preview_index[p]],
-            wb_match_a[preview_index[p]], b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w);
+            wb_match_a[preview_index[p]], b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w, b4_ok_w);
         assign ps_b_w  = (p != 2) ? encode_preview_src(
             resident[preview_index[p]].b.ready, resident[preview_index[p]].b.device,
             resident[preview_index[p]].b.tag, b_src_q[preview_index[p]],
-            wb_match_b[preview_index[p]], b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w) : '0;
+            wb_match_b[preview_index[p]], b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w, b4_ok_w) : '0;
         assign ps_f_w  = (p != 2) ? encode_preview_src(
             resident[preview_index[p]].f.ready, 1'b0,
             resident[preview_index[p]].f.tag, f_src_q[preview_index[p]],
-            wb_match_f[preview_index[p]], b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w) : '0;
+            wb_match_f[preview_index[p]], b0_ok_w, b1_ok_w, b2_ok_w, b3_ok_w, 1'b0) : '0;
         assign a_ram_sel = ps_a_w.ram_sel;
         assign a_byp_sel = ps_a_w.byp_sel;
         assign a_use_eu0 = ps_a_w.use_eu0;
@@ -1286,7 +1386,7 @@ module rs_buffer
                 init_a_fp_preview[0][p], init_a_fp_preview[(LANES > 1) ? 1 : 0][p], init_a_fp_preview[(LANES > 2) ? 2 : 0][p],
                 wb_a_preview[0][p], wb_a_preview[1][p], wb_a_preview[(WB_LANES > 2) ? 2 : 0][p],
                 wb_a_fp_preview[0][p], wb_a_fp_preview[1][p], wb_a_fp_preview[(WB_LANES > 2) ? 2 : 0][p]);
-            byp_a = mux_preview_byp(a_byp_sel, PORT1_32BIT && p == 1);
+            byp_a = mux_preview_byp(a_byp_sel, PORT1_32BIT && p == 1, L1D_VIPT_FAST_HIT_EN && !COMPACT_MUX8 && (p < 2));
             pv_a  = a_use_eu0 ? eu0_v : (a_use_byp ? byp_a : ram_a);
 
             preview_entry[p]          = row_entry;
@@ -1318,7 +1418,7 @@ module rs_buffer
                     init_b_fp_preview[0][p], init_b_fp_preview[(LANES > 1) ? 1 : 0][p], init_b_fp_preview[(LANES > 2) ? 2 : 0][p],
                     wb_b_preview[0][p], wb_b_preview[1][p], wb_b_preview[(WB_LANES > 2) ? 2 : 0][p],
                     wb_b_fp_preview[0][p], wb_b_fp_preview[1][p], wb_b_fp_preview[(WB_LANES > 2) ? 2 : 0][p]);
-                byp_b = mux_preview_byp(b_byp_sel, PORT1_32BIT && p == 1);
+                byp_b = mux_preview_byp(b_byp_sel, PORT1_32BIT && p == 1, L1D_VIPT_FAST_HIT_EN && !COMPACT_MUX8 && (p < 2));
                 pv_b  = b_use_eu0 ? eu0_v : (b_use_byp ? byp_b : ram_b);
 
                 if (COMPACT_MUX8) begin
@@ -1373,7 +1473,7 @@ module rs_buffer
                 preview_entry[p].f.ready = row_entry.f.ready;
             end
         end
-`ifndef SYNTHESIS
+`ifndef Z86_HW_PATH
         // Simulation check: narrow EU-bypass tag compare matches full 16-bit equality.
         always_ff @(posedge clk) if (reset_n && !clear && resident[preview_index[p]].valid) begin
             rs_entry_t re;

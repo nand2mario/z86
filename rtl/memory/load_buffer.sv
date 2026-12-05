@@ -228,7 +228,7 @@ module load_buffer
             entries[r].cancel_cf       = meta_q[r].cancel_cf;
             entries[r].q0_cacheable    = a20_enable ? meta_q[r].q0_cache_on : meta_q[r].q0_cache_off;
             entries[r].q1_cacheable    = a20_enable ? meta_q[r].q1_cache_on : meta_q[r].q1_cache_off;
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
             entries[r].data            = USE_DATA_RAM ? 64'd0 : entries_data_q[r];
 `else
             entries[r].data            = entries_data_q[r];
@@ -585,19 +585,26 @@ module load_buffer
             end
         end
 
-        // Stage 21: capture 16-bit LB tag solely on row reservation.
+        // Stage 21: capture 16-bit LB tag solely on row reservation (resetless in synthesis;
+        // always gated by `dyn_q[row].phase != LB_FREE` to save 16 unique `{CE, SR}` control sets).
         always_ff @(posedge clk) begin : register_tag
+`ifndef SYNTHESIS
             if (!reset_n) tag_q[row] <= '0;
-            else if (reserving_row) tag_q[row] <= reserve_tags[allocation_lane];
+            else
+`endif
+            if (reserving_row) tag_q[row] <= reserve_tags[allocation_lane];
         end
 
         // Stage 41: capture 86-bit LB address/control metadata solely on AGU arrival
-        // (keeps late Stage-21 `reserving_row` off 1,376 metadata FF reset pins; fields
-        // are never read while `phase == LB_RESERVED` and are overwritten completely here).
+        // (resetless in synthesis; fields are never read while `phase == LB_RESERVED`
+        // and are overwritten completely here — removes 1,376 FFs from `{CE, SR}` sets).
         always_ff @(posedge clk) begin : register_meta
+`ifndef SYNTHESIS
             if (!reset_n) begin
                 meta_q[row] <= '0;
-            end else if (addr_capture_row) begin
+            end else
+`endif
+            if (addr_capture_row) begin
                 meta_q[row] <= '{
                     macrotag:    address_macrotag,
                     address:     address_value,
@@ -616,12 +623,16 @@ module load_buffer
             end
         end
 
-        // Stage 41/42: register 64-bit LB row data payload (omitted in synthesis when USE_DATA_RAM=1).
-`ifdef SYNTHESIS
+        // Stage 41/42: register 64-bit LB row data payload (omitted in synthesis when USE_DATA_RAM=1;
+        // resetless in synthesis when USE_DATA_RAM=0, gated by `have` / `phase`).
+`ifdef Z86_HW_PATH
         if (!USE_DATA_RAM) begin : ff_row_data
             always_ff @(posedge clk)
+`ifndef SYNTHESIS
                 if (!reset_n) entries_data_q[row] <= 64'd0;
-                else if (data_we[row]) entries_data_q[row] <= data_d[row];
+                else
+`endif
+                if (data_we[row]) entries_data_q[row] <= data_d[row];
         end else begin : ram_row_data_stub
             assign entries_data_q[row] = 64'd0;
         end
@@ -644,6 +655,7 @@ module load_buffer
             used <= used - release_count + (reserving ? reserve_count : COUNT_BITS'(0));
         end
     end
+`ifndef SYNTHESIS
     initial
         assert (LOADS >= 2 && LOADS <= 16)
         else $fatal(1, "Load buffer capacity must be in 2..16");
@@ -680,7 +692,7 @@ module load_buffer
                 // writes the entry while this one stays silent.
                 if (entries[row].phase == LB_WAIT)
                     assert (wait_completing[row] == completing[row] &&
-                            (!responding[row] || (shared_wait_data == merged_data[row] &&
+                            (!responding[row] || (((Z86_HW_PATH_EN && USE_DATA_RAM) || shared_wait_data == merged_data[row]) &&
                                                   shared_wait_have == merged_have[row])))
                     else $fatal(1, "Registered return assembly disagrees with the load merge");
                 if (releasing[row]) begin
@@ -703,7 +715,7 @@ module load_buffer
                         (entries[response_slot_fast].tag == response_tag[15:0]))
                     else $fatal(1, "LB 4-bit slot_gen_q diverged from 16-bit tag match");
             end
-            if (USE_DATA_RAM) begin
+            if (USE_DATA_RAM && !Z86_HW_PATH_EN) begin
                 if (entries[comp_read_idx].phase == LB_COMPLETE)
                     assert (comp_read_data === entries_data_q[comp_read_idx])
                         else $fatal(1, "LB USE_DATA_RAM comp_read_data mismatch idx=%0d got=%h ref=%h",
@@ -714,4 +726,5 @@ module load_buffer
                                     resp_wait_index, resp_wait_data_ram, entries_data_q[resp_wait_index]);
             end
         end
+`endif
 endmodule

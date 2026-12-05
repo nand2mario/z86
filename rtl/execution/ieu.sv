@@ -23,6 +23,7 @@ module ieu
     input  logic                      init_valid,
     input  logic                      init_vm = 1'b0,
     input  logic                      rat_clear,
+    input  logic                      micro_clear = 1'b0,
     input  logic                      segment_discard,
 
     // RS dispatch (32->33): the integer port's held operands and branch context.
@@ -91,6 +92,10 @@ module ieu
     output uop_tag_t                  redirect_tag,
     output uop_tag_t                  redirect_last_tag,
     output logic [31:0]               redirect_target,
+    // Speculative microbranch resolution (US5729728 Fig. 4 JEClear).
+    output logic                      micro_br_mispred,
+    output uop_tag_t                  micro_br_tag,
+    output logic [15:0]               micro_br_target,
     output predictor_train_t          predictor,
     output logic                      rsb_restore,
     output logic [4:0]                rsb_restore_used,
@@ -122,6 +127,11 @@ module ieu
     output logic                      sasz_override_stack32,
     output logic                      itlb_inv_valid,
     output logic [3:0]                itlb_inv_cmd,
+    output logic                      cache_maint_valid,
+    output logic                      cache_maint_wb,
+    output logic                      mtrr_wr_valid,
+    output logic [8:0]                mtrr_wr_index,
+    output logic [31:0]               mtrr_wr_data,
     output logic [31:0]               live_reg37,
     output logic                      tentative_vm,
     output logic                      cr0_write_valid,
@@ -346,7 +356,7 @@ module ieu
     end
 `endif
     control_registers control_registers (
-        .clk, .reset_n(reset_n && !init_valid), .clear(rat_clear),
+        .clk, .reset_n(reset_n && !init_valid), .clear(rat_clear && !micro_clear),
         .read_accept     (wb_grants[WB_INTEGER] && execution_payload[PORT_P0].u.kind == U_SYSTEM &&
                           execution_payload[PORT_P0].u.op == SYSTEM_READ_CREG),
         .read_index      (execution_payload[PORT_P0].a[8:0]),
@@ -390,6 +400,11 @@ module ieu
         .itlb_cmd_armed,
         .itlb_inv_valid,
         .itlb_inv_cmd,
+        .cache_maint_valid,
+        .cache_maint_wb,
+        .mtrr_wr_valid,
+        .mtrr_wr_index,
+        .mtrr_wr_data,
         .cr0_write_valid,
         .cr0_write_data,
         .fp_fcw,
@@ -528,6 +543,36 @@ module ieu
         .redirect_last_tag,
         .redirect_target
     );
+    // 83 -> 84: JEU speculative microbranch resolution (US5729728 Fig. 4).
+    // Direct U_JCC_T (high8=1) / U_JCC_N (high8=0) with counted=1 compare actual
+    // condition against static MS hint and register a 1-cycle JEClear mispredict pulse.
+    logic        micro_br_exec_c, micro_br_taken_c, micro_br_mispred_q;
+    uop_tag_t    micro_br_tag_q;
+    logic [15:0] micro_br_target_q;
+    assign micro_br_exec_c = wb_grants[BR_WB] &&
+        (execution_payload[BR_PORT].u.kind == U_MICROBRANCH) &&
+        execution_payload[BR_PORT].u.counted &&
+        ((execution_payload[BR_PORT].flags_valid & execution_payload[BR_PORT].u.required_flags) ==
+         execution_payload[BR_PORT].u.required_flags);
+    assign micro_br_taken_c = cond(execution_payload[BR_PORT].u.op,
+        unpack_execution_flags(execution_payload[BR_PORT].flags));
+    always_ff @(posedge clk) begin : micro_branch_resolution
+        if (!reset_n || init_valid || rat_clear) begin
+            micro_br_mispred_q <= 1'b0;
+            micro_br_tag_q     <= '0;
+            micro_br_target_q  <= 16'd0;
+        end else begin
+            micro_br_mispred_q <= micro_br_exec_c && (micro_br_taken_c != execution_payload[BR_PORT].u.high8);
+            if (micro_br_exec_c) begin
+                micro_br_tag_q    <= execution_payload[BR_PORT].tag;
+                micro_br_target_q <= micro_br_taken_c ?
+                    execution_payload[BR_PORT].b[15:0] : execution_payload[BR_PORT].b[31:16];
+            end
+        end
+    end
+    assign micro_br_mispred = micro_br_mispred_q;
+    assign micro_br_tag     = micro_br_tag_q;
+    assign micro_br_target  = micro_br_target_q;
     // C7 §7.3.2: allocate/update the BTB when JEU resolves the branch, not at
     // retirement. Ending-byte index matches US5574871 Fig. 7.
     wire predictor_taken_w = branch_target != branch_nextip_q;

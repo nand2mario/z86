@@ -30,6 +30,7 @@ module l1_dcache
     input  logic         req_write,
     input  logic         req_bypass,
     input  logic         req_io,
+    input  logic         cr0_cd,
     input  logic         req_wide,
     input  logic         req_alloc,
     input  logic [63:0]  req_data,
@@ -38,14 +39,30 @@ module l1_dcache
     // and 1-cycle-early load-hit wakeup (tag-only, off BRAM data path) for 3-cycle load-to-use.
     input  logic         vipt_probe_valid = 1'b0,
     input  logic [6:0]   vipt_probe_set   = 7'd0,
+    input  logic         vipt_probe_bank  = 1'b0,
     input  logic [3:0]   req_lb_idx       = 4'd0,
     input  logic         vipt_wake_hint   = 1'b0,
     input  logic [31:0]  vipt_wake_addr   = 32'd0,
     input  logic [31:0]  vipt_wake_id     = 32'd0,
+    // Even/odd addr[3] banked L1D parallel senior-store fast-write port (FULL profile):
+    // commits a cache-hit senior store directly into the non-colliding even/odd BRAM bank
+    // on the same clock as a VIPT load hit, strictly off `direct_valid`/STLF cones.
+    input  logic         st_req_valid     = 1'b0,
+    output logic         st_req_ready,
+    input  logic [31:0]  st_req_addr      = 32'd0,
+    input  logic [63:0]  st_req_data      = 64'd0,
+    input  logic [7:0]   st_req_be        = 8'd0,
+    input  logic         st_req_wide      = 1'b0,
+    input  logic         st_req_rev_dword = 1'b0,
+    input  logic         d_held_valid     = 1'b0,
+    input  logic         d_held_write     = 1'b0,
+    input  logic [31:0]  d_held_addr      = 32'd0,
     output logic         hit_wake_valid,
     output logic         hit_wake_vipt,
     output logic [31:0]  hit_wake_id,
     output logic [3:0]   hit_wake_idx,
+    output logic         vipt_fast_hit_out,
+    output logic [31:0]  vipt_fast_data32_out,
     output logic         resp_valid,
     input  logic         resp_ready,
     output logic [31:0]  resp_id,
@@ -81,6 +98,7 @@ module l1_dcache
     output logic         mem_write,
     output logic         mem_line,
     output logic         mem_io,
+    output logic         mem_bypass,
     output logic [3:0]   mem_id,
     input  logic         mem_posted,      // this accepted write completes now
     input  logic         mem_resp_valid,
@@ -222,6 +240,7 @@ module l1_dcache
     fb_idx_t          q_fb       [QUEUE];
     logic             q_sub      [QUEUE];
     logic             q_uncached [QUEUE];
+    logic             q_bypass   [QUEUE];
     (* ram_style = "distributed" *) logic [31:0]  q_addr_even [QUEUE/2];
     (* ram_style = "distributed" *) logic [31:0]  q_addr_odd  [QUEUE/2];
     (* ram_style = "distributed" *) logic [31:0]  q_data_even [QUEUE/2];
@@ -253,7 +272,7 @@ module l1_dcache
     tag_t            snoop_clean_tag[WAYS];
 
     // Stage 43 register and single retry-store write payload.
-    logic           b_valid, b_write, b_uncached, b_io, b_wide, b_alloc;
+    logic           b_valid, b_write, b_uncached, b_bypass, b_cd, b_io, b_wide, b_alloc;
     logic [WAYS-1:0] b_ways;
     rec_idx_t       b_record;
     logic [3:0]     b_lb_idx;
@@ -288,6 +307,8 @@ module l1_dcache
     logic [63:0] resp_data_q;
     // Stage-41 -> Stage-42 VIPT pre-read tracking for 1-cycle paged L1D hit bypass.
     logic            vipt_read_valid_q;
+    logic            vipt_read_bank_q;
+    logic            vipt_read_other_clean_q;
     set_t            vipt_read_set_q;
     logic [WAYS-1:0] vipt_read_ways_q;
 
@@ -381,12 +402,13 @@ module l1_dcache
                      (fb[fb_index] == FB_ARRIVED || fb[fb_index] == FB_FILLED ||
                       (fb[fb_index] == FB_PENDING && fb_sub_got[fb_index][b_addr[4]]));
 
-    // Load decisions (Stage 43).
+    // Load decisions (Stage 43): CR0.CD=1 serves hits normally and routes misses unallocated.
+    wire b_cd_load_miss = b_load && b_cd && !b_hit && !fb_any_match;
     wire load_answer   = b_load && !b_hit && fb_any_match && !fb_poisoned[fb_index] && b_fb_data;
     wire load_hit      = b_load && (b_hit || load_answer);
     wire load_join     = b_load && !b_hit && fb_any_match && !fb_poisoned[fb_index] && !b_fb_data;
-    wire load_allocate = b_load && !b_hit && !fb_any_match && fb_any_free;
-    wire load_retry    = b_load && !b_hit && !load_answer && !load_join && !load_allocate;
+    wire load_allocate = b_load && !b_cd && !b_hit && !fb_any_match && fb_any_free;
+    wire load_retry    = b_load && !b_hit && !load_answer && !load_join && !load_allocate && !b_cd_load_miss;
 
     // Fill return identity (mutually exclusive with non-hit FB store writes so fb_data stays 1-write-port LUTRAM).
     wire       fill_return = mem_resp_valid && q_kind[q_resp_id] == Q_FILL;
@@ -402,42 +424,19 @@ module l1_dcache
                             !fb_ready_busy[fb_index];
     wire store_line_write = b_store && !clean_store_conflict && (b_hit || (store_fb && fb[fb_index] == FB_FILLED));
     wire way_t store_way  = b_hit ? store_hit_way : fb_way[fb_index];
-    wire store_coal_start = b_store && !store_fb_conflict && !b_hit && !fb_any_match && fb_any_free &&
+    wire b_cd_store_miss  = b_store && b_cd && !clean_store_conflict && !b_hit && !fb_any_match;
+    wire b_cd_miss        = b_cd_load_miss || b_cd_store_miss;
+    wire store_coal_start = b_store && !b_cd && !store_fb_conflict && !b_hit && !fb_any_match && fb_any_free &&
                             (!cpu_reset_n || (b_alloc && b_wide && b_addr[4:0] == 5'd0 && b_be == 8'hff));
-    wire store_rfo_alloc  = b_store && !store_fb_conflict && !b_hit && !fb_any_match && fb_any_free && !store_coal_start;
-    wire store_retry      = b_store && (clean_store_conflict || (!b_hit && !store_fb && !store_coal_start && !store_rfo_alloc));
+    wire store_rfo_alloc  = b_store && !b_cd && !store_fb_conflict && !b_hit && !fb_any_match && fb_any_free && !store_coal_start;
+    wire store_retry      = b_store && (clean_store_conflict || (!b_hit && !store_fb && !store_coal_start && !store_rfo_alloc && !b_cd_store_miss));
 
     wire [31:0]  store_lanes_vec = store_lanes(b_be, b_addr, b_wide);
     wire [255:0] store_bytes_vec = store_bytes_rep(b_data, b_wide);
     wire         coal_store_completes = store_fb && fb[fb_index] == FB_COAL &&
                                         ((fb_written[fb_index] | store_lanes_vec) == 32'hffff_ffff);
-    wire uncached_enqueue = b_valid && cpu_reset_n && b_uncached;
+    wire uncached_enqueue = b_valid && cpu_reset_n && (b_uncached || b_cd_miss);
     wire stage43_enqueues = load_allocate || store_rfo_alloc || uncached_enqueue;
-
-    // Stage-43 CPU store snoop (driven directly from Stage-43 registers so L1I
-    // snoop readiness never depends on L1D tag/FB comparisons) & write trace.
-    assign cpu_store_snoop_valid = reset_n && !invalidate_all && b_store;
-    assign cpu_store_snoop_addr  = b_addr;
-    // Stage 43: report committed CPU stores in strict MOB program order.
-    always_comb begin : cpu_write_trace_comb
-        cpu_write_valid = 2'b00;
-        cpu_write_addr[0] = b_wide ? {b_addr[31:3], 3'b000} : {b_addr[31:2], 2'b00};
-        cpu_write_addr[1] = {b_addr[31:3], 3'b100};
-        cpu_write_data[0] = b_data[31:0];
-        cpu_write_data[1] = b_data[63:32];
-        cpu_write_be[0]   = b_be[3:0];
-        cpu_write_be[1]   = b_be[7:4];
-        cpu_write_io      = b_io;
-        cpu_write_walker  = b_id[31];
-        if (reset_n && !invalidate_all && b_valid && b_write && !store_retry) begin
-            if (b_wide) begin
-                cpu_write_valid[0] = |b_be[3:0];
-                cpu_write_valid[1] = |b_be[7:4];
-            end else begin
-                cpu_write_valid[0] = |b_be[3:0];
-            end
-        end
-    end
 
     // Install / victim-evict / targeted-clean / dirty-sweep selection.
     // Pre-register next-cycle arrived FB candidate + set index (`install_cand_*_q`) so
@@ -551,13 +550,105 @@ module l1_dcache
         replay_go     = reset_n && cpu_reset_n && !evict_reading && !evict_read_go && retry_found &&
                         !(clean_install_want && record_write[retry_record]) && !retry_clean_conflict &&
                         fb_any_free && !invalidate_all && !flush_req && q_has_room &&
-                        !(L2 && (uncached_queued || (b_valid && b_uncached)));
+                        !(L2 && (uncached_queued || (b_valid && (b_uncached || b_cd))));
+    end
+    // Stage 42: compute request admission separately from retry scan so `replay_go`
+    // and `retry_record` have zero block-level sensitivity to `req_valid`/`req_write`.
+    always_comb begin : stage42_req_ready
         req_ready     = reset_n && cpu_reset_n && !evict_reading && !evict_read_go && !invalidate_all &&
                         !flush_req && !replay_go && !store_retry_pending && !store_retry &&
                         !(clean_install_want && (QUALIFIED_WRITE ? req_write : 1'b1)) &&
                         free_found && ((b_valid && !b_uncached) ? fb_ge2_free : fb_any_free) && q_has_room &&
-                        !(L2 && (uncached_queued || (b_valid && b_uncached)));
+                        !(L2 && (uncached_queued || (b_valid && (b_uncached || b_cd))));
         accept        = req_valid && req_ready;
+    end
+
+    // Stage 42 parallel fast senior-store hit check (even/odd addr[3] banked L1D on FULL):
+    // uses mirrored LUTRAM tags + pure registered hazard checks (completely off `direct_valid`/STLF).
+    wire set_t       st_set = set_of(st_req_addr);
+    wire set_t       wake_tag_set = b_valid ? set_of(b_addr) : vipt_read_set_q;
+    tag_t            st_tag_rd[WAYS];
+    tag_t            wake_tag_rd[WAYS];
+    logic            wake_tag_dirty_q;
+    logic [WAYS-1:0] st_hit_way;
+    logic            st_fb_any_match;
+    // Stage 42: compare fast senior-store address against mirrored tags and active fill buffers.
+    always_comb begin : st_fast_tag_compare
+        for (int w = 0; w < WAYS; w++)
+            st_hit_way[w] = valid[st_set][w] && (st_tag_rd[w] == tag_of(st_req_addr));
+        st_fb_any_match = 1'b0;
+        for (int k = 0; k < FBS; k++)
+            if (fb[k] != FB_FREE && fb_line[k] == line_of(st_req_addr))
+                st_fb_any_match = 1'b1;
+    end
+    wire way_t st_hit_idx = way_msb(st_hit_way);
+    wire st_bank_conflict_probe = vipt_probe_valid && (vipt_probe_set == st_set) && (vipt_probe_bank == st_req_addr[3]);
+    wire st_bank_conflict_wake  = vipt_wake_hint && (set_of(vipt_wake_addr) == st_set) && (vipt_wake_addr[3] == st_req_addr[3]);
+    wire st_bank_conflict_held  = d_held_valid && (d_held_write || ((set_of(d_held_addr) == st_set) && (d_held_addr[3] == st_req_addr[3])));
+    wire st_bank_conflict_retry = replay_go && (record_write[retry_record] || (set_of(record_addr[retry_record]) == st_set));
+    wire st_fast_ready_raw = L1D_VIPT_FAST_HIT_EN && reset_n && cpu_reset_n &&
+                       l2_cacheable(st_req_addr, CACHEABLE_LIMIT) && (|st_hit_way) && !st_fb_any_match &&
+                       !install_found && !store_line_write && !evict_reading && !evict_read_go &&
+                       !clean_req_valid && !flush_req && !invalidate_all &&
+                       !(invalidate_valid && line_of(invalidate_addr) == line_of(st_req_addr)) &&
+                       !b_store && !store_retry_pending && !store_retry &&
+                       !st_bank_conflict_probe && !st_bank_conflict_wake &&
+                       !st_bank_conflict_held && !st_bank_conflict_retry;
+    wire st_fast_hit = st_req_valid && st_fast_ready_raw;
+    // Keep `st_req_valid` off `st_req_ready` so store_queue `fragment_valid` evaluates
+    // in parallel with L1D tag/hazard checks (MOB qualifies `sb_fast_accept = d_st_req_valid && d_st_req_ready`).
+    assign st_req_ready = st_fast_ready_raw;
+    wire [31:0]  st_fast_lanes_vec = store_lanes(st_req_be, st_req_addr, st_req_wide);
+    wire [255:0] st_fast_bytes_vec = store_bytes_rep(st_req_data, st_req_wide);
+
+    // Stage-43 CPU store snoop & ordered architectural write trace.
+    // Register `st_fast_hit` by 1 cycle (`st_fast_snoop_q`, aligned with Stage-43 `b_store`)
+    // to sever the 39-level `store_queue -> d_st_req_valid -> st_fast_hit -> icache -> isb` path.
+    logic        st_fast_snoop_q;
+    logic [31:0] st_fast_snoop_addr_q;
+    // Stage 42 -> 43: register parallel fast senior-store L1I snoop pulse/address.
+    always_ff @(posedge clk) begin : st_fast_snoop_pipe
+        if (!reset_n || invalidate_all) begin
+            st_fast_snoop_q      <= 1'b0;
+            st_fast_snoop_addr_q <= 32'd0;
+        end else if (st_fast_hit) begin
+            st_fast_snoop_q      <= 1'b1;
+            st_fast_snoop_addr_q <= st_req_addr;
+        end else if (!b_store) begin
+            st_fast_snoop_q      <= 1'b0;
+        end
+    end
+    assign cpu_store_snoop_valid = reset_n && !invalidate_all && (b_store || st_fast_snoop_q);
+    assign cpu_store_snoop_addr  = b_store ? b_addr : st_fast_snoop_addr_q;
+    // Stage 43: report committed CPU stores in strict MOB program order
+    // (`b_id[20]` / `st_req_rev_dword` reverses low/high DWORD order for descending coalesced qword stores).
+    always_comb begin : cpu_write_trace_comb
+        logic        rev_dw, w_wide;
+        logic [31:0] w_addr;
+        logic [63:0] w_data;
+        logic [7:0]  w_be;
+        w_wide = st_fast_hit ? st_req_wide      : b_wide;
+        w_addr = st_fast_hit ? st_req_addr      : b_addr;
+        w_data = st_fast_hit ? st_req_data      : b_data;
+        w_be   = st_fast_hit ? st_req_be        : b_be;
+        rev_dw = w_wide && (st_fast_hit ? st_req_rev_dword : ((b_id[31:30] == 2'b01) && b_id[20]));
+        cpu_write_valid = 2'b00;
+        cpu_write_addr[0] = w_wide ? {w_addr[31:3], rev_dw, 2'b00} : {w_addr[31:2], 2'b00};
+        cpu_write_addr[1] = {w_addr[31:3], !rev_dw, 2'b00};
+        cpu_write_data[0] = rev_dw ? w_data[63:32] : w_data[31:0];
+        cpu_write_data[1] = rev_dw ? w_data[31:0]  : w_data[63:32];
+        cpu_write_be[0]   = rev_dw ? w_be[7:4]     : w_be[3:0];
+        cpu_write_be[1]   = rev_dw ? w_be[3:0]     : w_be[7:4];
+        cpu_write_io      = st_fast_hit ? 1'b0 : b_io;
+        cpu_write_walker  = st_fast_hit ? 1'b0 : b_id[31];
+        if (reset_n && !invalidate_all && (st_fast_hit || (b_valid && b_write && !store_retry))) begin
+            if (w_wide) begin
+                cpu_write_valid[0] = rev_dw ? (|w_be[7:4]) : (|w_be[3:0]);
+                cpu_write_valid[1] = rev_dw ? (|w_be[3:0]) : (|w_be[7:4]);
+            end else begin
+                cpu_write_valid[0] = |w_be[3:0];
+            end
+        end
     end
 
     wire a_valid        = accept || replay_go;
@@ -605,23 +696,44 @@ module l1_dcache
     wire set_t do_install_set = dirty_install ? evict_set_q : install_set;
     wire way_t do_install_way = dirty_install ? evict_way_q : victim;
 
-    wire [255:0] shared_way_write_data = do_install ? fb_rd_install : store_bytes_vec;
+    wire [255:0] shared_way_write_data = do_install ? fb_rd_install :
+                                         st_fast_hit ? st_fast_bytes_vec : store_bytes_vec;
+    wire [127:0] shared_wr_even_data   = {shared_way_write_data[191:128], shared_way_write_data[63:0]};
+    wire [127:0] shared_wr_odd_data    = {shared_way_write_data[255:192], shared_way_write_data[127:64]};
     generate
         for (genvar w = 0; w < WAYS; w++) begin : way
             wire install_way = do_install && do_install_way == way_t'(w);
             wire [31:0] write_enable = install_way ? 32'hffff_ffff :
-                (store_line_write && store_way == way_t'(w)) ? store_lanes_vec : 32'd0;
-            wire set_t write_set = install_way ? do_install_set : set_of(b_addr);
+                (store_line_write && store_way == way_t'(w)) ? store_lanes_vec :
+                (st_fast_hit && st_hit_idx == way_t'(w)) ? st_fast_lanes_vec : 32'd0;
+            wire set_t write_set = install_way ? do_install_set :
+                                   st_fast_hit ? st_set : set_of(b_addr);
             wire tag_t install_tag = fb_line[do_install_fb][LINE_BITS-1:SET_BITS];
-            sdp_ram_be #(.BYTES(32), .ADDR_BITS(SET_BITS), .STYLE("block")) data (
-                .clk, .write_enable, .write_address(write_set), .write_data(shared_way_write_data),
-                .read_enable(ram_read_en), .read_address(read_set), .read_data(way_data[w]));
+            if (L1D_VIPT_FAST_HIT_EN) begin : banked_data
+                // Even (addr[3]==0: bytes 0..7, 16..23) and Odd (addr[3]==1: bytes 8..15, 24..31)
+                // 16B SDP BRAM banks: same 4 RAMB36E2/way as a monolithic 32B array, enabling
+                // simultaneous same-line VIPT load + opposite-bank senior store with 0 collision.
+                logic [127:0] way_even_rd, way_odd_rd;
+                wire [15:0] we_even = {write_enable[23:16], write_enable[7:0]};
+                wire [15:0] we_odd  = {write_enable[31:24], write_enable[15:8]};
+                sdp_ram_be #(.BYTES(16), .ADDR_BITS(SET_BITS), .STYLE("block")) data_even (
+                    .clk, .write_enable(we_even), .write_address(write_set), .write_data(shared_wr_even_data),
+                    .read_enable(ram_read_en), .read_address(read_set), .read_data(way_even_rd));
+                sdp_ram_be #(.BYTES(16), .ADDR_BITS(SET_BITS), .STYLE("block")) data_odd (
+                    .clk, .write_enable(we_odd), .write_address(write_set), .write_data(shared_wr_odd_data),
+                    .read_enable(ram_read_en), .read_address(read_set), .read_data(way_odd_rd));
+                assign way_data[w] = {way_odd_rd[127:64], way_even_rd[127:64], way_odd_rd[63:0], way_even_rd[63:0]};
+            end else begin : flat_data
+                sdp_ram_be #(.BYTES(32), .ADDR_BITS(SET_BITS), .STYLE("block")) data (
+                    .clk, .write_enable, .write_address(write_set), .write_data(shared_way_write_data),
+                    .read_enable(ram_read_en), .read_address(read_set), .read_data(way_data[w]));
+            end
             sdp_ram #(.WIDTH(TAG_BITS), .ADDR_BITS(SET_BITS), .STYLE(L1D_TAG_BRAM ? "block" : "distributed")) tag (
                 .clk, .write_enable(install_way), .write_address(do_install_set),
                 .write_data(install_tag),
                 .read_enable(ram_read_en), .read_address(read_set), .read_data(way_tag[w]));
             // Stage 43/install: mirror resident tags into per-way 1-D LUTRAMs
-            // (1 write port + 1 async read port each) for 0-cycle snoop/clean probes.
+            // (1 write port + 1 async read port each) for 0-cycle snoop/clean/fast-store probes.
             (* ram_style = "distributed" *) tag_t inv_tag_ram   [1<<SET_BITS];
             (* ram_style = "distributed" *) tag_t clean_tag_ram [1<<SET_BITS];
             always_ff @(posedge clk) begin
@@ -632,6 +744,17 @@ module l1_dcache
             end
             assign snoop_inv_tag[w]   = inv_tag_ram[inv_set];
             assign snoop_clean_tag[w] = clean_tag_ram[clean_set];
+            if (L1D_VIPT_FAST_HIT_EN) begin : fast_st_tag
+                (* ram_style = "distributed" *) tag_t st_tag_ram [1<<SET_BITS];
+                always_ff @(posedge clk) begin
+                    if (install_way) st_tag_ram[do_install_set] <= install_tag;
+                end
+                assign st_tag_rd[w]   = st_tag_ram[st_set];
+                assign wake_tag_rd[w] = L1D_TAG_BRAM ? st_tag_ram[wake_tag_set] : way_tag[w];
+            end else begin : no_fast_st_tag
+                assign st_tag_rd[w]   = '0;
+                assign wake_tag_rd[w] = way_tag[w];
+            end
         end
     endgenerate
 
@@ -731,22 +854,24 @@ module l1_dcache
     fb_idx_t      enq_fb    [2];
     logic         enq_sub   [2];
     logic         enq_unc   [2];
+    logic         enq_bypass[2];
     // Stage 43/outbound: format 1 or 2 outbound queue entries for EBL/BBL.
     always_comb begin : format_outbound_enqueue
         logic first_sub;
         first_sub = 1'b0;
         enq_count = 2'd0;
         for (int i = 0; i < 2; i++) begin
-            enq_kind[i]  = Q_FILL;
-            enq_addr[i]  = 32'd0;
-            enq_data[i]  = 32'd0;
-            enq_be[i]    = 4'hf;
-            enq_wline[i] = 128'd0;
-            enq_io[i]    = 1'b0;
-            enq_rec[i]   = '0;
-            enq_fb[i]    = '0;
-            enq_sub[i]   = 1'b0;
-            enq_unc[i]   = 1'b0;
+            enq_kind[i]   = Q_FILL;
+            enq_addr[i]   = 32'd0;
+            enq_data[i]   = 32'd0;
+            enq_be[i]     = 4'hf;
+            enq_wline[i]  = 128'd0;
+            enq_io[i]     = 1'b0;
+            enq_rec[i]    = '0;
+            enq_fb[i]     = '0;
+            enq_sub[i]    = 1'b0;
+            enq_unc[i]    = 1'b0;
+            enq_bypass[i] = 1'b0;
         end
         if (evict_reading) begin
             enq_count    = 2'd2;
@@ -770,14 +895,15 @@ module l1_dcache
             enq_fb[1]   = fb_free_index;
             enq_sub[1]  = !first_sub;
         end else if (uncached_enqueue) begin
-            enq_count   = 2'd1;
-            enq_kind[0] = b_write ? Q_UNCACHED_WRITE : Q_UNCACHED_READ;
-            enq_addr[0] = b_addr;
-            enq_data[0] = b_data[31:0];
-            enq_be[0]   = b_be[3:0];
-            enq_io[0]   = b_io;
-            enq_rec[0]  = b_record;
-            enq_unc[0]  = 1'b1;
+            enq_count     = 2'd1;
+            enq_kind[0]   = b_write ? Q_UNCACHED_WRITE : Q_UNCACHED_READ;
+            enq_addr[0]   = b_addr;
+            enq_data[0]   = b_data[31:0];
+            enq_be[0]     = b_be[3:0];
+            enq_io[0]     = b_io;
+            enq_rec[0]    = b_record;
+            enq_unc[0]    = 1'b1;
+            enq_bypass[0] = b_bypass;
         end else if (coal_fallback_go) begin
             if (!coal_sub0_full && !coal_sub1_full) begin
                 enq_count   = 2'd2;
@@ -808,8 +934,8 @@ module l1_dcache
     // Outbound queue presentation to EBL.
     assign outbound_empty  = (q_count == 5'd0) && !evict_reading;
     assign store_pipe_busy = b_valid && b_write;
-    assign dcu_store_valid = b_valid && b_write && !b_io;
-    assign dcu_store_set   = b_addr[31:4];
+    assign dcu_store_valid = (b_valid && b_write && !b_io) || st_fast_hit;
+    assign dcu_store_set   = st_fast_hit ? st_req_addr[31:4] : b_addr[31:4];
     assign debug_state    = {q_count != 5'd0, evict_reading, any_array_dirty, any_fb_active};
     // Non-pipelined outbound control: track in-flight and queued uncached operations.
     // Under L2, allowing a second uncached op into the outbound queue behind an in-flight
@@ -855,8 +981,9 @@ module l1_dcache
     assign mem_wline = issue_wline;
     assign mem_be    = (q_kind[q_issue] == Q_FILL || q_kind[q_issue] == Q_WB) ? 4'hf : issue_be;
     assign mem_write = (q_kind[q_issue] == Q_WB || q_kind[q_issue] == Q_UNCACHED_WRITE);
-    assign mem_line  = (q_kind[q_issue] == Q_FILL || q_kind[q_issue] == Q_WB);
-    assign mem_io    = q_io[q_issue];
+    assign mem_line   = (q_kind[q_issue] == Q_FILL || q_kind[q_issue] == Q_WB);
+    assign mem_io     = q_io[q_issue];
+    assign mem_bypass = q_bypass[q_issue];
 
     // Registered response stage: 0-cycle Stage-43 bypass when idle, else R_READY drain.
     // Track per-record R_READY bits (`record_ready_q`) and their OR (`ready_found_q`)
@@ -886,8 +1013,9 @@ module l1_dcache
                          !invalidate_all && !(invalidate_valid && inv_set == vipt_probe_set) &&
                          !(clean_req_valid && clean_req_inv && clean_set == vipt_probe_set) &&
                          !(do_install && do_install_set == vipt_probe_set) &&
-                         !(store_line_write && set_of(b_addr) == vipt_probe_set);
+                         !(store_line_write && set_of(b_addr) == vipt_probe_set && (b_addr[3] == vipt_probe_bank));
     wire vipt_set_ok   = L1D_VIPT_FAST_HIT_EN && vipt_read_valid_q && (vipt_read_set_q == set_of(req_addr)) &&
+                         (vipt_read_other_clean_q || (vipt_read_bank_q == req_addr[3])) &&
                          !b_valid && !ready_found && out_slot_free && !replay_go && !do_install &&
                          !invalidate_all && !(invalidate_valid && line_of(invalidate_addr) == line_of(req_addr)) &&
                          !(clean_req_valid && clean_req_inv && line_of(clean_req_addr) == line_of(req_addr));
@@ -945,21 +1073,43 @@ module l1_dcache
     // encoder and 16-way `record_id`/`record_lb_idx` mux so `hit_wake_idx` comes
     // directly from registered `b_lb_idx`, preserving 3-cycle load-to-use on all hits).
     logic b_tag_hit_raw, vipt_wake_tag_hit;
+    logic [31:0] vipt_wake_dword;
+    // Stage 42 -> 43: guard LUTRAM wake-tag mirror against same-set prior-cycle install
+    // so early wakeup compares 0.15 ns LUTRAM tags instead of 0.84 ns RAMB18E2 Tco.
+    always_ff @(posedge clk) begin : wake_tag_dirty_ff
+        if (!reset_n || invalidate_all)
+            wake_tag_dirty_q <= 1'b0;
+        else
+            wake_tag_dirty_q <= L1D_VIPT_FAST_HIT_EN && L1D_TAG_BRAM && do_install && (do_install_set == read_set);
+    end
+    // Stage 42/43 -> 31H/32: tag compare for early wakeup + aligned 32-bit VIPT
+    // fast-hit bypass keyed purely from registered `vipt_wake_addr` + LUTRAM `wake_tag_rd`.
     always_comb begin : wake_tag_compare
         b_tag_hit_raw     = 1'b0;
         vipt_wake_tag_hit = 1'b0;
+        vipt_wake_dword   = 32'd0;
         for (int w = 0; w < WAYS; w++) begin
-            if (b_ways[w] && (way_tag[w] == tag_of(b_addr))) b_tag_hit_raw = 1'b1;
-            if (L1D_VIPT_FAST_HIT_EN && vipt_read_ways_q[w] && (way_tag[w] == tag_of(vipt_wake_addr))) vipt_wake_tag_hit = 1'b1;
+            if (!wake_tag_dirty_q && b_ways[w] && (wake_tag_rd[w] == tag_of(b_addr))) b_tag_hit_raw = 1'b1;
+            if (!wake_tag_dirty_q && L1D_VIPT_FAST_HIT_EN && vipt_read_ways_q[w] && (wake_tag_rd[w] == tag_of(vipt_wake_addr))) begin
+                vipt_wake_tag_hit = 1'b1;
+                vipt_wake_dword   = way_data[w][vipt_wake_addr[4:2]*32 +: 32];
+            end
         end
     end
+    assign vipt_fast_data32_out = vipt_wake_dword;
     wire dcu_wake_stage43 = cpu_reset_n && out_slot_free && !ready_found &&
                             b_load && b_tag_hit_raw && !b_id[31];
     wire dcu_wake_vipt    = L1D_VIPT_FAST_HIT_EN && cpu_reset_n && out_slot_free && !ready_found && !b_valid &&
                             vipt_wake_hint && vipt_read_valid_q &&
+                            (vipt_read_other_clean_q || (vipt_read_bank_q == vipt_wake_addr[3])) &&
                             l2_cacheable(vipt_wake_addr, CACHEABLE_LIMIT) &&
                             (vipt_read_set_q == set_of(vipt_wake_addr)) &&
                             vipt_wake_tag_hit;
+    // Stage 42 -> 32: decouple speculative load bypass validation from late `d_req.valid`/`accept`
+    // by evaluating purely off registered `vipt_wake_addr` + local L1D coherence guards.
+    assign vipt_fast_hit_out = dcu_wake_vipt && !do_install && !replay_go && !invalidate_all &&
+                               !(invalidate_valid && line_of(invalidate_addr) == line_of(vipt_wake_addr)) &&
+                               !(clean_req_valid && clean_req_inv && line_of(clean_req_addr) == line_of(vipt_wake_addr));
     // `dcu_wake_stage43` requires `b_load` (`b_valid == 1`) while `dcu_wake_vipt`
     // requires `!b_valid`, so `hit_wake_vipt` and `hit_wake_id` depend purely on
     // registered `b_valid`/`b_id`/`vipt_wake_id` (off the L1D tag-compare cone).
@@ -975,6 +1125,15 @@ module l1_dcache
             assert (hit_wake_vipt == (!dcu_wake_stage43 && dcu_wake_vipt) &&
                     hit_wake_id == (dcu_wake_stage43 ? b_id : vipt_wake_id))
                 else $fatal(1, "l1_dcache registered hit_wake mux diverged from wake select");
+        end
+        if (reset_n && cpu_reset_n && L1D_VIPT_FAST_HIT_EN && vipt_fast_hit &&
+            (req_addr[31:3] == vipt_wake_addr[31:3])) begin
+            assert (vipt_fast_data32_out == (vipt_wake_addr[2] ? vipt_fast_data[63:32] : vipt_fast_data[31:0]))
+                else $fatal(1, "l1_dcache VIPT fast 32-bit bypass diverged from vipt_fast_data");
+        end
+        if (reset_n && cpu_reset_n && st_fast_hit && accept && !req_write && !vipt_fast_hit) begin
+            assert (!(set_of(req_addr) == st_set && req_addr[3] == st_req_addr[3]))
+                else $fatal(1, "l1_dcache st_fast_hit collided with same-set same-bank load read");
         end
     end
 `endif
@@ -1102,6 +1261,10 @@ module l1_dcache
             vd_set = set_of(b_addr);
             vd_dirty_we[store_way]  = 1'b1;
             vd_dirty_val[store_way] = 1'b1;
+        end else if (st_fast_hit) begin
+            vd_set = st_set;
+            vd_dirty_we[st_hit_idx]  = 1'b1;
+            vd_dirty_val[st_hit_idx] = 1'b1;
         end else if (clean_req_valid && clean_req_inv && !b_store && !clean_install_slot) begin
             vd_set = clean_set;
             for (int w = 0; w < WAYS; w++) begin
@@ -1172,6 +1335,10 @@ module l1_dcache
             lru_we   = 1'b1;
             lru_wset = set_of(b_addr);
             lru_wway = store_hit_way;
+        end else if (st_fast_hit) begin
+            lru_we   = 1'b1;
+            lru_wset = st_set;
+            lru_wway = st_hit_idx;
         end else if (vipt_lru_we_q) begin
             lru_we   = 1'b1;
             lru_wset = vipt_lru_set_q;
@@ -1233,10 +1400,11 @@ module l1_dcache
                 q_fb[e]       <= '0;
                 q_sub[e]      <= 1'b0;
                 q_uncached[e] <= 1'b0;
+                q_bypass[e]   <= 1'b0;
             end
             q_head <= '0; q_tail <= '0; q_issue <= '0; q_count <= 5'd0; q_unissued <= 5'd0;
             q_sent <= '0; q_done <= '0;
-            b_valid <= 1'b0; b_write <= 1'b0; b_uncached <= 1'b0;
+            b_valid <= 1'b0; b_write <= 1'b0; b_uncached <= 1'b0; b_bypass <= 1'b0; b_cd <= 1'b0;
             b_io <= 1'b0; b_wide <= 1'b0; b_alloc <= 1'b0;
             b_ways <= '0; b_record <= '0; b_id <= 32'd0;
             b_addr <= 32'd0; b_data <= 64'd0; b_be <= 8'd0;
@@ -1248,7 +1416,8 @@ module l1_dcache
             install_cand_valid_q <= 1'b0; install_cand_fb_q <= '0; install_cand_set_q <= '0;
             sweep_set_q <= '0;
             resp_valid_q <= 1'b0; resp_id_q <= 32'd0; resp_slot_fast_q <= 4'd0; resp_slot_rep_q <= '0; resp_data_q <= 64'd0;
-            vipt_read_valid_q <= 1'b0; vipt_read_set_q <= '0; vipt_read_ways_q <= '0;
+            vipt_read_valid_q <= 1'b0; vipt_read_bank_q <= 1'b0; vipt_read_other_clean_q <= 1'b0;
+            vipt_read_set_q <= '0; vipt_read_ways_q <= '0;
             cpu_reset_d <= 1'b0;
             ev_hit <= 1'b0; ev_miss <= 1'b0;
             ev_writeback <= 1'b0; ev_alloc_coalesced <= 1'b0;
@@ -1263,7 +1432,7 @@ module l1_dcache
             unissued_next = q_unissued;
             rr_next       = record_ready_q;
             cpu_reset_d <= cpu_reset_n;
-            ev_hit             <= vipt_fast_hit || (b_valid && (load_hit || store_line_write));
+            ev_hit             <= vipt_fast_hit || st_fast_hit || (b_valid && (load_hit || store_line_write));
             ev_miss            <= b_valid && (load_allocate || store_rfo_alloc);
             ev_writeback       <= evict_reading;
             ev_alloc_coalesced <= b_valid && store_fb && coal_store_completes;
@@ -1311,8 +1480,11 @@ module l1_dcache
             // Stage 41 -> Stage 42 VIPT pre-read state.
             vipt_read_valid_q <= vipt_probe_go;
             if (vipt_probe_go) begin
-                vipt_read_set_q  <= vipt_probe_set;
-                vipt_read_ways_q <= valid[vipt_probe_set];
+                vipt_read_set_q         <= vipt_probe_set;
+                vipt_read_bank_q        <= vipt_probe_bank;
+                vipt_read_other_clean_q <= !(store_line_write && set_of(b_addr) == vipt_probe_set) &&
+                                           !(st_fast_hit && st_set == vipt_probe_set);
+                vipt_read_ways_q        <= valid[vipt_probe_set];
             end
 
             // Stage 42 -> Stage 43.
@@ -1335,6 +1507,8 @@ module l1_dcache
                 b_wide     <= record_wide[retry_record];
                 b_alloc    <= record_alloc[retry_record];
                 b_uncached <= 1'b0;
+                b_bypass   <= 1'b0;
+                b_cd       <= cr0_cd;
                 b_io       <= 1'b0;
             end else begin
                 if (req_ready) begin
@@ -1355,23 +1529,23 @@ module l1_dcache
                 b_wide     <= req_wide;
                 b_alloc    <= req_alloc;
                 b_io       <= req_io;
+                b_bypass   <= req_bypass;
+                b_cd       <= cr0_cd;
                 b_uncached <= req_bypass || req_io || !l2_cacheable(req_addr, CACHEABLE_LIMIT);
                 if (accept && !vipt_fast_hit) begin
                     record[free_record] <= R_PIPE;
                     rr_next[free_record] = 1'b0;
-                end else if (vipt_fast_hit) begin
-`ifndef Z86_HARDWARE
-                    hits <= hits + 32'd1;
-`endif
                 end
             end
+`ifndef Z86_HARDWARE
+            if (vipt_fast_hit || st_fast_hit || (b_valid && (load_hit || store_line_write)))
+                hits <= hits + 32'(vipt_fast_hit) + 32'(st_fast_hit) +
+                        32'(b_valid && (load_hit || store_line_write));
+`endif
 
             // Stage 43 decisions.
             if (b_valid) begin
                 if (load_hit) begin
-`ifndef Z86_HARDWARE
-                    hits <= hits + 32'd1;
-`endif
                     if (bypass_to_resp) begin
                         record[b_record] <= R_FREE;
                         rr_next[b_record] = 1'b0;
@@ -1417,7 +1591,7 @@ module l1_dcache
                     record[b_record] <= bypass_to_resp ? R_FREE : R_READY;
                     rr_next[b_record] = !bypass_to_resp;
                 end
-                if (!b_write && b_uncached) begin
+                if (!b_write && (b_uncached || b_cd_load_miss)) begin
                     record[b_record] <= R_OUT;
                     rr_next[b_record] = 1'b0;
                 end
@@ -1426,11 +1600,9 @@ module l1_dcache
                     rr_next[b_record] = 1'b0;
                 end
 
-`ifndef Z86_HARDWARE
                 if (store_line_write) begin
-                    hits <= hits + 32'd1;
+                    // hits counted centrally above across vipt_fast_hit, st_fast_hit, load_hit, store_line_write.
                 end
-`endif
                 if (store_coal_start) begin
                     fb[fb_free_index]          <= FB_COAL;
                     fb_line[fb_free_index]     <= line_of(b_addr);
@@ -1493,6 +1665,7 @@ module l1_dcache
                 q_fb[s0]       <= enq_fb[0];
                 q_sub[s0]      <= enq_sub[0];
                 q_uncached[s0] <= enq_unc[0];
+                q_bypass[s0]   <= enq_bypass[0];
                 q_sent[s0]     <= 1'b0;
                 q_done[s0]     <= 1'b0;
             end
@@ -1503,6 +1676,7 @@ module l1_dcache
                 q_fb[s1]       <= enq_fb[1];
                 q_sub[s1]      <= enq_sub[1];
                 q_uncached[s1] <= enq_unc[1];
+                q_bypass[s1]   <= enq_bypass[1];
                 q_sent[s1]     <= 1'b0;
                 q_done[s1]     <= 1'b0;
             end

@@ -44,23 +44,13 @@ module core
     input  icache_fetch_resp_t i_resp,
     output logic               i_resp_ready,
 
-    // Data requests and responses.
+    // Data requests, responses, and VIPT/fast-store sideband.
     output dcu_req_t           d_req,
     input  logic               d_ready,
-    output logic               d_vipt_probe_valid,
-    output logic [6:0]         d_vipt_probe_set,
-    output logic [3:0]         d_req_lb_idx,
-    output logic               d_vipt_wake_hint,
-    output logic [31:0]        d_vipt_wake_addr,
-    output logic [31:0]        d_vipt_wake_id,
-    input  logic               d_hit_wake_valid = 1'b0,
-    input  logic               d_hit_wake_vipt  = 1'b0,
-    input  logic [31:0]        d_hit_wake_id    = 32'd0,
-    input  logic [3:0]         d_hit_wake_idx   = 4'd0,
+    output dcu_sideband_req_t  d_side_req,
+    input  dcu_sideband_resp_t d_side_resp,
     input  dcu_resp_t          d_resp,
     output logic               d_resp_ready,
-    input  logic [3:0]         d_resp_slot_fast,
-    input  logic [3:0][3:0]    d_resp_slot_rep = '0,
 
     // Committed architectural state and terminal events.
     output logic [31:0] committed_ip,
@@ -129,6 +119,9 @@ module core
     input  smc_resp_t             smc_resp = '0,
     output sb_sab_t               sb_sab,
     input  logic                  i_snoop_busy = 1'b0,
+    output logic                  cache_maint_valid,
+    output logic                  cache_maint_wb,
+    input  logic                  cache_maint_busy = 1'b0,
     output logic                  smc_flush_recent,
     output logic                  ferr_n,
 
@@ -147,7 +140,8 @@ module core
     logic window_waiting_marks;
     logic stream_clear, decode_stream_active;
     logic decode_prefetch_valid, decode_hold_sequential;
-    logic [31:0] decode_prefetch_pc, decode_hold_target;
+    logic [31:0] decode_prefetch_pc, decode_hold_target, decode_hold_call_ret_pc;
+    logic [1:0]  decode_hold_target_kind;
     logic [RENAME_LANES-1:0] decode_valid, decode_raw_valid, decode_consume, decode_first, decode_last;
     uop_t decode_ops[RENAME_LANES];
     rat_predec_t decode_rat_predec[RENAME_LANES];
@@ -159,12 +153,13 @@ module core
     logic frontend_retain_blocks;
     logic [31:0] frontend_redirect_pc, frontend_restart_pc;
     logic backend_frontend_redirect, decode_prediction_redirect, backend_retain_fetch;
+    logic perf_bac_clear, perf_btb_miss;
     logic decode_prediction_request;
     logic ifu_backend_redirect, frontend_redirect_hold;
     logic [31:0] ifu_backend_redirect_pc;
     logic [1:0] smc_state;
     logic smc_block_pair, smc_senior_wait, smc_senior_hit;
-    logic smc_flush, smc_busy, smc_stop_fetch;
+    logic smc_flush, smc_busy, smc_stop_fetch, smc_isb_hit;
     logic [31:0] decode_prediction_pc;
     logic branch_primary_valid, branch_secondary_valid, early_loop_taken;
     logic bac_busy, bac_address_valid, bac_address_secondary, bac_result_valid, bac_result_present, bac_result_secondary;
@@ -206,7 +201,7 @@ module core
     localparam int RP_STA_WB = RP_STA_ADDRESS + 1;
     localparam int RP_STD_WB = RP_STA_WB + 1;
     localparam int RP_RS = RP_STD_WB + 1;
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
     localparam int RP_WRITEBACK_EXTRA = RP_RS;
 `else
     localparam int RP_WRITEBACK_EXTRA = RP_RS + NS;
@@ -257,19 +252,26 @@ module core
     macro_descriptor_t macro_reservation[RENAME_LANES];
     logic [COMPLETE_LANES-1:0] macro_observation_valid;
     logic serial_active, flags_state_busy;
-    uop_tag_t flags_state_tag;
+    uop_tag_t serial_start_tag, flags_state_tag;
     z86_pkg::uop_tag_t next_tag;
     logic retirement_redirect, retirement_serial_release, retirement_muldiv_release;
     logic retirement_flags_state_release;
     logic streaming_active, micro_result_ready, micro_result_drained;
     uop_tag_t rob_oldest_tag, retirement_release_macro, retirement_publish_end_tag;
-    logic [3:0] commit_store_id_next, commit_store_id_out;
+    logic [3:0] commit_store_id_next, commit_store_id_out, tail_store_id_next, tail_store_id_out;
     logic sb_spill_request, mob_restart_drained;
     uop_tag_t sb_spill_macro;
     z86_pkg::uop_tag_t retirement_release_tag;
     logic [31:0] retirement_redirect_pc;
     logic recovery_active, recovery_accept;
     z86_pkg::uop_tag_t recovery_cutoff;
+    // US5729728 speculative microbranch JEClear/ROClear signals.
+    logic micro_br_mispred, micro_redirect_valid, micro_rec_active, micro_clear;
+    uop_tag_t micro_br_tag, micro_rec_cutoff;
+    logic [15:0] micro_br_target, micro_redirect_row;
+    logic idq_empty, rs_has_spec_microbr;
+    wire  eff_recovery_active = recovery_active || micro_rec_active;
+    wire uop_tag_t eff_recovery_cutoff = recovery_active ? recovery_cutoff : micro_rec_cutoff;
     logic [31:0] macro_dispatch_nextip, macro_dispatch_predicted, macro_dispatch_branch_target;
     logic branch_bit_dispatch_valid;
     logic [31:0] branch_bit_dispatch_nlip;
@@ -347,6 +349,12 @@ module core
     execution_payload_t execution_payload[DISPATCH_PORTS];
     execution_payload_t execution_input[DISPATCH_PORTS];
     logic [DISPATCH_PORTS-1:0] execution_valid, execution_consume, execution_kill;
+    localparam int CORE_BR_PORT = SINGLE_ALU ? PORT_P0 : PORT_P1;
+    wire br_slot_spec_microbr = execution_valid[CORE_BR_PORT] && !execution_kill[CORE_BR_PORT] &&
+        (execution_payload[CORE_BR_PORT].u.kind == U_MICROBRANCH) &&
+        execution_payload[CORE_BR_PORT].u.counted;
+    wire spec_microbr_inflight = br_slot_spec_microbr || micro_br_mispred;
+    wire spec_microbr_pending  = !idq_empty || rs_has_spec_microbr || spec_microbr_inflight || micro_rec_active;
     writeback_t std_status_candidate;
     logic std_status_request;
     memory_execution_t memory_payload, sta_payload;
@@ -354,7 +362,7 @@ module core
     logic sta_valid, sta_payload_valid_raw, sta_mob_consume, sta_ready, sta_drained, sta_fault, rob_sta_fault;
     logic mob_memory_consume, mob_status_request, segment_result_valid, segment_drained;
     writeback_t mob_status_candidate, segment_candidate;
-    logic segment_prepared, segment_owned, segment_idle_owned;
+    logic segment_prepared, segment_owned, segment_idle_owned, segment_busy;
     logic segment_code_changed, segment_discard;
     uop_tag_t segment_prepared_tag, segment_prepared_macro;
     logic [31:0] segment_cs_base, segment_cs_limit, cs_limit;
@@ -366,6 +374,7 @@ module core
     logic debugctl_btf, altdr6_bt_armed, sasz_override_pending, sasz_override_stack32;
     logic hw_db_we, desc_lookup_sel_we, tentative_vm, checkpoint_publish, checkpoint_publish_raw, atomic_store_publish;
     logic sb_commit_range_raw, sb_commit_checkpoint_raw;
+    (* max_fanout = 32 *) logic use_pmh_d;
     logic [15:0] hw_db_conditions;
     uop_tag_t checkpoint_publish_tag, atomic_store_tag;
     logic [1:0] committed_cpl, active_cpl, cpl_write_value;
@@ -411,7 +420,7 @@ module core
     logic [3:0] pmh_mem_be;
     dcu_req_t mob_d_req;
     dcu_resp_t mob_d_resp;
-    logic mob_d_ready, mob_d_vipt_probe_valid, mob_d_resp_ready;
+    logic mob_d_ready, mob_d_vipt_probe_valid, mob_d_st_req_valid, mob_d_resp_ready;
     (* max_fanout = 32 *) logic [1:0] d_hold_owner_q;
 
     // x87 fRAT/RfRAT, Port-0 FP execution, and committed FP state interconnect.
@@ -491,6 +500,8 @@ module core
         .prefetch_pc          (decode_prefetch_pc),
         .hold_sequential      (decode_hold_sequential),
         .hold_target          (decode_hold_target),
+        .hold_target_kind     (decode_hold_target_kind),
+        .hold_call_ret_pc     (decode_hold_call_ret_pc),
         .window_waiting_marks,
         .predictor            (predictor_bus),
         .btb_lookup_next_pc, .btb_lookup_pc, .btb_lookup_result,
@@ -501,7 +512,10 @@ module core
         .fetch_req            (i_req),
         .request_ready        (i_ready),
         .fetch_resp           (i_resp),
-        .response_ready       (i_resp_ready)
+        .response_ready       (i_resp_ready),
+        .smc_probe_valid      (smc_probe.valid),
+        .smc_probe_line       (smc_probe.addr[31:4]),
+        .smc_isb_hit          (smc_isb_hit)
     );
     // US5721855 Fig. 1 BTB 124 / Fig. 6: BTB cache 610 and Branch IP Table 630.
     (* keep_hierarchy = "soft" *) btb_cache #(
@@ -556,8 +570,9 @@ module core
     logic [31:0] event_saved_ip;
     logic [4:0] event_length;
     // Decoder 840 <-> MS 128 transactions (stages 15–16).
-    logic ms_clear, ms_lookup_valid, ms_lookup_ready, ms_entry_valid;
+    logic ms_clear, ms_lookup_valid, ms_lookup_ready, ms_lookup_streaming, ms_entry_valid;
     logic ms_row_valid, ms_row_ready, ms_accept_supported;
+    logic ms_spec_microbr, ms_spec_pred_taken, ms_enter_eom_hold, ms_eom_hold_release;
     logic [1:0] ms_accept_loop_command;
     logic [15:0] ms_stop_target, ms_stop_fallthrough;
     z86_uop_alias_pkg::ms_lookup_t ms_lookup;
@@ -573,6 +588,7 @@ module core
         .reset_n,
         .clear(init_valid || backend_frontend_redirect),
         .stream_clear(init_valid || smc_flush || faulted || frontend_redirect_hold),
+        .micro_redirect_valid,
         .assist_freeze(stream_clear),
         .stop_decode(frontend_stop_decode),
         .event_inject_valid,
@@ -584,10 +600,15 @@ module core
         .ms_lookup_valid,
         .ms_lookup_ready,
         .ms_lookup,
+        .ms_lookup_streaming,
         .ms_entry_valid,
         .ms_row_valid,
         .ms_row_ready,
         .ms_row,
+        .ms_spec_microbr,
+        .ms_spec_pred_taken,
+        .ms_enter_eom_hold,
+        .ms_eom_hold_release,
         .ms_accept_supported,
         .ms_accept_loop_command,
         .ms_stop_target,
@@ -604,9 +625,12 @@ module core
         .prefetch_pc(decode_prefetch_pc),
         .hold_sequential(decode_hold_sequential),
         .hold_target(decode_hold_target),
+        .hold_target_kind(decode_hold_target_kind),
+        .hold_call_ret_pc(decode_hold_call_ret_pc),
         .queue_clear(init_valid || backend_stream_clear || frontend_redirect_hold),
         .recovery_active,
         .stream_active(decode_stream_active),
+        .idq_empty,
         .cs_base,
         .cs_limit,
         .code32(code32_id),
@@ -686,7 +710,9 @@ module core
         .ret_fast_pc,
         .fetch_redirect_request   (decode_prediction_request),
         .fetch_redirect_valid     (decode_prediction_redirect),
-        .fetch_redirect_pc        (decode_prediction_pc)
+        .fetch_redirect_pc        (decode_prediction_pc),
+        .perf_bac_clear           (perf_bac_clear),
+        .perf_btb_miss            (perf_btb_miss)
     );
 
     // BTB target adoption follows stage-15 acceptance. BAC correction follows
@@ -710,8 +736,9 @@ module core
     // Younger macros should keep filling the ID output queue until the serial
     // instruction retires, then issue. Far/event still stop fetch via registered
     // `event_ifu_redirect_q` / `retirement_ifu_redirect_q` (severing Stage-93 ROB -> IFU).
+    wire cache_maint_busy_eff = cache_maint_valid || cache_maint_busy;
     assign frontend_stop_fetch = halted || faulted || event_busy ||
-        smc_stop_fetch ||
+        smc_stop_fetch || cache_maint_busy_eff ||
         control_protocol.task_committed || control_protocol.post_e7_committed ||
         frontend_redirect_hold;
     assign frontend_stop_decode = frontend_stop_fetch;
@@ -738,12 +765,13 @@ module core
     wire backend_restart_drained = (mob_drained || (streaming_active && mob_restart_drained)) &&
         md_drained && !status_held_valid && !sta_std_held_valid && !(|wb_valid) && !(|wb_grants) &&
         !sta_status_request && !std_status_request &&
-        !branch_redirect && issue_drained && !retirement_pending &&
+        !branch_redirect && !micro_br_mispred && !micro_rec_active && issue_drained && !retirement_pending &&
         !retirement_data_pending && !(|source_pending) && address_drained &&
         sta_drained &&
         (segment_drained || (streaming_active && segment_idle_owned)) &&
         micro_result_drained;
-    wire backend_restart_cancel = rat_clear || branch_redirect || sta_std_held_valid ||
+    wire backend_restart_cancel = rat_clear || branch_redirect || micro_br_mispred || micro_rec_active ||
+        sta_std_held_valid ||
         (|wb_valid) || (|wb_grants) || !(mob_drained || (streaming_active && mob_restart_drained));
     // Stage 21 resolves RAT names and atomically allocates ROB/RS/MOB rows.
     (* keep_hierarchy = "soft" *) allocator #(.ROB_TAG_LIMIT(ROB_TAG_LIMIT)) allocator (
@@ -751,16 +779,21 @@ module core
         .reset_n,
         .init_valid,
         .rat_clear,
+        .micro_clear,
         .single_step,
         .halted,
         .faulted,
         .recovery_active,
         .recovery_accept,
         .recovery_cutoff,
+        .micro_rec_active,
+        .micro_rec_cutoff,
         .retirement_redirect(retirement_redirect || frontend_redirect_hold),
         .retirement_serial_release,
         .commit_store_id_next,
         .commit_store_id_out,
+        .tail_store_id_next,
+        .tail_store_id_out,
         .retirement_flags_state_release,
         .tag_draining,
         .replay_serialize(replay_serialize_q || control_protocol.task_committed || control_protocol.post_e7_committed),
@@ -805,6 +838,7 @@ module core
         .rename_active_q,
         .streaming_active,
         .serial_active,
+        .serial_start_tag,
         .flags_state_busy,
         .flags_state_tag,
         .next_tag,
@@ -987,11 +1021,15 @@ module core
     );
     logic        load_wake_valid, load_bypass_valid, load_bypass_int_valid;
     uop_tag_t    load_wake_tag, load_bypass_int_tag;
+    logic        load_spec_wake_valid, load_spec_bypass_valid;
+    uop_tag_t    load_spec_wake_tag, load_spec_bypass_tag;
+    logic [31:0] load_spec_bypass_data;
     logic        md_wake_valid;
     uop_tag_t    md_wake_tag;
     writeback_t  load_bypass_payload;
     logic [63:0] load_bypass_int_data;
     logic [5:0]  dispatch_macro_slot_p1, next_dispatch_macro_slot_p1;
+    logic        dispatch_br_valid;
     // RS owns stages 21/22 storage and 31/32 scheduling/dispatch.
     (* keep_hierarchy = "soft" *) rs reservation_station (
         .clk (clk),
@@ -1000,8 +1038,8 @@ module core
         .rat_clear (rat_clear),
         .faulted (faulted),
         .halted (halted),
-        .recovery_active (recovery_active),
-        .recovery_cutoff (recovery_cutoff),
+        .recovery_active (eff_recovery_active),
+        .recovery_cutoff (eff_recovery_cutoff),
         .rs_insert_valid (rs_insert_valid_rs),
         .rs_insert_index (rs_insert_index),
         .rs_insert_entry (rs_insert_entry),
@@ -1026,6 +1064,10 @@ module core
         .early2_payload (load_candidate),
         .eu_bypass0_valid (execution_valid[PORT_P0] && !execution_kill[PORT_P0] &&
                            is_eu_bypass_producer(execution_payload[PORT_P0].u) &&
+                           !(execution_payload[PORT_P0].u.kind == U_DOUBLE_SHIFT &&
+                             (!execution_payload[PORT_P0].count_packet.valid ||
+                              (!execution_payload[PORT_P0].u.flags_local &&
+                               execution_payload[PORT_P0].count_packet.size != execution_payload[PORT_P0].u.size))) &&
                            ((execution_payload[PORT_P0].flags_valid & execution_payload[PORT_P0].u.required_flags) ==
                             execution_payload[PORT_P0].u.required_flags)),
         .eu_bypass0_payload (integer_bypass_candidate),
@@ -1047,8 +1089,22 @@ module core
         .md_wake_tag         (md_wake_tag),
         .eu_bypass3_valid    (md_resp && md_candidate.fault == 8'd0),
         .eu_bypass3_payload  (md_candidate),
+        .load_spec_wake_valid(load_spec_wake_valid && !use_pmh_d),
+        .load_spec_wake_tag  (load_spec_wake_tag),
+        .eu_bypass4_valid    (load_spec_bypass_valid && !use_pmh_d),
+        .eu_bypass4_tag      (load_spec_bypass_tag),
+        .eu_bypass4_data     (load_spec_bypass_data),
         .flags_state_busy (flags_state_busy),
         .flags_state_tag (flags_state_tag),
+        .pe_mode (active_cr0[0]),
+        .serial_active (serial_active),
+        .serial_start_tag (serial_start_tag),
+        .wb_p0_valid (wb_grants[WB_INTEGER]),
+        .wb_p0_tag (integer_candidate.tag),
+        .seg_busy (segment_busy),
+        .spec_microbr_inflight (spec_microbr_inflight),
+        .cache_maint_busy      (cache_maint_busy_eff),
+        .has_spec_microbr (rs_has_spec_microbr),
         .rob_oldest_tag (rob_oldest_tag),
         .md_ready (md_ready),
         .md_reserved (1'b0),
@@ -1059,6 +1115,7 @@ module core
         .dispatch_tag (dispatch_tag),
         .dispatch_macro_slot_p1 (dispatch_macro_slot_p1),
         .next_dispatch_macro_slot_p1 (next_dispatch_macro_slot_p1),
+        .dispatch_br_valid (dispatch_br_valid),
         .dispatch_macro (dispatch_macro),
         .dispatch_live (dispatch_live),
         .macro_dispatch_nextip (macro_dispatch_nextip),
@@ -1097,11 +1154,14 @@ module core
 
     logic [5:0] pmc_inc0, pmc_inc1;
     logic [31:0] perfevtsel0, perfevtsel1;
+    logic        mtrr_wr_valid;
+    logic [8:0]  mtrr_wr_index;
+    logic [31:0] mtrr_wr_data;
     // Execution cluster: integer execution unit (US5721855 Fig. 1 IEU 144).
     (* keep_hierarchy = "soft" *) ieu #(
         .ENABLE_LEGACY_619 (z86_microcode_image_pkg::ENABLE_LEGACY_619)
     ) ieu (
-        .clk, .reset_n, .init_valid, .init_vm(init_flags[17]), .rat_clear,
+        .clk, .reset_n, .init_valid, .init_vm(init_flags[17]), .rat_clear, .micro_clear,
         .segment_discard(segment_discard && !assist_request),
         .execution_payload, .execution_valid, .execution_kill,
         .branch_nextip_q, .branch_nlip_q, .branch_prediction_q, .branch_static_target_q,
@@ -1121,7 +1181,7 @@ module core
         .md_execute_ready, .md_req, .md_ready, .fp_div_ready, .p0_async_accept,
         .md_resp, .md_rtag, .md_drained, .md_wake_valid, .md_wake_tag,
         .recovery_accept, .branch_resolved, .branch_tag, .branch_redirect, .redirect_tag, .redirect_last_tag,
-        .redirect_target, .predictor(ieu_predictor),
+        .redirect_target, .micro_br_mispred, .micro_br_tag, .micro_br_target, .predictor(ieu_predictor),
         .rsb_restore, .rsb_restore_used, .ghr_restore_val, .iret_begin,
         .retirement_serial_release, .desc_lookup_sel, .sasz_sync_consume(sync_sasz_pulse),
         .hw_db_we, .hw_db_conditions,
@@ -1130,6 +1190,8 @@ module core
         .dr0_out(dr0), .dr1_out(dr1), .dr2_out(dr2), .dr3_out(dr3), .dr6_out(dr6_unused), .dr7_out(dr7),
         .debugctl_btf, .altdr6_bt_armed, .sasz_override_pending, .sasz_override_stack32,
         .itlb_inv_valid, .itlb_inv_cmd,
+        .cache_maint_valid, .cache_maint_wb,
+        .mtrr_wr_valid, .mtrr_wr_index, .mtrr_wr_data,
         .live_reg37, .tentative_vm,
         .fp_fcw, .fp_fsw, .fp_ftw, .fp_arch_occ(fp_ret_occ), .fp_fop, .fp_fdp_linear, .fp_cfg_130, .fp_dp_invalid,
         .fp_fcw_we, .fp_fcw_wdata, .fp_1a3_we, .fp_1a3_wdata,
@@ -1146,17 +1208,29 @@ module core
         .lookup_valid        (ms_lookup_valid),
         .lookup_ready        (ms_lookup_ready),
         .lookup              (ms_lookup),
+        .lookup_streaming    (ms_lookup_streaming),
         .entry_valid         (ms_entry_valid),
         .row_valid           (ms_row_valid),
         .row_ready           (ms_row_ready),
         .row                 (ms_row),
+        .row_spec_microbr    (ms_spec_microbr),
+        .row_spec_pred_taken (ms_spec_pred_taken),
+        .row_enter_eom_hold  (ms_enter_eom_hold),
+        .eom_hold_release    (ms_eom_hold_release),
         .accept_supported    (ms_accept_supported),
         .accept_loop_command (ms_accept_loop_command),
         .stop_target         (ms_stop_target),
         .stop_fallthrough    (ms_stop_fallthrough),
+        .micro_redirect_valid,
+        .micro_redirect_row,
+        .spec_microbr_pending,
         .resolution_clear    (init_valid || rat_clear),
-        .squash_valid        (recovery_active), .squash_cutoff(recovery_cutoff),
-        .result_valid        (wb_grants[SINGLE_ALU ? WB_INTEGER : WB_INTEGER1] && has_ms_feedback(execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.kind, execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.op)),
+        .squash_valid        (eff_recovery_active), .squash_cutoff(eff_recovery_cutoff),
+        .result_valid        (wb_grants[SINGLE_ALU ? WB_INTEGER : WB_INTEGER1] &&
+                              has_ms_feedback(execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.kind,
+                                              execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.op) &&
+                              !(execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.kind == U_MICROBRANCH &&
+                                execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.counted)),
         .result_is_loop      (execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.kind == U_SYSTEM && execution_payload[SINGLE_ALU ? PORT_P0 : PORT_P1].u.op == SYSTEM_MS_COUNT),
         .result_wait_retire  (1'b0),
         .retire_valid        (ms_checkpoint),
@@ -1195,7 +1269,7 @@ module core
     ) agu (
         .clk, .reset_n, .init_valid, .init_seg, .rat_clear, .faulted, .halted,
         .tag_restart (rob_restart),
-        .recovery_active, .recovery_cutoff,
+        .recovery_active(eff_recovery_active), .recovery_cutoff(eff_recovery_cutoff),
         .execution_capture, .execution_input, .address_ready, .sta_ready,
         .df(rrf_flags[10]),
         .pe_mode(active_cr0[0]),
@@ -1218,7 +1292,7 @@ module core
         .retirement_release_macro,
         .segment_result_valid, .segment_candidate, .segment_fault_error,
         .segment_prepared, .segment_owned,
-        .segment_idle_owned, .segment_prepared_tag,
+        .segment_idle_owned, .segment_busy, .segment_prepared_tag,
         .segment_prepared_macro, .segment_code_changed, .segment_cs_base, .segment_cs_limit,
         .desc_lookup_sel_out(desc_lookup_sel),
         .fp_fcs, .fp_fds, .fp_data_base, .seg_fcs_we, .seg_fds_we, .seg_fp_dbase_we, .seg_fp_sel_data, .seg_fp_dbase_data,
@@ -1245,6 +1319,10 @@ module core
             else $fatal(1, "early1_valid asserted on faulting P1 integer uop");
         if (reset_n && !init_valid && execution_valid[PORT_P0] && !execution_kill[PORT_P0] &&
             is_eu_bypass_producer(execution_payload[PORT_P0].u) &&
+            !(execution_payload[PORT_P0].u.kind == U_DOUBLE_SHIFT &&
+              (!execution_payload[PORT_P0].count_packet.valid ||
+               (!execution_payload[PORT_P0].u.flags_local &&
+                execution_payload[PORT_P0].count_packet.size != execution_payload[PORT_P0].u.size))) &&
             ((execution_payload[PORT_P0].flags_valid & execution_payload[PORT_P0].u.required_flags) ==
              execution_payload[PORT_P0].u.required_flags)) begin
             assert (integer_candidate.fault == 8'd0)
@@ -1278,10 +1356,13 @@ module core
         .reset_n,
         .init_valid,
         .rat_clear,
+        .micro_clear,
+        .micro_cutoff       (micro_rec_cutoff),
         .rob_restart,
         .a20_enable,
         .protect_uma,
         .paging_enable      (paging_enable),
+        .cr0_cd             (active_cr0[30]),
         .cr0_wp             (active_cr0[16]),
         .cr4_pge            (cr4_val[7]),
         .device_mmio_enable,
@@ -1308,6 +1389,8 @@ module core
         .sb_has_senior_out  (sb_has_senior),
         .commit_store_id_next,
         .commit_store_id_out,
+        .tail_store_id_next,
+        .tail_store_id_out,
         .sb_spill_request,
         .sb_spill_macro,
         // 93: EOM publication commits all stores up through the last retiring EOM;
@@ -1330,7 +1413,7 @@ module core
         .memory_live        (rob_query[RP_ADDRESS].valid),
         .memory_execute     (memory_execute && (!is_agu_segment_op(memory_payload.kind, memory_payload.op) || memory_fault)),
         .memory_execute_raw (memory_payload_valid_raw && rob_query[RP_ADDRESS].valid && !faulted && !halted &&
-                             (!recovery_active || memory_payload.tag <= recovery_cutoff)),
+                             (!eff_recovery_active || memory_payload.tag <= eff_recovery_cutoff)),
         .memory_fault,
         .memory_payload,
         .memory_fault_error,
@@ -1379,6 +1462,11 @@ module core
         .load_bypass_int_valid,
         .load_bypass_int_tag,
         .load_bypass_int_data,
+        .load_spec_wake_valid,
+        .load_spec_wake_tag,
+        .load_spec_bypass_valid,
+        .load_spec_bypass_tag,
+        .load_spec_bypass_data,
         .status_candidate   (mob_status_candidate),
         .io_candidate,
         .load_grant         (wb_grants[WB_LOAD]),
@@ -1391,23 +1479,42 @@ module core
         .d_req              (mob_d_req),
         .d_ready            (mob_d_ready),
         .d_vipt_probe_valid (mob_d_vipt_probe_valid),
-        .d_vipt_probe_set,
-        .d_req_lb_idx,
-        .d_vipt_wake_hint,
-        .d_vipt_wake_addr,
-        .d_vipt_wake_id,
-        .d_hit_wake_valid,
-        .d_hit_wake_vipt,
-        .d_hit_wake_id,
-        .d_hit_wake_idx,
+        .d_vipt_probe_set   (d_side_req.vipt_probe_set),
+        .d_vipt_probe_bank  (d_side_req.vipt_probe_bank),
+        .d_req_lb_idx       (d_side_req.req_lb_idx),
+        .d_vipt_wake_hint   (d_side_req.vipt_wake_hint),
+        .d_vipt_wake_addr   (d_side_req.vipt_wake_addr),
+        .d_vipt_wake_id     (d_side_req.vipt_wake_id),
+        .d_st_req_valid     (mob_d_st_req_valid),
+        .d_st_req_ready     (d_side_resp.st_req_ready && !use_pmh_d),
+        .d_st_req_addr      (d_side_req.st_req_addr),
+        .d_st_req_data      (d_side_req.st_req_data),
+        .d_st_req_be        (d_side_req.st_req_be),
+        .d_st_req_wide      (d_side_req.st_req_wide),
+        .d_st_req_rev_dword (d_side_req.st_req_rev_dword),
+        .d_held_valid       (d_side_req.held_valid),
+        .d_held_write       (d_side_req.held_write),
+        .d_held_addr        (d_side_req.held_addr),
+        .d_hit_wake_valid   (d_side_resp.hit_wake_valid),
+        .d_hit_wake_vipt    (d_side_resp.hit_wake_vipt),
+        .d_hit_wake_id      (d_side_resp.hit_wake_id),
+        .d_hit_wake_idx     (d_side_resp.hit_wake_idx),
+        .d_vipt_fast_hit    (d_side_resp.vipt_fast_hit && !use_pmh_d),
+        .d_vipt_fast_data32 (d_side_resp.vipt_fast_data32),
         .d_resp             (mob_d_resp),
         .d_resp_ready       (mob_d_resp_ready),
-        .d_resp_slot_fast,
-        .d_resp_slot_rep,
+        .d_resp_slot_fast   (d_side_resp.resp_slot_fast),
+        .d_resp_slot_rep    (d_side_resp.resp_slot_rep),
         .smc_enable,
         .fp_fcw,
         .smc_probe,
-        .smc_resp,
+        .smc_resp           ('{
+            valid:    smc_resp.valid,
+            hit:      smc_resp.hit || smc_isb_hit,
+            idx:      smc_resp.idx,
+            macrotag: smc_resp.macrotag,
+            last:     smc_resp.last
+        }),
         .smc_block_pair,
         .smc_senior_wait,
         .smc_senior_hit,
@@ -1422,12 +1529,15 @@ module core
         .clk             (clk),
         .reset_n         (reset_n && !init_valid),
         .tlb_invalidate  (dtlb_maint_valid || itlb_inv_valid || !paging_enable),
-        .stores_drained  (!sb_has_senior && !mob_d_req.write && writes_drained),
+        .stores_drained  (!sb_has_senior && !(d_side_req.held_valid && d_side_req.held_write) && writes_drained),
         .cr0_wp          (active_cr0[16]),
         .cr3             (cr3_val),
         .cr4_pse         (cr4_val[4]),
         .cr4_pge         (cr4_val[7]),
         .a20_enable      (a20_enable),
+        .mtrr_wr_valid   (mtrr_wr_valid),
+        .mtrr_wr_index   (mtrr_wr_index),
+        .mtrr_wr_data    (mtrr_wr_data),
         .d0_req          (pmh_d0_req),
         .d0_resp         (pmh_d0_resp),
         .d1_req          (pmh_d1_req),
@@ -1450,10 +1560,10 @@ module core
     );
 
     localparam logic [31:0] PMH_DCU_ID = 32'h8000_0000;
-    (* max_fanout = 32 *) logic use_pmh_d;
     logic unused_core_signals;
     assign unused_core_signals = mob_memory_drained;
-    assign d_vipt_probe_valid = mob_d_vipt_probe_valid && !use_pmh_d;
+    assign d_side_req.vipt_probe_valid = mob_d_vipt_probe_valid && !use_pmh_d;
+    assign d_side_req.st_req_valid     = mob_d_st_req_valid && !use_pmh_d;
     // 42: lock the presented DCU requester across backpressure cycles; otherwise prefer PMH walks.
     always_comb begin : select_dcu_requester
         if (d_hold_owner_q == 2'd1)      use_pmh_d = 1'b1;
@@ -1506,11 +1616,11 @@ module core
         !(execution_payload[PORT_P0].u.kind inside {U_MUL, U_DIV, U_FP_PIPE});
     assign integer1_execute = !SINGLE_ALU && execution_valid[PORT_P1] && !execution_kill[PORT_P1];
     assign memory_execute = memory_valid && rob_query[RP_ADDRESS].valid && !faulted && !halted &&
-        (!recovery_active || memory_payload.tag <= recovery_cutoff);
+        (!eff_recovery_active || memory_payload.tag <= eff_recovery_cutoff);
     assign sta_execute = sta_valid && (SHARED_AGU ? rob_query[RP_ADDRESS].valid : rob_query[RP_STA_ADDRESS].valid) && !faulted && !halted &&
-        (!recovery_active || sta_payload.tag <= recovery_cutoff);
+        (!eff_recovery_active || sta_payload.tag <= eff_recovery_cutoff);
     assign std_execute = execution_valid[PORT_P4] && !execution_kill[PORT_P4] && rob_query[RP_STD].valid &&
-        !faulted && !halted && (!recovery_active || execution_payload[PORT_P4].tag <= recovery_cutoff);
+        !faulted && !halted && (!eff_recovery_active || execution_payload[PORT_P4].tag <= eff_recovery_cutoff);
     for (genvar lane = 0; lane < WB_LANES; lane++) begin : completion_lanes
         localparam int QUERY = lane == 0 ? RP_WRITEBACK : RP_WRITEBACK_EXTRA + lane - 1;
         assign wb_owner[lane] = rob_query[QUERY];
@@ -1588,7 +1698,7 @@ module core
     for (genvar port_index = 0; port_index < DISPATCH_PORTS; port_index++) begin : rob_dispatch_queries
         assign rob_query_tag[RP_DISPATCH + port_index] = dispatch_tag[port_index];
     end
-`ifndef SYNTHESIS
+`ifndef Z86_HW_PATH
     for (genvar row = 0; row < NS; row++) begin : rob_rs_queries
         assign rob_query_tag[RP_RS + row] = reservation_station.rs_release_tag[row];
         assign issue_live[row] = rob_query[RP_RS+row].valid;
@@ -1596,7 +1706,7 @@ module core
 `else
     assign issue_live = '1;
 `endif
-`ifndef SYNTHESIS
+`ifndef Z86_HW_PATH
     for (genvar port_index = 0; port_index < DISPATCH_PORTS; port_index++) begin : rob_dispatch_checks
         localparam int EXEC_RP = port_index == PORT_P0 ? RP_INTEGER :
             port_index == PORT_P1 ? RP_INTEGER1 : RP_STD;
@@ -1626,7 +1736,7 @@ module core
             m[RP_STA_ADDRESS]         = 1'b0;
             m[RP_DISPATCH + PORT_P3]  = 1'b0;
         end
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
         // Dispatch-stage macrotags come directly from `dispatch_macro_out` (P2/P3)
         // and `dispatch_macro_slot_p1` (branch port); `rob_query[RP_DISPATCH+*]` is sim-only.
         m[RP_DISPATCH +: DISPATCH_PORTS] = '0;
@@ -1634,13 +1744,182 @@ module core
         return m;
     endfunction
     localparam logic [ROB_READ_PORTS-1:0] ROB_ACTIVE_PORT_MASK = build_rob_port_mask();
-`ifdef SYNTHESIS
-    // Only AGU ports P2 (load/EA) and P3 (STA, when !SHARED_AGU) consume dispatch macrotag in hardware.
+`ifdef Z86_HW_PATH
+    // AGU ports P2 (load/EA), P3 (STA, when !SHARED_AGU), and the JEU branch port
+    // (P0 when SINGLE_ALU, else P1, feeding macro_table.dispatch_tag) consume dispatch
+    // macrotag in hardware; STD (P4) matches SB entries strictly via rolling `store_id[3:0]`.
     localparam logic [DISPATCH_PORTS-1:0] ROB_DISPATCH_MACRO_MASK =
-        (DISPATCH_PORTS'(1) << PORT_P2) | (SHARED_AGU ? '0 : (DISPATCH_PORTS'(1) << PORT_P3));
+        (DISPATCH_PORTS'(1) << (SINGLE_ALU ? PORT_P0 : PORT_P1)) |
+        (DISPATCH_PORTS'(1) << PORT_P2) |
+        (SHARED_AGU ? '0 : (DISPATCH_PORTS'(1) << PORT_P3));
 `else
     localparam logic [DISPATCH_PORTS-1:0] ROB_DISPATCH_MACRO_MASK = '1;
 `endif
+    // Pack/unpack stage-typed ROB boundary structs.
+    rob_alloc_req_t  rob_alloc_req;
+    rob_retire_bus_t rob_retire_bus;
+    rob_debug_in_t   rob_debug_in;
+    rob_debug_out_t  rob_debug_out;
+    rob_smc_in_t     rob_smc_in;
+    rob_smc_out_t    rob_smc_out;
+    rob_fp_in_t      rob_fp_in;
+    rob_fp_out_t     rob_fp_out;
+
+    assign rob_alloc_req.restart       = rob_restart;
+    assign rob_alloc_req.next_tag      = next_tag;
+    assign rob_alloc_req.insert_valid  = rs_insert_valid_rob;
+    assign rob_alloc_req.decode_accept = decode_accept;
+    assign rob_alloc_req.last          = template_last;
+    for (genvar gl = 0; gl < RENAME_LANES; gl++) begin : pack_rob_alloc_req
+        assign rob_alloc_req.emitting_tag[gl]      = emitting_tag[gl];
+        assign rob_alloc_req.macro_tag[gl]         = template_macro_tag[gl];
+        assign rob_alloc_req.metadata[gl]          = rob_install_metadata[gl];
+        assign rob_alloc_req.macro_slot[gl]        = template_macro_slot[gl];
+        assign rob_alloc_req.macro_reservation[gl] = macro_reservation[gl];
+        assign rob_alloc_req.macro_prediction[gl]  = macro_prediction[gl];
+        assign rob_alloc_req.macro_close_count[gl] = macro_close_count[gl];
+    end
+
+    assign rob_release                    = rob_retire_bus.release_valid;
+    assign rob_release_count              = rob_retire_bus.release_count;
+    assign retirement_release_tag         = rob_retire_bus.release_tag;
+    assign retirement_release_macro       = rob_retire_bus.release_macro;
+    assign retirement_publish_end_tag     = rob_retire_bus.publish_end_tag;
+    assign rrf_publish                    = rob_retire_bus.rrf_publish;
+    assign rat_retire                     = rob_retire_bus.rat_retire;
+    assign rat_retire_flags               = rob_retire_bus.rat_retire_flags;
+    assign rat_retire_flags_raw           = rob_retire_bus.rat_retire_flags_raw;
+    assign rrf_write                      = rob_retire_bus.rrf_write;
+    assign retirement_serial_release      = rob_retire_bus.serial_release;
+    assign retirement_flags_state_release = rob_retire_bus.flags_state_release;
+    assign retirement_muldiv_release      = rob_retire_bus.muldiv_release;
+    assign checkpoint_publish             = rob_retire_bus.checkpoint_publish;
+    assign checkpoint_publish_raw         = rob_retire_bus.checkpoint_publish_raw;
+    assign checkpoint_publish_tag         = rob_retire_bus.checkpoint_publish_tag;
+    assign atomic_store_publish           = rob_retire_bus.atomic_store_publish;
+    assign atomic_store_tag               = rob_retire_bus.atomic_store_tag;
+    assign sb_commit_range_raw            = rob_retire_bus.sb_commit_range_raw;
+    assign sb_commit_checkpoint_raw       = rob_retire_bus.sb_commit_checkpoint_raw;
+    assign segment_discard                = rob_retire_bus.segment_discard;
+    for (genvar gr = 0; gr < RETIRE_LANES; gr++) begin : unpack_rob_retire_bus
+        assign rat_retire_tag[gr]  = rob_retire_bus.rat_retire_tag[gr];
+        assign rrf_destination[gr] = rob_retire_bus.rrf_destination[gr];
+    end
+
+    assign rob_debug_in = '{
+        dr0:             dr0,
+        dr1:             dr1,
+        dr2:             dr2,
+        dr3:             dr3,
+        dr7:             dr7,
+        debugctl_btf:    debugctl_btf,
+        altdr6_bt_armed: altdr6_bt_armed,
+        memory_wp_we:    memory_execute && mob_memory_consume && !memory_fault &&
+                         !memory_payload.canceled && mob_status_candidate.fault == 8'd0 &&
+                         !is_agu_segment_op(memory_payload.kind, memory_payload.op),
+        memory_wp_hits:  memory_wp_hits,
+        sta_wp_we:       sta_execute && sta_mob_consume && !sta_fault &&
+                         !sta_payload.canceled && sta_status_fault == 8'd0,
+        sta_wp_hits:     sta_wp_hits,
+        sta_err_we:      sta_execute && sta_mob_consume && !sta_payload.canceled &&
+                         sta_status_fault != 8'd0 && sta_status_fault != FAULT_REPLAY,
+        sta_err_tag:     sta_payload.tag,
+        sta_err_code:    mob_sta_fault_error,
+        sta_err_cr2:     mob_sta_fault_cr2
+    };
+    assign d0_nonspec           = rob_debug_out.d0_nonspec;
+    assign d1_nonspec           = rob_debug_out.d1_nonspec;
+    assign rob_exec_idle        = rob_debug_out.exec_idle;
+    assign rob_any_fault        = rob_debug_out.any_fault;
+    assign rob_oldest_fault_tag = rob_debug_out.oldest_fault_tag;
+    assign hw_db_we             = rob_debug_out.hw_db_we;
+    assign hw_db_conditions     = rob_debug_out.hw_db_conditions;
+    assign hw_cr2_we            = rob_debug_out.hw_cr2_we;
+    assign hw_cr2_data          = rob_debug_out.hw_cr2_data;
+    assign native_event_seed    = rob_debug_out.native_event_seed;
+
+    assign rob_smc_in = '{
+        senior_wait:      smc_senior_wait,
+        senior_hit:       smc_senior_hit,
+        drain_ready:      mob_senior_drained && writes_drained && !i_snoop_busy && !pmh_busy,
+        block_pair:       smc_block_pair,
+        stream_clear:     stream_clear,
+        recovery_release: recovery_release
+    };
+    assign smc_flush               = rob_smc_out.flush;
+    assign smc_busy                = rob_smc_out.busy;
+    assign smc_state               = rob_smc_out.state;
+    assign smc_stop_fetch          = rob_smc_out.stop_fetch;
+    assign frontend_redirect_hold  = rob_smc_out.frontend_redirect_hold;
+    assign replay_serialize_q      = rob_smc_out.replay_serialize_q;
+    assign ifu_backend_redirect    = rob_smc_out.ifu_backend_redirect;
+    assign ifu_backend_redirect_pc = rob_smc_out.ifu_backend_redirect_pc;
+    assign backend_retain_fetch    = rob_smc_out.backend_retain_fetch;
+    assign smc_flush_recent        = rob_smc_out.flush_recent;
+
+    for (genvar gf = 0; gf < 8; gf++) begin : pack_rob_fp_rfrat
+        assign rob_fp_in.rfrat[gf] = fp_rfrat[gf];
+    end
+    for (genvar gr = 0; gr < RETIRE_LANES; gr++) begin : pack_rob_fp_ret_slot
+        assign rob_fp_in.retire_rrf_slot[gr] = fp_retire_rrf_slot[gr];
+        assign rat_retire_fp[gr]             = rob_fp_out.rat_retire_fp[gr];
+        assign rat_retire_fp_dest_phys[gr]   = rob_fp_out.rat_retire_fp_dest_phys[gr];
+        assign rat_retire_fcc_mask[gr]       = rob_fp_out.rat_retire_fcc_mask[gr];
+        assign rat_retire_fsw_top[gr]        = rob_fp_out.rat_retire_fsw_top[gr];
+    end
+    assign rob_fp_in.arch_occ          = fp_ret_occ;
+    assign rob_fp_in.arch_cs_selector  = segments[1];
+    assign rob_fp_in.fcw_we            = fp_fcw_we;
+    assign rob_fp_in.fcw_wdata         = fp_fcw_wdata;
+    assign rob_fp_in.c1ca_we           = fp_1ca_we;
+    assign rob_fp_in.c1ca_wdata        = fp_1ca_wdata;
+    assign rob_fp_in.c1cb_we           = fp_1cb_we;
+    assign rob_fp_in.c1cb_wdata        = fp_1cb_wdata;
+    assign rob_fp_in.c130_we           = fp_130_we;
+    assign rob_fp_in.c130_wdata        = fp_130_wdata;
+    assign rob_fp_in.c134_we           = fp_134_we;
+    assign rob_fp_in.c134_wdata        = fp_134_wdata;
+    assign rob_fp_in.seg_fcs_we        = seg_fcs_we;
+    assign rob_fp_in.seg_fds_we        = seg_fds_we;
+    assign rob_fp_in.seg_fp_dbase_we   = seg_fp_dbase_we;
+    assign rob_fp_in.seg_fp_sel_data   = seg_fp_sel_data;
+    assign rob_fp_in.seg_fp_dbase_data = seg_fp_dbase_data;
+    assign rob_fp_in.dp_ld_we          = fp_dp_ld_we;
+    assign rob_fp_in.dp_ld_tag         = fp_dp_ld_tag;
+    assign rob_fp_in.dp_ld_offset      = fp_dp_ld_offset;
+    assign rob_fp_in.dp_ld_linear      = fp_dp_ld_linear;
+    assign rob_fp_in.dp_ld_sel         = fp_dp_ld_sel;
+    assign rob_fp_in.dp_sta_we         = fp_dp_sta_we;
+    assign rob_fp_in.dp_sta_tag        = fp_dp_sta_tag;
+    assign rob_fp_in.dp_sta_offset     = fp_dp_sta_offset;
+    assign rob_fp_in.dp_sta_linear     = fp_dp_sta_linear;
+    assign rob_fp_in.dp_sta_sel        = fp_dp_sta_sel;
+    assign rat_retire_suppressed    = rob_fp_out.rat_retire_suppressed;
+    assign rat_retire_fp_dest_valid = rob_fp_out.rat_retire_fp_dest_valid;
+    assign fp_publish_out           = rob_fp_out.publish_out;
+    assign fp_discard_out           = rob_fp_out.discard_out;
+    assign fp_fcw                   = rob_fp_out.fcw;
+    assign fp_fsw                   = rob_fp_out.fsw;
+    assign fp_ftw                   = rob_fp_out.ftw;
+    assign fp_fcs                   = rob_fp_out.fcs;
+    assign fp_fds                   = rob_fp_out.fds;
+    assign fp_fop                   = rob_fp_out.fop;
+    assign fp_fip                   = rob_fp_out.fip;
+    assign fp_fdp                   = rob_fp_out.fdp;
+    assign fp_fdp_linear            = rob_fp_out.fdp_linear;
+    assign fp_cfg_130               = rob_fp_out.cfg_130;
+    assign fp_data_base             = rob_fp_out.data_base;
+    assign fp_dp_invalid            = rob_fp_out.dp_invalid;
+    assign ferr_n                   = rob_fp_out.ferr_n;
+    assign arch_fcw                 = rob_fp_out.arch_fcw;
+    assign arch_fsw                 = rob_fp_out.arch_fsw;
+    assign arch_ftw                 = rob_fp_out.arch_ftw;
+    assign arch_fip                 = rob_fp_out.arch_fip;
+    assign arch_fcs                 = rob_fp_out.arch_fcs;
+    assign arch_fop                 = rob_fp_out.arch_fop;
+    assign arch_fdp                 = rob_fp_out.arch_fdp;
+    assign arch_fds                 = rob_fp_out.arch_fds;
+
     (* keep_hierarchy = "soft" *) rob #(
         .ROB_READ_PORTS      (ROB_READ_PORTS),
         .RP_DISPATCH         (RP_DISPATCH),
@@ -1659,18 +1938,7 @@ module core
         .init_cr0,
 
         // RAT/ALLOC-facing 21: accepted allocation, macro context and capacity.
-        .rob_restart,
-        .next_tag,
-        .rs_insert_valid  (rs_insert_valid_rob),
-        .emitting_tag,
-        .template_macro_tag,
-        .rob_install_metadata,
-        .decode_accept,
-        .template_macro_slot,
-        .macro_reservation,
-        .macro_prediction,
-        .macro_close_count,
-        .template_last,
+        .alloc_req (rob_alloc_req),
         .rob_tail,
         .rob_used,
         .rob_bias,
@@ -1686,6 +1954,7 @@ module core
         .dispatch_macro_use_slot (1'b1),
         .dispatch_macro_slot_p1 (dispatch_macro_slot_p1),
         .next_dispatch_macro_slot_p1 (next_dispatch_macro_slot_p1),
+        .dispatch_br_valid (dispatch_br_valid),
         .rob_oldest_macro_tag,
         .rob_oldest_tag,
         .wb_broadcast,
@@ -1721,30 +1990,24 @@ module core
         .macro_observation_pc,
 
         // RAT/MOB-facing 93: accepted retirement prefix and publication.
-        .rob_release,
-        .rob_release_count,
-        .retirement_release_tag,
-        .retirement_release_macro,
-        .retirement_publish_end_tag,
-        .rrf_publish,
-        .rat_retire,
-        .rat_retire_flags,
-        .rat_retire_flags_raw,
-        .rat_retire_tag,
-        .rrf_write,
-        .rrf_destination,
-        .retirement_serial_release,
-        .retirement_flags_state_release,
-        .retirement_muldiv_release,
+        .retire_bus (rob_retire_bus),
 
         // JEU/recovery-facing: speculative cutoff, precise clear and restart.
         .branch_redirect,
         .redirect_tag,
         .redirect_last_tag,
         .redirect_target,
+        .micro_br_mispred,
+        .micro_br_tag,
+        .micro_br_target,
         .recovery_accept,
         .recovery_active,
         .recovery_cutoff,
+        .micro_redirect_valid,
+        .micro_redirect_row,
+        .micro_rec_active,
+        .micro_rec_cutoff,
+        .micro_clear,
         .rat_clear,
         .retirement_redirect,
         .retirement_redirect_pc,
@@ -1761,14 +2024,6 @@ module core
         .code32(code32_rob),
         .native_event_delivery (1'b1),
         .control_protocol,
-        .checkpoint_publish,
-        .checkpoint_publish_raw,
-        .checkpoint_publish_tag,
-        .atomic_store_publish,
-        .atomic_store_tag,
-        .sb_commit_range_raw,
-        .sb_commit_checkpoint_raw,
-        .segment_discard,
         .cr0_write_valid,
         .cr0_write_data,
         .cr0,
@@ -1777,37 +2032,10 @@ module core
         .system_flags_written,
 
         // Debug registers, watchpoints and STA fault error sideband.
-        .dr0,
-        .dr1,
-        .dr2,
-        .dr3,
-        .dr7,
-        .debugctl_btf,
-        .altdr6_bt_armed,
-        .memory_wp_we      (memory_execute && mob_memory_consume && !memory_fault &&
-                            !memory_payload.canceled && mob_status_candidate.fault == 8'd0 &&
-                            !is_agu_segment_op(memory_payload.kind, memory_payload.op)),
-        .memory_wp_tag     (memory_payload.tag),
-        .memory_wp_hits,
-        .sta_wp_we         (sta_execute && sta_mob_consume && !sta_fault &&
-                            !sta_payload.canceled && sta_status_fault == 8'd0),
-        .sta_wp_tag        (sta_payload.tag),
-        .sta_wp_hits,
-        .sta_err_we        (sta_execute && sta_mob_consume && !sta_payload.canceled &&
-                            sta_status_fault != 8'd0 && sta_status_fault != FAULT_REPLAY),
-        .sta_err_tag       (sta_payload.tag),
-        .sta_err_code      (mob_sta_fault_error),
-        .sta_err_cr2       (mob_sta_fault_cr2),
-        .d0_nonspec,
-        .d1_nonspec,
-        .rob_exec_idle,
-        .rob_any_fault,
-        .rob_oldest_fault_tag,
-        .hw_db_we,
-        .hw_db_conditions,
-        .hw_cr2_we,
-        .hw_cr2_data,
-        .native_event_seed_out (native_event_seed),
+        .memory_wp_tag (memory_payload.tag),
+        .sta_wp_tag    (sta_payload.tag),
+        .debug_in      (rob_debug_in),
+        .debug_out     (rob_debug_out),
 
         // MS/event-facing 93: ordered checkpoint, event selection and drain.
         .checkpoint,
@@ -1843,22 +2071,8 @@ module core
         .event_ack_vector,
         .triple_fault_reset,
         .event_delivered,
-        .smc_senior_wait,
-        .smc_senior_hit,
-        .smc_drain_ready      (mob_senior_drained && writes_drained && !i_snoop_busy && !pmh_busy),
-        .smc_block_pair       (smc_block_pair),
-        .stream_clear,
-        .recovery_release,
-        .smc_flush,
-        .smc_busy,
-        .smc_state_out        (smc_state),
-        .smc_stop_fetch,
-        .frontend_redirect_hold,
-        .replay_serialize_q,
-        .ifu_backend_redirect,
-        .ifu_backend_redirect_pc,
-        .backend_retain_fetch,
-        .smc_flush_recent,
+        .smc_in  (rob_smc_in),
+        .smc_out (rob_smc_out),
 
         // Architectural state and retirement trace; private microcode state stays in RRF.
         .committed_ip,
@@ -1888,64 +2102,8 @@ module core
         .prefix1_flags,
 
         // x87 fRAT/RfRAT retirement bridge, CRBUS/segment writes, and committed FP state.
-        .fp_rfrat,
-        .fp_arch_occ        (fp_ret_occ),
-        .fp_retire_rrf_slot,
-        .arch_cs_selector   (segments[1]),
-        .fp_fcw_we,
-        .fp_fcw_wdata,
-        .fp_1ca_we,
-        .fp_1ca_wdata,
-        .fp_1cb_we,
-        .fp_1cb_wdata,
-        .fp_130_we,
-        .fp_130_wdata,
-        .fp_134_we,
-        .fp_134_wdata,
-        .seg_fcs_we,
-        .seg_fds_we,
-        .seg_fp_dbase_we,
-        .seg_fp_sel_data,
-        .seg_fp_dbase_data,
-        .fp_dp_ld_we,
-        .fp_dp_ld_tag,
-        .fp_dp_ld_offset,
-        .fp_dp_ld_linear,
-        .fp_dp_ld_sel,
-        .fp_dp_sta_we,
-        .fp_dp_sta_tag,
-        .fp_dp_sta_offset,
-        .fp_dp_sta_linear,
-        .fp_dp_sta_sel,
-        .rat_retire_fp,
-        .rat_retire_suppressed,
-        .rat_retire_fp_dest_valid,
-        .rat_retire_fp_dest_phys,
-        .rat_retire_fcc_mask,
-        .rat_retire_fsw_top,
-        .fp_publish_out,
-        .fp_discard_out,
-        .fp_fcw,
-        .fp_fsw,
-        .fp_ftw,
-        .fp_fcs,
-        .fp_fds,
-        .fp_fop,
-        .fp_fip,
-        .fp_fdp,
-        .fp_fdp_linear,
-        .fp_cfg_130,
-        .fp_data_base,
-        .fp_dp_invalid,
-        .ferr_n,
-        .arch_fcw,
-        .arch_fsw,
-        .arch_ftw,
-        .arch_fip,
-        .arch_fcs,
-        .arch_fop,
-        .arch_fdp,
-        .arch_fds
+        .fp_in  (rob_fp_in),
+        .fp_out (rob_fp_out)
     );
 
 
@@ -1992,7 +2150,8 @@ module core
         pmu_ev.take_in_window        = early_loop_taken;
         pmu_ev.idq_full              = pmu_id_events[1];
         pmu_ev.branch_decoded        = branch_primary_valid || branch_secondary_valid;
-        pmu_ev.bac_clear             = decode_prediction_redirect;
+        pmu_ev.bac_clear             = perf_bac_clear;
+        pmu_ev.btb_miss              = perf_btb_miss;
         // Rename / Alloc / Execution / MOB hazards.
         pmu_ev.alstall_rob           = perf_rename_stall && (rob_used == 6'(NR));
         pmu_ev.alstall_rs            = perf_rename_stall && !rs_free_valid[0];

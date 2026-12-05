@@ -7,7 +7,8 @@
 module sdp_ram #(
     parameter integer WIDTH = 128,
     parameter integer ADDR_BITS = 15,
-    parameter string  STYLE = "block"
+    parameter string  STYLE = "block",
+    parameter bit     INIT_ZERO = 1'b0
 ) (
     input  logic                 clk,
     input  logic                 write_enable,
@@ -23,18 +24,21 @@ module sdp_ram #(
     generate
         if (STYLE == "ultra") begin : ultra
             (* ram_style = "ultra" *) logic [WIDTH-1:0] storage [0:(1<<ADDR_BITS)-1];
+            initial if (INIT_ZERO) for (int i = 0; i < (1<<ADDR_BITS); i++) storage[i] = '0;
             always_ff @(posedge clk) begin
                 if (write_enable) storage[write_address] <= write_data;
                 if (read_enable) read_q <= storage[read_address];
             end
         end else if (STYLE == "distributed") begin : distributed
             (* ram_style = "distributed" *) logic [WIDTH-1:0] storage [0:(1<<ADDR_BITS)-1];
+            initial if (INIT_ZERO) for (int i = 0; i < (1<<ADDR_BITS); i++) storage[i] = '0;
             always_ff @(posedge clk) begin
                 if (write_enable) storage[write_address] <= write_data;
                 if (read_enable) read_q <= storage[read_address];
             end
         end else begin : block
             (* ram_style = "block" *) logic [WIDTH-1:0] storage [0:(1<<ADDR_BITS)-1];
+            initial if (INIT_ZERO) for (int i = 0; i < (1<<ADDR_BITS); i++) storage[i] = '0;
             always_ff @(posedge clk) begin
                 if (write_enable) storage[write_address] <= write_data;
                 if (read_enable) read_q <= storage[read_address];

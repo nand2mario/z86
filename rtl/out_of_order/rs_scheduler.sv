@@ -13,7 +13,9 @@ module rs_scheduler #(
     parameter int PORTS      = 2,
     parameter int GROUP_SIZE = 4,
     parameter int INDEX_BITS = ENTRIES > 1 ? $clog2(ENTRIES) : 1,
-    parameter logic [PORTS-1:0] PORT_ACTIVE_MASK = '1
+    parameter logic [PORTS-1:0] PORT_ACTIVE_MASK = '1,
+    parameter int MAX_AGE    = 8,
+    parameter bit RR_TIEBREAK = 1'b0
 ) (
     input  logic                  clk,
     input  logic                  reset_n,
@@ -27,7 +29,8 @@ module rs_scheduler #(
     output logic [INDEX_BITS-1:0] priority_start[PORTS]
 );
     localparam int GROUPS = ENTRIES / GROUP_SIZE;
-    logic [3:0] age[ENTRIES];
+    localparam int AGE_BITS = $clog2(MAX_AGE + 1);
+    logic [AGE_BITS-1:0] age[ENTRIES];
     logic [INDEX_BITS-1:0] priority_next[PORTS];
 
     initial begin
@@ -35,16 +38,16 @@ module rs_scheduler #(
         else $fatal(1, "RS groups must contain GROUP_SIZE entries");
     end
 
-    // Age changes only on admission, not elapsed clocks. New occupants start
-    // at zero; all other resident entries increment once, saturating at eight.
+    // 21L/31L: age changes only on admission, not elapsed clocks. New occupants start
+    // at zero; all other resident entries increment once, saturating at MAX_AGE.
     always_ff @(posedge clk) begin
         if (!reset_n || clear) begin
             for (int i = 0; i < ENTRIES; i++) age[i] <= 0;
             for (int p = 0; p < PORTS; p++) priority_start[p] <= 0;
         end else begin
             for (int i = 0; i < ENTRIES; i++) begin
-                if (allocate[i] || !resident[i]) age[i] <= 0;
-                else if ((|allocate) && age[i] < 4'd8) age[i] <= age[i] + 4'd1;
+                if (allocate[i] || !resident[i]) age[i] <= '0;
+                else if ((|allocate) && age[i] < AGE_BITS'(MAX_AGE)) age[i] <= age[i] + AGE_BITS'(1);
             end
             for (int p = 0; p < PORTS; p++) priority_start[p] <= priority_next[p];
         end
@@ -56,24 +59,37 @@ module rs_scheduler #(
             assign index[p]         = '0;
             assign valid[p]         = 1'b0;
         end else begin : active_port
-        logic [8:0] age_present;
-        logic [3:0] oldest_age;
+        logic [MAX_AGE:0] age_present;
+        logic [AGE_BITS-1:0] oldest_age;
         logic [GROUPS-1:0] oldest_group;
         logic [ENTRIES-1:0] ordered_ready, first_ready, winner;
 
-        // Poll independently of operand readiness. This work ends at a
+        // 31L: poll independently of operand readiness. This work ends at a
         // priority register, rather than feeding a tag comparator/data mux.
         always_comb begin
+            int cur_g;
             age_present = 0;
             for (int i = 0; i < ENTRIES; i++) if (resident[i] && age_poll[p][i]) age_present[age[i]] = 1;
-            oldest_age = 0;
-            for (int a = 0; a <= 8; a++) if (age_present[a]) oldest_age = 4'(a);
+            oldest_age = '0;
+            for (int a = 0; a <= MAX_AGE; a++) if (age_present[a]) oldest_age = AGE_BITS'(a);
             oldest_group = 0;
             for (int i = 0; i < ENTRIES; i++)
             if (resident[i] && age_poll[p][i] && age[i] == oldest_age) oldest_group[i/GROUP_SIZE] = 1;
             priority_next[p] = 0;
-            // Equal oldest ages choose the lowest group boundary.
-            for (int g = GROUPS - 1; g >= 0; g--) if (oldest_group[g]) priority_next[p] = INDEX_BITS'(g * GROUP_SIZE);
+            cur_g = int'(priority_start[p]) / GROUP_SIZE;
+            if (RR_TIEBREAK && oldest_age == AGE_BITS'(MAX_AGE)) begin
+                // Break saturated oldest-age ties circularly after the current priority
+                // group so saturated groups never starve older entries in higher groups,
+                // while preserving lowest-group program order on non-saturated ties.
+                for (int step = GROUPS; step >= 1; step--) begin
+                    automatic int g = (cur_g + step) % GROUPS;
+                    if (oldest_group[g]) priority_next[p] = INDEX_BITS'(g * GROUP_SIZE);
+                end
+            end else begin
+                // Equal oldest ages choose the lowest group boundary.
+                for (int g = GROUPS - 1; g >= 0; g--)
+                    if (oldest_group[g]) priority_next[p] = INDEX_BITS'(g * GROUP_SIZE);
+            end
         end
 
         // Parallel group rotations and prefix reductions implement the scan;

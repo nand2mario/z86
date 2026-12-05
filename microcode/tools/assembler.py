@@ -458,6 +458,10 @@ class OpenAssembler:
                 _set_ia(isa.IA_FIELD, tok)
                 _set_imm(0x003, tok)
                 continue
+            if tok == "DESC_READ_TI":
+                _set_ia(isa.IA_FIELD, tok)
+                _set_imm(0x004, tok)
+                continue
             if tok == "CS_SYNC":
                 _set_ia(isa.IA_LITERAL_S1, tok)
                 _set_imm(0x102, tok)

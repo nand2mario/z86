@@ -9,7 +9,8 @@
 module segment_state
     import z86_pkg::*;
 #(
-    parameter bit SINGLE_RW_PORT = 1'b0
+    parameter bit SINGLE_RW_PORT    = 1'b0,
+    parameter bit SAME_CYCLE_PUBLISH = 1'b1
 ) (
     input  logic             clk,
     input  logic             reset_n,
@@ -41,6 +42,7 @@ module segment_state
     output logic             committed_ss_b,
     output segment_state_t   active_cs,
     output logic             active_ss_b,
+    output segment_state_t   active_ldtr,
     output logic             active_ldtr_usable,
     output segment_state_t   committed[6],
     output segment_state_t   committed_lseg[16],
@@ -86,7 +88,7 @@ module segment_state
     (* dont_touch = "true" *) logic [4:0][31:0] cs_base_rep_q;
     (* dont_touch = "true" *) logic [2:0][31:0] cs_base_p16_rep_q;
     logic           committed_ss_b_q, working_ss_b_q;
-    logic           committed_ldtr_p_q, working_ldtr_p_q;
+    segment_state_t committed_ldtr_q, working_ldtr_q;
 
     logic [1:0]     committed_cpl_q, working_cpl_q, working_cpl_base, next_cpl;
     logic           working_cpl_dirty_q, cpl_cmd_we;
@@ -177,7 +179,8 @@ module segment_state
     assign committed_ss_b     = committed_ss_b_q;
     assign active_cs          = (active && working_dirty_q[LSEG_CS]) ? working_cs_q : committed_cs_q;
     assign active_ss_b        = (active && working_dirty_q[LSEG_SS]) ? working_ss_b_q : committed_ss_b_q;
-    assign active_ldtr_usable = (active && working_dirty_q[LSEG_LDTR]) ? working_ldtr_p_q : committed_ldtr_p_q;
+    assign active_ldtr        = (active && working_dirty_q[LSEG_LDTR]) ? working_ldtr_q : committed_ldtr_q;
+    assign active_ldtr_usable = active_ldtr.access[7];
 
     assign committed_cpl = !pe_mode ? 2'd0 : committed_cpl_q;
     assign active_cpl    = !pe_mode ? 2'd0 : ((active && working_cpl_dirty_q) ? working_cpl_q : committed_cpl_q);
@@ -187,6 +190,9 @@ module segment_state
     assign cs_base_p16_ifu_rep = cs_base_p16_rep_q[1:0];
 
     // 33/93: evaluate one shared command mux on `source` and `destination` LUTRAM ports.
+    // Compute `dest_next` unconditionally from `command` (keeping `cmd_we` strictly on
+    // LUTRAM/FF write-enables and `cpl_cmd_we`) so late `rat_clear -> launch` never
+    // traverses `dest_next -> lseg_ram/I`.
     always_comb begin : eval_command
         working_cpl_base = (start && !active) ? committed_cpl_q :
                            ((active && working_cpl_dirty_q) ? working_cpl_q : committed_cpl_q);
@@ -195,72 +201,78 @@ module segment_state
         next_cpl     = working_cpl_base;
         cpl_cmd_we   = 1'b0;
         cmd_we       = command_valid && (active || start) && !discard;
-        if (cmd_we) begin
-            case (command)
-                SEG_SELECTOR: begin
-                    dest_next.selector = field_value[15:0];
-                    if (pe_mode && !vm86_mode &&
-                        (destination inside {LSEG_ES, LSEG_SS, LSEG_DS, LSEG_FS, LSEG_GS}) &&
-                        field_value[15:2] == 14'd0)
-                        dest_next.access[7] = 1'b0;
+        case (command)
+            SEG_SELECTOR: begin
+                dest_next.selector = field_value[15:0];
+                if (pe_mode && !vm86_mode &&
+                    (destination inside {LSEG_ES, LSEG_SS, LSEG_DS, LSEG_FS, LSEG_GS}) &&
+                    field_value[15:2] == 14'd0)
+                    dest_next.access[7] = 1'b0;
+            end
+            SEG_INIT_SELECTOR: begin
+                dest_next.selector = field_value[15:0];
+                dest_next.base     = {12'd0, field_value[15:0], 4'd0};
+                dest_next.limit    = 32'h0000_ffff;
+            end
+            SEG_WRITE_ACCESS: dest_next.access   = field_value[15:0];
+            SEG_WRITE_LIMIT:  dest_next.limit    = field_value;
+            SEG_WRITE_BASE:   dest_next.base     = field_value;
+            SEG_WRITE_LINSEG: dest_next.selector = field_value[15:0];
+            SEG_BUILD_REAL: begin
+                dest_next.selector = source_value.selector;
+                dest_next.base     = {12'd0, source_value.selector, 4'd0};
+                if (vm86_mode) begin
+                    dest_next.limit  = 32'h0000_ffff;
+                    dest_next.access = 16'h00f3;
                 end
-                SEG_INIT_SELECTOR: begin
-                    dest_next.selector = field_value[15:0];
-                    dest_next.base     = {12'd0, field_value[15:0], 4'd0};
-                    dest_next.limit    = 32'h0000_ffff;
+                if (cmd_we && destination == LSEG_CS) begin
+                    next_cpl   = vm86_mode ? 2'd3 : 2'd0;
+                    cpl_cmd_we = 1'b1;
                 end
-                SEG_WRITE_ACCESS: dest_next.access   = field_value[15:0];
-                SEG_WRITE_LIMIT:  dest_next.limit    = field_value;
-                SEG_WRITE_BASE:   dest_next.base     = field_value;
-                SEG_WRITE_LINSEG: dest_next.selector = field_value[15:0];
-                SEG_BUILD_REAL: begin
-                    dest_next.selector = source_value.selector;
-                    dest_next.base     = {12'd0, source_value.selector, 4'd0};
-                    if (vm86_mode) begin
-                        dest_next.limit  = 32'h0000_ffff;
-                        dest_next.access = 16'h00f3;
-                    end
-                    if (destination == LSEG_CS) begin
-                        next_cpl   = vm86_mode ? 2'd3 : 2'd0;
-                        cpl_cmd_we = 1'b1;
-                    end
+            end
+            SEG_BUILD_DESC: begin
+                dest_next = built_desc;
+                if (cmd_we && destination == LSEG_CS) begin
+                    next_cpl   = built_cpl;
+                    cpl_cmd_we = 1'b1;
                 end
-                SEG_BUILD_DESC: begin
-                    dest_next = built_desc;
-                    if (destination == LSEG_CS) begin
-                        next_cpl   = built_cpl;
-                        cpl_cmd_we = 1'b1;
-                    end
+            end
+            SEG_COPY: dest_next = source_value;
+            SEG_LEGACY_REAL: begin
+                dest_next.selector = field_value[15:0];
+                dest_next.base     = {12'd0, field_value[15:0], 4'd0};
+                if (vm86_mode) begin
+                    dest_next.limit  = 32'h0000_ffff;
+                    dest_next.access = 16'h00f3;
                 end
-                SEG_COPY: dest_next = source_value;
-                SEG_LEGACY_REAL: begin
-                    dest_next.selector = field_value[15:0];
-                    dest_next.base     = {12'd0, field_value[15:0], 4'd0};
-                    if (vm86_mode) begin
-                        dest_next.limit  = 32'h0000_ffff;
-                        dest_next.access = 16'h00f3;
-                    end
-                    if (destination == LSEG_CS) begin
-                        next_cpl   = vm86_mode ? 2'd3 : 2'd0;
-                        cpl_cmd_we = 1'b1;
-                    end
+                if (cmd_we && destination == LSEG_CS) begin
+                    next_cpl   = vm86_mode ? 2'd3 : 2'd0;
+                    cpl_cmd_we = 1'b1;
                 end
-                default: ;
-            endcase
-        end
+            end
+            default: ;
+        endcase
         if (cpl_write_valid && !discard) begin
             next_cpl   = cpl_write_value;
             cpl_cmd_we = 1'b1;
         end
     end
 
-    assign next_cs = (cmd_we && destination == LSEG_CS) ? dest_next : active_cs;
-    assign changed = ((active || start) && !discard &&
-                      (dirty || (command_valid && destination >= 4'd4) || working_cpl_dirty_q || cpl_cmd_we)) ||
-                     (cpl_write_valid && !discard);
+    assign next_cs = (SAME_CYCLE_PUBLISH && cmd_we && destination == LSEG_CS) ? dest_next : active_cs;
+    assign changed = SAME_CYCLE_PUBLISH ?
+        (((active || start) && !discard &&
+          (dirty || (command_valid && destination >= 4'd4) || working_cpl_dirty_q || cpl_cmd_we)) ||
+         (cpl_write_valid && !discard)) :
+        ((active && !discard && (dirty || working_cpl_dirty_q)) || (cpl_write_valid && !discard));
     // BTB tags are linear code addresses; CS descriptor or CPL change invalidates predictions.
-    assign code_changed    = changed && (next_cs != committed_cs_q || next_cpl != committed_cpl_q);
-    assign publish_cs_base = (active || start) ? next_cs.base : committed_cs_q.base;
+    assign code_changed = SAME_CYCLE_PUBLISH ?
+        (changed && (next_cs != committed_cs_q || next_cpl != committed_cpl_q)) :
+        ((active && !discard && ((working_dirty_q[LSEG_CS] && working_cs_q != committed_cs_q) ||
+                                 (working_cpl_dirty_q && working_cpl_q != committed_cpl_q))) ||
+         (cpl_write_valid && !discard && (cpl_write_value != committed_cpl_q)));
+    assign publish_cs_base = SAME_CYCLE_PUBLISH ?
+        ((active || start) ? next_cs.base : committed_cs_q.base) :
+        ((active && working_dirty_q[LSEG_CS]) ? working_cs_q.base : committed_cs_q.base);
 
     // 33: synchronous single-port write to LUTRAM bank 0 when bank 1 is committed (`committed_bank_q == 1`).
 `ifdef Z86_SIM_ARCH_LOAD
@@ -324,8 +336,8 @@ module segment_state
             for (int r = 0; r < 3; r++) cs_base_p16_rep_q[r] <= init_state[SEG_CS].base + 32'd16;
             committed_ss_b_q   <= init_state[2].access[14];
             working_ss_b_q     <= init_state[2].access[14];
-            committed_ldtr_p_q <= TABLE_DEFAULT.access[7];
-            working_ldtr_p_q   <= TABLE_DEFAULT.access[7];
+            committed_ldtr_q   <= TABLE_DEFAULT;
+            working_ldtr_q     <= TABLE_DEFAULT;
             committed_bank_q   <= 16'd0;
             bank0_valid_q      <= 16'd0;
             bank1_valid_q      <= 16'd0;
@@ -356,8 +368,8 @@ module segment_state
                     working_ss_b_q   <= sim_lseg_val[LSEG_SS].access[14];
                 end
                 if (sim_lseg_mask[LSEG_LDTR]) begin
-                    committed_ldtr_p_q <= sim_lseg_val[LSEG_LDTR].access[7];
-                    working_ldtr_p_q   <= sim_lseg_val[LSEG_LDTR].access[7];
+                    committed_ldtr_q <= sim_lseg_val[LSEG_LDTR];
+                    working_ldtr_q   <= sim_lseg_val[LSEG_LDTR];
                 end
                 committed_cpl_q <= sim_cpl_val;
                 working_cpl_q   <= sim_cpl_val;
@@ -386,7 +398,7 @@ module segment_state
                 if (destination == LSEG_SS)
                     working_ss_b_q <= dest_next.access[14];
                 if (destination == LSEG_LDTR)
-                    working_ldtr_p_q <= dest_next.access[7];
+                    working_ldtr_q <= dest_next;
             end
             if (cpl_cmd_we && !publish) begin
                 working_cpl_q <= next_cpl;
@@ -400,17 +412,21 @@ module segment_state
                 retained_owner_q    <= 1'b0;
             end
             if ((publish || checkpoint_publish) && changed) begin
+`ifndef SYNTHESIS
+                if (!SAME_CYCLE_PUBLISH)
+                    assert (!cmd_we) else $fatal(1, "segment_state SAME_CYCLE_PUBLISH=0 saw publish && cmd_we");
+`endif
                 for (int i = 4; i < 16; i++) begin
-                    if (working_dirty_q[i] || (cmd_we && destination == 4'(i)))
+                    if (working_dirty_q[i] || (SAME_CYCLE_PUBLISH && cmd_we && destination == 4'(i)))
                         committed_bank_q[i] <= ~committed_bank_q[i];
                 end
                 for (int s = 0; s < 6; s++) begin
-                    if (cmd_we && destination == 4'(8 + s))
+                    if (SAME_CYCLE_PUBLISH && cmd_we && destination == 4'(8 + s))
                         committed_sel_q[s] <= dest_next.selector;
                     else if (working_dirty_q[8 + s])
                         committed_sel_q[s] <= working_sel_q[s];
                 end
-                if (cmd_we && destination == LSEG_CS) begin
+                if (SAME_CYCLE_PUBLISH && cmd_we && destination == LSEG_CS) begin
                     committed_cs_q <= dest_next;
                     for (int r = 0; r < 5; r++) cs_base_rep_q[r]     <= dest_next.base;
                     for (int r = 0; r < 3; r++) cs_base_p16_rep_q[r] <= dest_next.base + 32'd16;
@@ -419,16 +435,16 @@ module segment_state
                     for (int r = 0; r < 5; r++) cs_base_rep_q[r]     <= working_cs_q.base;
                     for (int r = 0; r < 3; r++) cs_base_p16_rep_q[r] <= working_cs_q.base + 32'd16;
                 end
-                if (cmd_we && destination == LSEG_SS)
+                if (SAME_CYCLE_PUBLISH && cmd_we && destination == LSEG_SS)
                     committed_ss_b_q <= dest_next.access[14];
                 else if (working_dirty_q[LSEG_SS])
                     committed_ss_b_q <= working_ss_b_q;
-                if (cmd_we && destination == LSEG_LDTR)
-                    committed_ldtr_p_q <= dest_next.access[7];
+                if (SAME_CYCLE_PUBLISH && cmd_we && destination == LSEG_LDTR)
+                    committed_ldtr_q <= dest_next;
                 else if (working_dirty_q[LSEG_LDTR])
-                    committed_ldtr_p_q <= working_ldtr_p_q;
-                if (cpl_cmd_we)
-                    committed_cpl_q <= next_cpl;
+                    committed_ldtr_q <= working_ldtr_q;
+                if (SAME_CYCLE_PUBLISH ? cpl_cmd_we : (cpl_write_valid && !discard))
+                    committed_cpl_q <= SAME_CYCLE_PUBLISH ? next_cpl : cpl_write_value;
                 else if (working_cpl_dirty_q)
                     committed_cpl_q <= working_cpl_q;
             end
@@ -523,6 +539,7 @@ module segment_state
                 else $fatal(1, "LUTRAM segment_state port diverged from reference LSeg");
             assert (committed_cs == committed[SEG_CS] && active_cs == active_lseg[LSEG_CS] &&
                     committed_ss_b == committed[2].access[14] && active_ss_b == active_lseg[LSEG_SS].access[14] &&
+                    active_ldtr == active_lseg[LSEG_LDTR] &&
                     active_ldtr_usable == active_lseg[LSEG_LDTR].access[7])
                 else $fatal(1, "Scalar segment_state shadow diverged from reference LSeg");
             for (int s = 0; s < 6; s++) begin

@@ -80,7 +80,9 @@ module bac
     // consumer that retains an effect uses fetch_redirect_valid.
     output logic        fetch_redirect_request,
     output logic        fetch_redirect_valid,
-    output logic [31:0] fetch_redirect_pc
+    output logic [31:0] fetch_redirect_pc,
+    output logic        perf_bac_clear,
+    output logic        perf_btb_miss
 );
     localparam int RSB_DEPTH = 16;
     (* ram_style = "distributed" *) logic [31:0] return_addresses[RSB_DEPTH];
@@ -167,12 +169,27 @@ module bac
     // from the decode-order RSB top without the duplicate 16x32b speculative stack.
     assign id_fallthrough15 = primary.pc + 32'(primary.length);
     assign id_spec_return_pc = primary.operand32 ? id_fallthrough15 : {16'd0, id_fallthrough15[15:0]};
-    // Registered decode-order RSB top for zero-bubble Stage-15 RET take_from_ifbr
-    // when no CALL/RET is currently in Stage 16/17 (guarantees target16 == grabbed_target).
-    assign ret_fast_valid = (rsb_used != 5'd0) &&
-        !(valid16_q && (request16_q.near_call || request16_q.near_ret)) &&
-        !(valid17_q && (request17_q.near_call || request17_q.near_ret));
-    assign ret_fast_pc = arch_top_q;
+    // Registered decode-order RSB top (including in-flight Stage-16/17 CALLs)
+    // for zero-bubble Stage-15 RET take_from_ifbr (guarantees target16 == grabbed_target).
+    logic [31:0] push16_data_q, inc15_fallthrough;
+    (* max_fanout = 16 *) logic fire_corr17_q;
+    assign inc15_fallthrough = incoming15.pc + 32'(incoming15.length);
+    always_comb begin : ret_fast_top
+        ret_fast_valid = 1'b0;
+        ret_fast_pc    = arch_top_q;
+        if (!fire_corr17_q) begin
+            if (valid16_q && request16_q.near_call) begin
+                ret_fast_valid = (rsb_used < 5'(RSB_DEPTH - 1));
+                ret_fast_pc    = push16_data_q;
+            end else if (!(valid16_q && request16_q.near_ret) && valid17_q && request17_q.near_call) begin
+                ret_fast_valid = (rsb_used != 5'(RSB_DEPTH));
+                ret_fast_pc    = push17_data;
+            end else if (!(valid16_q && request16_q.near_ret) && !(valid17_q && request17_q.near_ret)) begin
+                ret_fast_valid = (rsb_used != 5'd0);
+                ret_fast_pc    = arch_top_q;
+            end
+        end
+    end
     assign return_pin_valid = (!cancel_nostream && correction17) ? arch_return_valid_pin : spec_return_pin_valid;
     assign return_pin_pc = (!cancel_nostream && correction17) ? arch_return_pc_pin : spec_return_pin_pc;
 
@@ -193,6 +210,7 @@ module bac
         // 15 -> 16: only validity needs cancellation. Invalid payload is never
         // consumed by address_result, busy, or the qualified redirect request.
         request16_q <= incoming15;
+        push16_data_q <= incoming15.operand32 ? inc15_fallthrough : {16'd0, inc15_fallthrough[15:0]};
         secondary16_q <= !primary_valid;
         early_pc_q <= incoming15.prediction_target;
     end
@@ -257,7 +275,6 @@ module bac
         if (request16_q.kind == 0) take16 = 0;
         if (request16_q.near_ret && arch_return_valid_pin) take16 = 1;
     end
-    (* max_fanout = 16 *) logic fire_corr17_q;
     // 16 -> 17: payload, holds17_q and precomputed correction share validity.
     always_ff @(posedge clk) begin
         logic corr16;
@@ -320,6 +337,8 @@ module bac
     // retirement_ifu_redirect_q unconditionally overrides IFU on the next cycle and BAC clears synchronously.
     assign fetch_redirect_valid = reset_n && !clear && fetch_redirect_request;
     assign fetch_redirect_pc = fire_corr17_q ? redirect17_pc_q : early_pc_q;
+    assign perf_bac_clear = reset_n && !clear && fire_corr17_q;
+    assign perf_btb_miss  = reset_n && !clear && fire_corr17_q && !request17_q.prediction_hit;
 
     // 17: decode-order RSB pointer update, top-of-stack cache, and JEU/ROB recovery restoration.
     always_ff @(posedge clk) begin

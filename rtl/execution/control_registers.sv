@@ -53,6 +53,11 @@ module control_registers
     output logic        itlb_cmd_armed,
     output logic        itlb_inv_valid,
     output logic [3:0]  itlb_inv_cmd,
+    output logic        cache_maint_valid,
+    output logic        cache_maint_wb,
+    output logic        mtrr_wr_valid,
+    output logic [8:0]  mtrr_wr_index,
+    output logic [31:0] mtrr_wr_data,
     output logic        cr0_write_valid,
     output logic [31:0] cr0_write_data,
     // x87 CRBUS bridge (1D8h FCW, 1A3h FTW/occ, 1CAh FOP, 1CBh FDP cmd, 130h/134h FDP).
@@ -80,7 +85,7 @@ module control_registers
     localparam logic [31:0] DR6_WRITE_MASK = 32'h0000_e00f;
     localparam logic [31:0] DR7_FIXED_ONES = 32'h0000_0400;
     localparam logic [31:0] DR7_WRITE_MASK = 32'hffff_2bff;
-    localparam logic [31:0] CR4_VALID_MASK = 32'h0000_01ff;
+    localparam logic [31:0] CR4_VALID_MASK = 32'h0000_01df;
 
     logic [63:0] tsc;
     logic [31:0] high_snapshot;
@@ -93,6 +98,10 @@ module control_registers
     logic        altdr6_bt_armed_q, sasz_override_pending_q, sasz_override_stack32_q;
     logic        itlb_cmd_armed_q, itlb_inv_valid_q;
     logic [3:0]  itlb_cmd_q, itlb_inv_cmd_q;
+    logic        cache_maint_valid_q, cache_maint_wb_q;
+    logic        mtrr_wr_valid_q;
+    logic [8:0]  mtrr_wr_index_q;
+    logic [31:0] mtrr_wr_data_q;
 
     assign perfevtsel0 = perfevtsel_q[0];
     assign perfevtsel1 = perfevtsel_q[1];
@@ -109,6 +118,11 @@ module control_registers
     assign itlb_cmd_armed = itlb_cmd_armed_q;
     assign itlb_inv_valid = itlb_inv_valid_q;
     assign itlb_inv_cmd   = itlb_inv_cmd_q;
+    assign cache_maint_valid = cache_maint_valid_q;
+    assign cache_maint_wb    = cache_maint_wb_q;
+    assign mtrr_wr_valid     = mtrr_wr_valid_q;
+    assign mtrr_wr_index     = mtrr_wr_index_q;
+    assign mtrr_wr_data      = mtrr_wr_data_q;
 
     // 1R1W distributed RAM for storage-only CRBUS registers (MTRRs, SCP0..15,
     // DR0..3/6/7, APIC_BASE, BIOS_SIGN, PERFEVTSEL0/1, FP_CW, ICECTL, etc.).
@@ -442,6 +456,11 @@ module control_registers
             itlb_inv_valid_q <= 1'b0;
             itlb_cmd_q <= 4'd0;
             itlb_inv_cmd_q <= 4'd0;
+            cache_maint_valid_q <= 1'b0;
+            cache_maint_wb_q <= 1'b0;
+            mtrr_wr_valid_q <= 1'b0;
+            mtrr_wr_index_q <= 9'd0;
+            mtrr_wr_data_q <= 32'd0;
             cr2 <= 32'd0;
             cr3 <= 32'd0;
             cr4 <= 32'd0;
@@ -464,6 +483,24 @@ module control_registers
             if (sasz_sync_consume)
                 sasz_override_pending_q <= 1'b0;
             itlb_inv_valid_q <= !clear && sig_cc_accept && itlb_cmd_armed_q;
+            cache_maint_valid_q <= !clear && write_accept && (write_index == CREG_IFU_CACHE_CMD) &&
+                                   (write_data[1:0] != 2'b00);
+            if (!clear && write_accept && (write_index == CREG_IFU_CACHE_CMD) && (write_data[1:0] != 2'b00))
+                cache_maint_wb_q <= write_data[1];
+            begin
+                logic is_mtrr_wr;
+                is_mtrr_wr = !clear && write_accept && (
+                    (write_index <= CREG_MTRR_PHYS_LAST) ||
+                    (write_index == CREG_MTRR_FIX64K_LOW) || (write_index == CREG_MTRR_FIX64K_HIGH) ||
+                    (write_index >= CREG_MTRR_FIX16K_FIRST && write_index <= CREG_MTRR_FIX16K_LAST) ||
+                    (write_index >= CREG_MTRR_FIX4K_FIRST  && write_index <= CREG_MTRR_FIX4K_LAST)  ||
+                    (write_index == CREG_MTRR_DEFTYPE_LOW) || (write_index == CREG_MTRR_DEFTYPE_HIGH));
+                mtrr_wr_valid_q <= is_mtrr_wr;
+                if (is_mtrr_wr) begin
+                    mtrr_wr_index_q <= write_index;
+                    mtrr_wr_data_q  <= write_data;
+                end
+            end
             if (sig_cc_accept && itlb_cmd_armed_q) begin
                 itlb_cmd_armed_q <= 1'b0;
                 itlb_inv_cmd_q   <= itlb_cmd_q;
@@ -543,7 +580,7 @@ module control_registers
                             itlb_cmd_q <= write_data[3:0];
                             itlb_cmd_armed_q <= 1'b1;
                         end
-                        CREG_CR3:       cr3 <= write_data & (cr4[5] ? 32'hffff_fff8 : 32'hffff_f018);
+                        CREG_CR3:       cr3 <= write_data & 32'hffff_f018;
                         CREG_CR2:       cr2 <= write_data;
                         CREG_CR4:       cr4 <= write_data & CR4_VALID_MASK;
                         CREG_PMC0_LOW: begin

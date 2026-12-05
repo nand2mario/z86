@@ -26,16 +26,26 @@ module ms
     input  logic        lookup_valid,
     output logic        lookup_ready,
     input  ms_lookup_t  lookup,
+    input  logic        lookup_streaming = 1'b0,
     input  logic        entry_valid,
 
     // Decoder 840, stage 16: registered row and its acceptance report.
     output logic        row_valid,
     input  logic        row_ready,
     output ms_row_t     row,
+    output logic        row_spec_microbr,
+    output logic        row_spec_pred_taken,
+    output logic        row_enter_eom_hold,
+    output logic        eom_hold_release,
     input  logic        accept_supported,
     input  logic [1:0]  accept_loop_command,
     output logic [15:0] stop_target,       // Simulation checks of MS payloads.
     output logic [15:0] stop_fallthrough,
+
+    // Speculative microbranch JEClear redirect and in-flight tracking (US5729728).
+    input  logic        micro_redirect_valid = 1'b0,
+    input  logic [15:0] micro_redirect_row = 16'd0,
+    input  logic        spec_microbr_pending = 1'b0,
 
     // Execution feedback (integer writeback, stage 83) and retirement
     // release, held until the stopped flow resumes.
@@ -96,21 +106,29 @@ module ms
         .token       (loop_resume_token), .data(loop_resume_data),
         .drained     (loop_drained_i)
     );
-    ms_unit unit (
+    ms_unit #(.SPEC_MICROBRANCH(1'b1)) unit (
         .clk,
         .reset_n,
         .clear,
         .lookup_valid,
         .lookup_ready,
         .lookup,
+        .lookup_streaming,
         .entry_valid,
         .row_valid,
         .row_ready,
         .row,
+        .row_spec_microbr,
+        .row_spec_pred_taken,
+        .row_enter_eom_hold,
+        .eom_hold_release,
         .accept_supported,
         .accept_loop_command,
         .stop_target,
         .stop_fallthrough,
+        .micro_redirect_valid,
+        .micro_redirect_row,
+        .spec_microbr_pending,
         .async_loop_enable(1'b1),
         .micro_resume_valid,
         .micro_resume_ready,
@@ -132,7 +150,9 @@ module ms_unit
     import z86_microcode_image_pkg::*;
     import z86_uop_alias_pkg::*;
     import z86_uop_predecode_pkg::*;
-(
+#(
+    parameter bit SPEC_MICROBRANCH = 1'b0
+) (
     input  logic        clk,
     input  logic        reset_n,
     input  logic        clear,
@@ -141,14 +161,24 @@ module ms_unit
     input  logic        lookup_valid,
     output logic        lookup_ready,
     input  ms_lookup_t  lookup,
+    input  logic        lookup_streaming = 1'b0,
     input  logic        entry_valid,
     output logic        row_valid,
     input  logic        row_ready,
     output ms_row_t     row,
+    output logic        row_spec_microbr,
+    output logic        row_spec_pred_taken,
+    output logic        row_enter_eom_hold,
+    output logic        eom_hold_release,
     input  logic        accept_supported,
     input  logic [1:0]  accept_loop_command,
     output logic [15:0] stop_target,
     output logic [15:0] stop_fallthrough,
+
+    // Speculative microbranch JEClear redirect and in-flight tracking (US5729728).
+    input  logic        micro_redirect_valid = 1'b0,
+    input  logic [15:0] micro_redirect_row = 16'd0,
+    input  logic        spec_microbr_pending = 1'b0,
 
     // Tagged execution feedback to a stopped flow (and async WRMSLOOPCTRFBR count load).
     input  logic        async_loop_enable = 1'b0,
@@ -180,7 +210,7 @@ module ms_unit
     logic [1:0] row_loop_cmd;
     logic       local_loop_fast, local_loop_fast_fire, loop_load_fast;
 
-    assign row_transfer = row_valid && row_ready;
+    assign row_transfer = row_valid && row_ready && !micro_redirect_valid;
     assign terminal_control = {row.row_sequence.action, row.row_sequence.target};
     assign local_loop_fast_fire = row_transfer && !row.error &&
         terminal_control.action == ACTION_LOOP && local_loop_fast;
@@ -211,7 +241,7 @@ module ms_unit
     // execution while MS streams body uops; MISJMP/MISDECLP act locally in MS.
     // Stage 16 acceptance -> MS: remember one pending local loop command or async load token.
     always_ff @(posedge clk) begin
-        if (!reset_n || clear) begin
+        if (!reset_n || clear || micro_redirect_valid) begin
             local_loop_pending_q <= 0;
             loop_load_pending_q  <= 0;
             loop_load_token_q    <= 32'd0;
@@ -238,12 +268,17 @@ module ms_unit
                             row_loop_cmd, accept_loop_command);
     end
 `endif
+    // 15/16: pre-compare 32-bit `micro_resume_token == stop_token` before `rat_clear`/loop
+    // arbitration (T6: removes `rat_clear` from the 32b CARRY8 comparator into `cuop_tables`).
+    (* keep = "true" *) logic micro_resume_token_eq;
+    assign micro_resume_token_eq = (micro_resume_token == stop_token);
+
     // Stale backend replies drain without changing the loaded count, even
     // across recovery/context reuse. Local controls produce no backend reply.
     assign loop_load_fire = async_loop_enable ?
         (async_loop_load_fire || stop_loop_load_fire) :
         (sequence_stop_valid && micro_resume_valid && micro_resume_ready &&
-         micro_resume_token == stop_token && stop_action == ACTION_LOOP &&
+         micro_resume_token_eq && stop_action == ACTION_LOOP &&
          loop_command == 2'd1);
     ms_loop_counter ms_count (
         .clk,
@@ -261,7 +296,7 @@ module ms_unit
     );
     // Stage 16 acceptance: retain the stopped row's local MS loop command.
     always_ff @(posedge clk) begin
-        if (!reset_n || clear) loop_command <= 0;
+        if (!reset_n || clear || micro_redirect_valid) loop_command <= 0;
         else if (row_transfer && terminal_control.action == ACTION_LOOP && !local_loop_fast && !loop_load_fast)
             loop_command <= accept_loop_command;
     end
@@ -271,7 +306,7 @@ module ms_unit
     // below this owner. Fig. 5 mux 540 becomes selection of the ROM address;
     // MS rows leave lane 3 invalid. The synchronous ROM outputs are Cuop
     // registers 550. No extra Cuop/Auop holding bank follows these ports.
-    microsequencer microsequencer (
+    microsequencer #(.SPEC_MICROBRANCH(SPEC_MICROBRANCH)) microsequencer (
         .clk,
         .reset_n,
         .clear,
@@ -280,6 +315,10 @@ module ms_unit
         .in_route(lookup.route),
         .in_row(lookup.row),
         .in_context(lookup.form),
+        .in_streaming(lookup_streaming),
+        .micro_redirect_valid,
+        .micro_redirect_row,
+        .spec_microbr_pending,
         .out_valid(row_valid),
         .out_ready(row_ready),
         .out_error(row.error),
@@ -290,6 +329,10 @@ module ms_unit
         .out_mask(row.mask),
         .out_continue(row.row_continue),
         .out_target(row.target),
+        .out_spec_microbr(row_spec_microbr),
+        .out_spec_pred_taken(row_spec_pred_taken),
+        .out_enter_eom_hold(row_enter_eom_hold),
+        .out_eom_hold_release(eom_hold_release),
         .stop_valid(sequence_stop_valid),
         .stop_action,
         .stop_context,
@@ -303,7 +346,7 @@ module ms_unit
         .resume_valid(local_loop_valid || stop_loop_load_valid || (micro_resume_valid && resume_allowed)),
         .resume_ready(sequence_resume_ready),
         .resume_context(stop_context),
-        .resume_token((local_loop_valid || stop_loop_load_valid) ? stop_token : micro_resume_token),
+        .resume_token_match(local_loop_valid || stop_loop_load_valid || micro_resume_token_eq),
         .resume_row(resolved_micro_row),
         .resume_msrom(resolved_micro_msrom),
         .loop_ready(loop_ready),

@@ -6,10 +6,13 @@
 // (including up to two younger prefetched rows for 1+1+1, 2+1, and 1+2).
 module retire_data
     import z86_pkg::*;
-(
+#(
+    parameter bit COMMIT_BRAM = 1'b0
+) (
     input  logic                clk,
     input  logic                reset_n,
     input  logic                clear,
+    input  logic                bram_steal,
     input  logic                start_valid,
     output logic                start_ready,
     output logic                fault_ready,
@@ -51,6 +54,10 @@ module retire_data
     logic [2:0] valid_q;
     retirement_payload_t slot_q[3];
     logic [5:0] slot_rob_q[3];
+    uop_tag_t   slot_macro_q[3];
+    uop_tag_t   slot_tag_q[3];
+    logic [2:0] slot_is_bram_q;
+    logic [1:0] slot_bram_idx_q[3];
 
     logic [2:0] accept;
     logic [1:0] total_valid, total_accept, kept_count;
@@ -82,10 +89,38 @@ module retire_data
             entry.macrotag == expected_macro && entry.tag == tag;
     endfunction
 
+    retirement_payload_t cap0_c, cap1_c, cap2_c;
+    assign cap0_c = capture(read_entry0);
+    assign cap1_c = (RETIRE_LANES >= 2) ? capture(read_entry1) : '0;
+    assign cap2_c = (RETIRE_LANES >= 3) ? capture(read_entry2) : '0;
+
+    retirement_payload_t cur_payload[3];
+    for (genvar k = 0; k < 3; k++) begin : gen_cur_payload
+        if (k < RETIRE_LANES) begin : active_cur
+            retirement_payload_t raw_payload_k;
+            assign raw_payload_k = (COMMIT_BRAM && slot_is_bram_q[k]) ?
+                ((RETIRE_LANES >= 3 && slot_bram_idx_q[k] == 2'd2) ? cap2_c :
+                 (RETIRE_LANES >= 2 && slot_bram_idx_q[k] == 2'd1) ? cap1_c : cap0_c) :
+                slot_q[k];
+            // 93: drive `tag` and `macrotag` directly from registered `slot_tag_q` /
+            // `slot_macro_q` FFs when COMMIT_BRAM=1 so `retirement_control` and
+            // `checkpoint_publish_tag` stay completely off `u_cm_tgt` RAMB36E2 Tco.
+            always_comb begin : override_fast_ids
+                cur_payload[k] = raw_payload_k;
+                if (COMMIT_BRAM) begin
+                    cur_payload[k].tag      = slot_tag_q[k];
+                    cur_payload[k].macrotag = slot_macro_q[k];
+                end
+            end
+        end else begin : unused_cur
+            assign cur_payload[k] = '0;
+        end
+    end
+
     assign payload_valid = valid_q;
-    assign payload0 = slot_q[0];
-    assign payload1 = slot_q[1];
-    assign payload2 = slot_q[2];
+    assign payload0 = cur_payload[0];
+    assign payload1 = cur_payload[1];
+    assign payload2 = cur_payload[2];
     assign payload_slot0 = slot_rob_q[0];
     assign payload_slot1 = slot_rob_q[1];
     assign payload_slot2 = slot_rob_q[2];
@@ -95,16 +130,17 @@ module retire_data
     assign pending = remaining_q != 0 || |valid_q;
 
     // 93: fault inspection requires no active retirement payload consumption.
+    // Use registered `slot_macro_q` so `fault_ready`/`start_ready` stay pure FF-to-FF.
     assign fault_ready = remaining_q == 0 &&
-        (!valid_q[0] || slot_q[0].macrotag != macro_tag_q) &&
-        (!valid_q[1] || slot_q[1].macrotag != macro_tag_q) &&
-        (!valid_q[2] || slot_q[2].macrotag != macro_tag_q);
+        (!valid_q[0] || slot_macro_q[0] != macro_tag_q) &&
+        (!valid_q[1] || slot_macro_q[1] != macro_tag_q) &&
+        (!valid_q[2] || slot_macro_q[2] != macro_tag_q);
 
     // Prefetch leftovers belong to younger macros and may be dropped on start.
     assign start_ready = remaining_q == 0 &&
-        (!valid_q[0] || payload_ready[0] || slot_q[0].macrotag != macro_tag_q) &&
-        (!valid_q[1] || payload_ready[1] || slot_q[1].macrotag != macro_tag_q) &&
-        (!valid_q[2] || payload_ready[2] || slot_q[2].macrotag != macro_tag_q);
+        (!valid_q[0] || payload_ready[0] || slot_macro_q[0] != macro_tag_q) &&
+        (!valid_q[1] || payload_ready[1] || slot_macro_q[1] != macro_tag_q) &&
+        (!valid_q[2] || payload_ready[2] || slot_macro_q[2] != macro_tag_q);
     assign starting = start_valid && start_ready;
 
     assign accept[0] = valid_q[0] && payload_ready[0];
@@ -149,73 +185,123 @@ module retire_data
     // Gate unused lanes >= RETIRE_LANES so result_buffer prunes dead ports; avoid `keep`
     // pass-through LUT1 buffers (~645 LUT1s across cap0..2) so capture absorbs into slot muxes.
     logic [2:0]          next_valid_c, slot_we_c;
-    retirement_payload_t cap0_c, cap1_c, cap2_c;
-    assign cap0_c = capture(read_entry0);
-    assign cap1_c = (RETIRE_LANES >= 2) ? capture(read_entry1) : '0;
-    assign cap2_c = (RETIRE_LANES >= 3) ? capture(read_entry2) : '0;
     retirement_payload_t next_slot_c[3];
     logic [5:0]          fill_base_slot_c, rslot0_c, rslot1_c, rslot2_c;
     logic [5:0]          next_slot_rob_c[3];
+    uop_tag_t            next_slot_macro_c[3], rmacro_c[3];
+    logic [2:0]          next_is_bram_c;
+    logic [1:0]          next_bram_idx_c[3];
     logic [1:0]          next_total_c;
+    logic                save_bram_c;
+    uop_tag_t            eff_macro_c, eff_pf1_macro_c;
+    assign eff_macro_c      = starting ? start_macro : macro_tag_q;
+    assign eff_pf1_macro_c  = (prefetch1_macro != 16'd0) ? prefetch1_macro : prefetch_macro;
+    assign rmacro_c[0]      = (2'd0 < fill_count) ? eff_macro_c : prefetch_macro;
+    assign rmacro_c[1]      = (2'd1 < fill_count) ? eff_macro_c :
+                              (2'd1 == fill_count) ? prefetch_macro : eff_pf1_macro_c;
+    assign rmacro_c[2]      = (2'd2 < fill_count) ? eff_macro_c :
+                              (2'd2 == fill_count) ? prefetch_macro : eff_pf1_macro_c;
     assign fill_base_slot_c = remaining_q == 0 ? start_slot : next_slot_q;
     assign rslot0_c = fill_base_slot_c;
     assign rslot1_c = (RETIRE_LANES >= 2) ? rob_add_wrap(fill_base_slot_c, 6'd1) : 6'd0;
     assign rslot2_c = (RETIRE_LANES >= 3) ? rob_add_wrap(fill_base_slot_c, 6'd2) : 6'd0;
-    // 92: resolve next-cycle slot ROB indices and payload muxes.
+    assign save_bram_c = (total_read != 2'd0) || bram_steal;
+    // 92: resolve next-cycle slot ROB indices, macro tags, BRAM pointers and payload muxes.
     always_comb begin : compact_next_slots
-        next_total_c = kept_count + total_read;
-        next_valid_c = {(RETIRE_LANES >= 3) && (next_total_c >= 2'd3),
-                        (RETIRE_LANES >= 2) && (next_total_c >= 2'd2),
-                        next_total_c >= 2'd1};
+        logic [1:0] src0, src1;
+        src0 = 2'd0;
+        src1 = 2'd0;
+        next_total_c   = kept_count + total_read;
+        next_valid_c   = {(RETIRE_LANES >= 3) && (next_total_c >= 2'd3),
+                          (RETIRE_LANES >= 2) && (next_total_c >= 2'd2),
+                          next_total_c >= 2'd1};
+        next_is_bram_c = 3'b000;
+        slot_we_c      = 3'b000;
+        for (int i = 0; i < 3; i++) begin
+            next_slot_c[i]       = '0;
+            next_slot_rob_c[i]   = 6'd0;
+            next_bram_idx_c[i]   = 2'd0;
+            next_slot_macro_c[i] = 16'd0;
+        end
         // Slot 0: kept[0] when kept_count >= 1, else read_entry0.
         if (kept_count != 2'd0) begin
-            next_slot_c[0]     = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_q[1]     :
-                                 (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_q[2]     : slot_q[0];
-            next_slot_rob_c[0] = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? slot_rob_q[1] :
-                                 (RETIRE_LANES >= 3 && total_accept == 2'd2) ? slot_rob_q[2] : slot_rob_q[0];
+            src0 = (RETIRE_LANES >= 2 && total_accept == 2'd1) ? 2'd1 :
+                   (RETIRE_LANES >= 3 && total_accept == 2'd2) ? 2'd2 : 2'd0;
+            next_slot_c[0]       = cur_payload[src0];
+            next_slot_rob_c[0]   = slot_rob_q[src0];
+            next_slot_macro_c[0] = slot_macro_q[src0];
+            next_is_bram_c[0]    = COMMIT_BRAM && !save_bram_c && slot_is_bram_q[src0];
+            next_bram_idx_c[0]   = slot_bram_idx_q[src0];
         end else begin
-            next_slot_c[0]     = cap0_c;
-            next_slot_rob_c[0] = rslot0_c;
+            next_slot_c[0]       = cap0_c;
+            next_slot_rob_c[0]   = rslot0_c;
+            next_slot_macro_c[0] = rmacro_c[0];
+            next_is_bram_c[0]    = COMMIT_BRAM && next_valid_c[0];
+            next_bram_idx_c[0]   = 2'd0;
         end
         // Slot 1: kept[1] when kept_count >= 2, cap0 when kept_count == 1, else cap1.
         if (RETIRE_LANES < 2) begin
-            next_slot_c[1]     = '0;
-            next_slot_rob_c[1] = 6'd0;
+            next_slot_c[1]       = '0;
+            next_slot_rob_c[1]   = 6'd0;
+            next_slot_macro_c[1] = 16'd0;
         end else if (kept_count >= 2'd2) begin
-            next_slot_c[1]     = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_q[2]     : slot_q[1];
-            next_slot_rob_c[1] = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? slot_rob_q[2] : slot_rob_q[1];
+            src1 = (RETIRE_LANES >= 3 && total_accept == 2'd1) ? 2'd2 : 2'd1;
+            next_slot_c[1]       = cur_payload[src1];
+            next_slot_rob_c[1]   = slot_rob_q[src1];
+            next_slot_macro_c[1] = slot_macro_q[src1];
+            next_is_bram_c[1]    = COMMIT_BRAM && !save_bram_c && slot_is_bram_q[src1];
+            next_bram_idx_c[1]   = slot_bram_idx_q[src1];
         end else if (kept_count == 2'd1) begin
-            next_slot_c[1]     = cap0_c;
-            next_slot_rob_c[1] = rslot0_c;
+            next_slot_c[1]       = cap0_c;
+            next_slot_rob_c[1]   = rslot0_c;
+            next_slot_macro_c[1] = rmacro_c[0];
+            next_is_bram_c[1]    = COMMIT_BRAM && next_valid_c[1];
+            next_bram_idx_c[1]   = 2'd0;
         end else begin
-            next_slot_c[1]     = cap1_c;
-            next_slot_rob_c[1] = rslot1_c;
+            next_slot_c[1]       = cap1_c;
+            next_slot_rob_c[1]   = rslot1_c;
+            next_slot_macro_c[1] = rmacro_c[1];
+            next_is_bram_c[1]    = COMMIT_BRAM && next_valid_c[1];
+            next_bram_idx_c[1]   = 2'd1;
         end
         // Slot 2: kept[2] (hold) when kept_count == 3, cap0/cap1/cap2 for kept_count == 2/1/0.
         if (RETIRE_LANES < 3) begin
-            next_slot_c[2]     = '0;
-            next_slot_rob_c[2] = 6'd0;
+            next_slot_c[2]       = '0;
+            next_slot_rob_c[2]   = 6'd0;
+            next_slot_macro_c[2] = 16'd0;
         end else case (kept_count)
             2'd2: begin
-                next_slot_c[2]     = cap0_c;
-                next_slot_rob_c[2] = rslot0_c;
+                next_slot_c[2]       = cap0_c;
+                next_slot_rob_c[2]   = rslot0_c;
+                next_slot_macro_c[2] = rmacro_c[0];
+                next_is_bram_c[2]    = COMMIT_BRAM && next_valid_c[2];
+                next_bram_idx_c[2]   = 2'd0;
             end
             2'd1: begin
-                next_slot_c[2]     = cap1_c;
-                next_slot_rob_c[2] = rslot1_c;
+                next_slot_c[2]       = cap1_c;
+                next_slot_rob_c[2]   = rslot1_c;
+                next_slot_macro_c[2] = rmacro_c[1];
+                next_is_bram_c[2]    = COMMIT_BRAM && next_valid_c[2];
+                next_bram_idx_c[2]   = 2'd1;
             end
             2'd0: begin
-                next_slot_c[2]     = cap2_c;
-                next_slot_rob_c[2] = rslot2_c;
+                next_slot_c[2]       = cap2_c;
+                next_slot_rob_c[2]   = rslot2_c;
+                next_slot_macro_c[2] = rmacro_c[2];
+                next_is_bram_c[2]    = COMMIT_BRAM && next_valid_c[2];
+                next_bram_idx_c[2]   = 2'd2;
             end
             default: begin
-                next_slot_c[2]     = slot_q[2];
-                next_slot_rob_c[2] = slot_rob_q[2];
+                next_slot_c[2]       = cur_payload[2];
+                next_slot_rob_c[2]   = slot_rob_q[2];
+                next_slot_macro_c[2] = slot_macro_q[2];
+                next_is_bram_c[2]    = COMMIT_BRAM && !save_bram_c && slot_is_bram_q[2];
+                next_bram_idx_c[2]   = slot_bram_idx_q[2];
             end
         endcase
-        slot_we_c[0] = next_valid_c[0] && (starting || total_accept != 2'd0 || !valid_q[0]);
-        slot_we_c[1] = (RETIRE_LANES >= 2) && next_valid_c[1] && (starting || total_accept != 2'd0 || !valid_q[1]);
-        slot_we_c[2] = (RETIRE_LANES >= 3) && next_valid_c[2] && (starting || total_accept != 2'd0 || !valid_q[2]);
+        slot_we_c[0] = next_valid_c[0] && (starting || total_accept != 2'd0 || !valid_q[0] || (COMMIT_BRAM && save_bram_c && slot_is_bram_q[0]));
+        slot_we_c[1] = (RETIRE_LANES >= 2) && next_valid_c[1] && (starting || total_accept != 2'd0 || !valid_q[1] || (COMMIT_BRAM && save_bram_c && slot_is_bram_q[1]));
+        slot_we_c[2] = (RETIRE_LANES >= 3) && next_valid_c[2] && (starting || total_accept != 2'd0 || !valid_q[2] || (COMMIT_BRAM && save_bram_c && slot_is_bram_q[2]));
     end
 
     // 92 capture / 93 consumption: advance control pointers and valid mask on clock edge.
@@ -226,6 +312,12 @@ module retire_data
             next_tag_q <= 0;
             next_slot_q <= 6'd0;
             valid_q <= 0;
+            slot_is_bram_q <= 3'b000;
+            for (int i = 0; i < 3; i++) begin
+                slot_macro_q[i]    <= 16'd0;
+                slot_tag_q[i]      <= 16'd0;
+                slot_bram_idx_q[i] <= 2'd0;
+            end
         end else begin
             automatic logic [4:0] next_remaining;
             automatic uop_tag_t next_next;
@@ -253,18 +345,43 @@ module retire_data
                 rentry = port == 0 ? read_entry0 : port == 1 ? read_entry1 : read_entry2;
                 if (en) begin
                     if (2'(port) < fill_count) begin
-                        assert (entry_matches(rentry, rtag, next_macro))
-                        else $fatal(1, "Retirement read%0d lost its completed ROB owner", port);
+                        if (!COMMIT_BRAM)
+                            assert (entry_matches(rentry, rtag, next_macro))
+                            else $fatal(1, "Retirement read%0d lost its completed ROB owner", port);
                         next_next = rtag + 16'd1;
                         next_remaining = next_remaining - 5'd1;
                     end else if (2'(port) == fill_count) begin
-                        assert (rtag == prefetch_tag && entry_matches(rentry, prefetch_tag, prefetch_macro))
-                        else $fatal(1, "Retirement prefetch0 lost its completed ROB owner");
+                        if (!COMMIT_BRAM)
+                            assert (rtag == prefetch_tag && entry_matches(rentry, prefetch_tag, prefetch_macro))
+                            else $fatal(1, "Retirement prefetch0 lost its completed ROB owner");
                     end else begin
-                        assert (rtag == (prefetch_tag + 16'd1) &&
-                                entry_matches(rentry, prefetch_tag + 16'd1, pf1_macro_eff))
-                        else $fatal(1, "Retirement prefetch1 lost its completed ROB owner");
+                        if (!COMMIT_BRAM)
+                            assert (rtag == (prefetch_tag + 16'd1) &&
+                                    entry_matches(rentry, prefetch_tag + 16'd1, pf1_macro_eff))
+                            else $fatal(1, "Retirement prefetch1 lost its completed ROB owner");
                     end
+                end
+            end
+            if (COMMIT_BRAM) begin
+`ifndef SYNTHESIS
+                for (int k = 0; k < RETIRE_LANES; k++) begin
+                    if (valid_q[k]) begin
+                        retirement_payload_t raw_chk;
+                        raw_chk = slot_is_bram_q[k] ?
+                            ((RETIRE_LANES >= 3 && slot_bram_idx_q[k] == 2'd2) ? cap2_c :
+                             (RETIRE_LANES >= 2 && slot_bram_idx_q[k] == 2'd1) ? cap1_c : cap0_c) :
+                            slot_q[k];
+                        assert (raw_chk.tag == slot_tag_q[k] && raw_chk.macrotag == slot_macro_q[k])
+                            else $fatal(1, "Retirement BRAM slot%0d tag/macro mismatch: got (%04x,%04x) exp (%04x,%04x)",
+                                        k, raw_chk.tag, raw_chk.macrotag, slot_tag_q[k], slot_macro_q[k]);
+                    end
+                end
+`endif
+                for (int k = 0; k < RETIRE_LANES; k++) begin
+                    if (2'(k) < kept_count)
+                        slot_tag_q[k] <= slot_tag_q[2'(k) + total_accept];
+                    else if (2'(k) < next_total_c)
+                        slot_tag_q[k] <= fill_base + {14'd0, 2'(k) - kept_count};
                 end
             end
 
@@ -274,14 +391,22 @@ module retire_data
             if (starting || remaining_q != 0)
                 next_slot_q <= rob_add_wrap(starting ? start_slot : next_slot_q, {4'd0, fill_count});
             valid_q <= next_valid_c;
+            slot_is_bram_q <= next_is_bram_c;
+            for (int k = 0; k < RETIRE_LANES; k++) begin
+                if (slot_we_c[k]) slot_macro_q[k] <= next_slot_macro_c[k];
+                slot_bram_idx_q[k] <= next_bram_idx_c[k];
+            end
         end
     end
 
-    // 92: resetless CE-gated retirement payload registers (prune lanes >= RETIRE_LANES).
+    // 92: resetless CE-gated retirement payload registers (prune lanes >= RETIRE_LANES;
+    // when COMMIT_BRAM=1, newly-read slots stay in BRAM DO registers and only kept slots
+    // capture into `slot_q` when `save_bram_c` advances the BRAM read port).
     for (genvar k = 0; k < 3; k++) begin : gen_payload_slots
         if (k < RETIRE_LANES) begin : active_slot
             always_ff @(posedge clk) begin : register_payload_slots
-                if (reset_n && !clear && slot_we_c[k]) slot_q[k] <= next_slot_c[k];
+                if (reset_n && !clear && slot_we_c[k] && (!COMMIT_BRAM || !next_is_bram_c[k]))
+                    slot_q[k] <= next_slot_c[k];
             end
             always_ff @(posedge clk) begin : register_payload_rob_slots
                 if (!reset_n) begin

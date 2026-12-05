@@ -46,8 +46,7 @@
 .endmacro
 
 .macro BSWAP_REGISTER
-    TMP0 := MOVE.DSZ32(ZERO_VAL, @REG_op)
-    @REG_op := BSWAP(ZERO_VAL, TMP0)
+    @REG_op := BSWAP(ZERO_VAL, @REG_op)
 .endmacro
 
 .macro BTC_REGISTER_IMMEDIATE

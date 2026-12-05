@@ -63,8 +63,11 @@ module id_input_buffer
     input  logic        input_grab_valid,
     input  logic [4:0]  input_grab_end_offset,
     input  logic [31:0] input_grab_target,
+    input  logic [1:0]  input_grab_kind = 2'd0,
     output logic        grabbed_valid,
     output logic        [31:0] grabbed_target,
+    output logic [1:0]  grabbed_kind,
+    output logic [31:0] grabbed_call_ret_pc,
 
     // Prefetch hint: a predicted-taken branch lies at or after the cursor in
     // this window. It is deliberately not the steered lane's exact prediction.
@@ -109,6 +112,10 @@ module id_input_buffer
     logic [15:0] input_last, last_complete, f_in_range;
     logic [4:0]  f_next_start[16];
     (* extract_reset = "no" *) logic [4:0] next_start_q[16];
+    logic [4:0]  f_next2_start[16];
+    (* extract_reset = "no" *) logic [4:0] next2_start_q[16];
+    logic [4:0]  f_byte_end_bi[16];
+    (* extract_reset = "no" *) logic [4:0] byte_end_bi_q[16];
     logic [3:0]  f_byte_len[16];
     (* extract_reset = "no" *) logic [3:0] byte_len_q[16];
     logic [15:0] f_byte_len_ok;
@@ -235,15 +242,19 @@ module id_input_buffer
             f_byte_has_modrm[i]  = FAST_MODRM_HINTS && (fetch_window.marks[i].opcode ? raw_pos_modrm[i] : raw_pos_modrm[(i + 1) & 15]);
             f_byte_single_pfx[i] = (i < 15) && f_in_range[i] && !fetch_window.marks[i].opcode &&
                                    f_in_range[i + 1] && fetch_window.marks[i + 1].opcode;
+            f_byte_end_bi[i]     = {1'b0, fetch_head_offset} + {1'b0, last_pos};
+        end
+        for (int i = 0; i < 16; i++) begin
+            f_next2_start[i] = (DECODE_WIDTH >= 3 && !f_next_start[i][4]) ?
+                f_next_start[f_next_start[i][3:0]] : 5'd16;
         end
     end
 
-    // 15: compute D2 start directly from registered `next_start_q[offsets[1]]` and slice
-    // 4-byte opcode/ModRM/SIB windows on demand per active decode lane (saves 16x 32b FFs
-    // and 16x 16:1x32b Stage-14L shifters off the ILD -> ISB -> IB capture path).
+    // 15: read D1 and D2 starts directly from registered `next_start_q` / `next2_start_q`
+    // in parallel (T2: eliminates serial `next_start_q -> offsets[1] -> next_start_q` hop).
     assign offsets[0] = {1'b0, cursor_q};
     assign offsets[1] = (DECODE_WIDTH >= 2) ? next_start_q[cursor_q] : 5'd16;
-    assign offsets[2] = (DECODE_WIDTH >= 3 && !offsets[1][4]) ? next_start_q[offsets[1][3:0]] : 5'd16;
+    assign offsets[2] = (DECODE_WIDTH >= 3) ? next2_start_q[cursor_q] : 5'd16;
     assign primary_opc_bytes    = 32'(window_bytes_q >> (byte_opc_abs_q[cursor_q] * 8));
     assign secondary1_opc_bytes = (DECODE_WIDTH >= 2) ? 32'(window_bytes_q >> (byte_opc_abs_q[offsets[1][3:0]] * 8)) : 32'd0;
     assign secondary2_opc_bytes = (DECODE_WIDTH >= 3) ? 32'(window_bytes_q >> (byte_opc_abs_q[offsets[2][3:0]] * 8)) : 32'd0;
@@ -332,7 +343,7 @@ module id_input_buffer
     logic [2:0]  lane_inwin_ok, lane_spec_hit, lane_spec_grab_ok, lane_grab_hit;
     logic [3:0]  lane_inwin_off[3];
     logic [3:0]  take_off4;
-    logic        take_in_window_local, target_grab_ready, take_from_ifbr, target_grab_sync_q;
+    logic        take_in_window_local, target_grab_ready, take_from_ifbr, grab_sync_arm_q;
     always_comb begin : in_window_take_eval
         logic [2:0] lane_take_raw, lane_take_hit;
         lane_take_raw    = consume_taken_lane & lane_inwin_ok;
@@ -433,7 +444,7 @@ module id_input_buffer
         take_from_ifbr = |lane_grab_hit;
     end
     assign take_in_window = take_in_window_local || take_from_ifbr;
-    assign target_grab_sync = target_grab_sync_q;
+    assign target_grab_sync = grab_sync_arm_q && !grabbed_valid;
 
     assign primary_drains = consume_primary_length == views[0].length &&
         views[0].length == remaining_bytes;
@@ -656,16 +667,15 @@ module id_input_buffer
     always_comb begin : precompute_lane_cond_match
         for (int ln = 0; ln < 3; ln++) begin
             if (ln < DECODE_WIDTH && (SPEC_COND_EN || LOOP_PRED_EN)) begin
-                logic [5:0] ln_blk_idx;
-                ln_blk_idx = 6'(window_head_offset_q) +
-                    6'(decode_window.lanes[ln].offset + decode_window.lanes[ln].length - 5'd1);
+                logic [4:0] ln_blk_idx;
+                ln_blk_idx = byte_end_bi_q[offsets[ln][3:0]];
                 for (int e = 0; e < SPEC_COND_ENTRIES; e++) begin
-                    lane_cond_match[ln][e] = SPEC_COND_EN && !ln_blk_idx[5] &&
+                    lane_cond_match[ln][e] = SPEC_COND_EN && !offsets[ln][4] && views[ln].complete &&
                         spec_blk_match_q[ln_blk_idx[4]][e] &&
                         (spec_pc_q[e][3:0] == ln_blk_idx[3:0]);
                 end
                 for (int e = 0; e < LOOP_ENTRIES; e++) begin
-                    lane_loop_match[ln][e] = LOOP_PRED_EN && !ln_blk_idx[5] &&
+                    lane_loop_match[ln][e] = LOOP_PRED_EN && !offsets[ln][4] && views[ln].complete &&
                         loop_blk_match_q[ln_blk_idx[4]][e] &&
                         (loop_pc_q[e][3:0] == ln_blk_idx[3:0]);
                 end
@@ -1105,16 +1115,14 @@ module id_input_buffer
     // adds -- steered view PC, instruction end, segment base -- in the
     // cursor -> IFU prediction cone, twelve of the sixteen CARRY8 on the
     // `v11-target-yield` worst path.
-    function automatic btb_prediction_t prediction_at_end(input logic [4:0] end_index);
+    function automatic btb_prediction_t prediction_at_block_idx(input logic [4:0] block_index);
         btb_prediction_t result;
-        logic [5:0] block_index;
         logic       loop_hit, spec_hit;
-        block_index = 6'(window_head_offset_q) + 6'(end_index);
         result = '0;
         loop_hit = 1'b0;
         spec_hit = 1'b0;
         result.restore_ghr = spec_ghr_q;
-        if (!block_index[5] && window_q.predictions[block_index[4]].valid) begin
+        if (window_q.predictions[block_index[4]].valid) begin
             result.train_ghr = window_q.predictions[block_index[4]].ghr;
             for (int e = 0; e < LOOP_ENTRIES; e++) begin
                 if (loop_active_q[e] && loop_blk_match_q[block_index[4]][e] &&
@@ -1199,7 +1207,8 @@ module id_input_buffer
     for (genvar lane = 0; lane < 3; lane++) begin : annotate
         if (lane < DECODE_WIDTH) begin : gen_ann
             decode_diagnostic_t diagnostic;
-            logic [5:0] lane_bi;
+            logic [4:0] lane_bi;
+            assign lane_bi = byte_end_bi_q[offsets[lane][3:0]];
             assign decode_window.lanes[lane].offset = offsets[lane];
             assign decode_window.lanes[lane].length = views[lane].length;
             assign decode_window.lanes[lane].opcode_position = views[lane].opcode_position;
@@ -1213,12 +1222,11 @@ module id_input_buffer
                     (diagnostic == DECODE_NORMAL && views[lane].length <= 8 && window_q.page_fault == 16'd0));
             assign decode_window.lanes[lane].prefixes = views[lane].prefixes;
             assign decode_window.lanes[lane].prediction = valid_q && views[lane].complete ?
-                prediction_at_end(offsets[lane] + views[lane].length - 5'd1) : '0;
+                prediction_at_block_idx(lane_bi) : '0;
             assign decode_window.lanes[lane].fast_hints_valid = FAST_MODRM_HINTS;
             assign decode_window.lanes[lane].fast_escaped     = FAST_MODRM_HINTS && byte_escaped_q[offsets[lane][3:0]];
             assign decode_window.lanes[lane].fast_has_modrm   = FAST_MODRM_HINTS && byte_has_modrm_q[offsets[lane][3:0]];
             // 15: select pre-registered in-window target validity/offset for this lane.
-            assign lane_bi = 6'(window_head_offset_q) + 6'(offsets[lane] + views[lane].length - 5'd1);
             always_comb begin : lane_inwin_select
                 logic loop_hit, spec_hit;
                 lane_inwin_ok[lane]     = 1'b0;
@@ -1227,7 +1235,7 @@ module id_input_buffer
                 lane_spec_grab_ok[lane] = 1'b0;
                 loop_hit = 1'b0;
                 spec_hit = 1'b0;
-                if (valid_q && views[lane].complete && !lane_bi[5] && window_q.predictions[lane_bi[4]].valid) begin
+                if (valid_q && views[lane].complete && window_q.predictions[lane_bi[4]].valid) begin
                     for (int e = 0; e < LOOP_ENTRIES; e++) begin
                         if (LOOP_PRED_EN && loop_active_q[e] && loop_blk_match_q[lane_bi[4]][e] &&
                                 loop_pc_q[e][3:0] == lane_bi[3:0]) begin
@@ -1274,21 +1282,28 @@ module id_input_buffer
 `endif
         if (load_window_ce) window_bytes_q <= fetch_window.bytes;
     end
+    // 14L/15: resetless CE-only window payload in synthesis (always gated by `valid_q` in Stage 15),
+    // reducing unique `{CE, SR}` control sets across marks/predictions/fault metadata.
     always_ff @(posedge clk) begin : buffer_payload_owner
+`ifndef SYNTHESIS
         if (!reset_n) begin
             window_q.marks       <= '0;
-            window_q.count       <= '0;
             window_q.page_fault  <= '0;
             window_q.pf_error    <= '0;
             window_q.predictions <= '0;
-        end else if (load_window_ce) begin
+        end else
+`endif
+        if (load_window_ce) begin
             for (int b = 0; b < 16; b++)
                 window_q.marks[b] <= f_in_range[b] ? fetch_window.marks[b] : '0;
-            window_q.count       <= incoming_complete_end;
             window_q.page_fault  <= fetch_window.page_fault;
             window_q.pf_error    <= fetch_window.pf_error;
             window_q.predictions <= fetch_window.predictions;
         end
+    end
+    always_ff @(posedge clk) begin : buffer_count_owner
+        if (!reset_n) window_q.count <= '0;
+        else if (load_window_ce) window_q.count <= incoming_complete_end;
     end
     // 14L: resetless CE-only precomputed steering tables in synthesis (gated by `valid_q`
     // in Stage 15), keeping `load_window_ce` completely off FF synchronous `/R` pins.
@@ -1297,6 +1312,8 @@ module id_input_buffer
         if (!reset_n) begin
             for (int b = 0; b < 16; b++) begin
                 next_start_q[b]     <= 5'd16;
+                next2_start_q[b]    <= 5'd16;
+                byte_end_bi_q[b]    <= 5'd0;
                 byte_len_q[b]       <= 4'd0;
                 byte_opc_abs_q[b]   <= 4'd0;
                 byte_opc_off_q[b]   <= 4'd0;
@@ -1311,6 +1328,8 @@ module id_input_buffer
         if (load_window_ce) begin
             for (int b = 0; b < 16; b++) begin
                 next_start_q[b]     <= f_next_start[b];
+                next2_start_q[b]    <= f_next2_start[b];
+                byte_end_bi_q[b]    <= f_byte_end_bi[b];
                 byte_len_q[b]       <= f_byte_len[b];
                 byte_opc_abs_q[b]   <= f_byte_opc_abs[b];
                 byte_opc_off_q[b]   <= f_byte_opc_off[b];
@@ -1354,15 +1373,17 @@ module id_input_buffer
 
     // 14L -> 15: one-cycle registered pulse after `load_window` updates `next_window_pc_q`,
     // selecting `advance_pc` in IFBR before `pointer_logic.next_pc_q` catches up.
-    // `target_grab_sync_q` tells IFU to resync `next_pc`/`mark_pc`/`mark_epoch` to
-    // `next_window_pc_q` after a zero-bubble Stage-15 target grab from IFBR.
+    // `grab_sync_arm_q` defers IFU resync while the newly grabbed window itself holds a
+    // predicted-taken branch (`grabbed_valid`), preventing dead fall-through restarts from
+    // erasing resident callee/caller ILD marks on back-to-back CALL/RET `take_from_ifbr`.
     always_ff @(posedge clk) begin : advance_pulse_owner
         if (!reset_n || clear) begin
-            advance_pending_q  <= 1'b0;
-            target_grab_sync_q <= 1'b0;
+            advance_pending_q <= 1'b0;
+            grab_sync_arm_q   <= 1'b0;
         end else begin
-            advance_pending_q  <= load_window_ce;
-            target_grab_sync_q <= !redirect_valid && enable && take_from_ifbr;
+            advance_pending_q <= load_window_ce;
+            grab_sync_arm_q   <= !redirect_valid &&
+                (take_from_ifbr ? enable : (grab_sync_arm_q && grabbed_valid));
         end
     end
 
@@ -1376,15 +1397,25 @@ module id_input_buffer
                 (DECODE_WIDTH >= 2 && consume_paired)  ? cur_c1_k : cur_c0_k;
     end
 
-    // 14L/15: capture grabbed target/offset only on `load_window_ce`; update `grabbed_valid_q`
-    // via unconditional CE=1 `/D` Shannon-expanded `gv_*_k`.
+    // 14L/15: capture grabbed target/offset/kind and CALL return PC only on `load_window_ce`;
+    // update `grabbed_valid_q` via unconditional CE=1 `/D` Shannon-expanded `gv_*_k`.
+    logic [1:0]  grabbed_kind_q;
+    logic [31:0] grabbed_call_ret_pc_q;
+    assign grabbed_kind        = grabbed_kind_q;
+    assign grabbed_call_ret_pc = grabbed_call_ret_pc_q;
     always_ff @(posedge clk) begin : prediction_payload_owner
         if (!reset_n || clear) begin
-            grabbed_target       <= 32'd0;
-            grabbed_end_offset_q <= 5'd0;
+            grabbed_target        <= 32'd0;
+            grabbed_end_offset_q  <= 5'd0;
+            grabbed_kind_q        <= 2'd0;
+            grabbed_call_ret_pc_q <= 32'd0;
         end else if (load_window_ce) begin
-            grabbed_target       <= input_grab_target;
-            grabbed_end_offset_q <= input_grab_end_offset;
+            logic [31:0] call_ret_next;
+            call_ret_next         = fetch_window.pc + 32'(input_grab_end_offset);
+            grabbed_target        <= input_grab_target;
+            grabbed_end_offset_q  <= input_grab_end_offset;
+            grabbed_kind_q        <= input_grab_kind;
+            grabbed_call_ret_pc_q <= code32 ? call_ret_next : {16'd0, call_ret_next[15:0]};
         end
     end
 

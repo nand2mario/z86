@@ -70,7 +70,7 @@ module nextip
     // ---- Stage 11 — fetch-address sources (450 inputs) ----------------------
     fetch_select_t restart_request, prediction_request, demand_request;
     fetch_select_t target_request, target_next_request, sequential_request, lookahead2_request, revisit_request;
-    logic [31:0] prediction_line, revisit_line;
+    logic [31:0] prediction_linear, prediction_line, revisit_line, revisit_linear;
 
     // Pending halves count as resident: never issue the same fill twice.
     function automatic logic half_resident(input logic [31:0] base);
@@ -94,6 +94,7 @@ module nextip
         lookahead2_request = '0;
         revisit_request = '0;
         revisit_line = next_line;
+        revisit_linear = next_linear;
         target_valid_resident = 1'b0;
         target_needs_btb = 1'b0;
         target_next_needs_btb = 1'b0;
@@ -170,6 +171,7 @@ module nextip
         lookahead2_request.lookahead2 = 1'b1;
         lookahead2_request.pc = next2_block_pc;
         revisit_line = next_line;
+        revisit_linear = next_linear;
         // ID's cursor can already point past a grabbed taken branch. Its
         // fall-through is dead even when the bytes are resident: refreshing
         // that offset would replace the prediction needed on a backward grab.
@@ -181,6 +183,7 @@ module nextip
                     revisit_request.valid = 1;
                     revisit_request.pc = next2_block_pc;
                     revisit_line = next2_line;
+                    revisit_linear = next2_linear;
                 end
             end
         end
@@ -190,6 +193,7 @@ module nextip
                 revisit_request.valid = 1;
                 revisit_request.pc = next_block_pc;
                 revisit_line = next_line;
+                revisit_linear = next_linear;
             end
         end
         for (int line = 0; line < LINES; line++) begin
@@ -198,6 +202,7 @@ module nextip
                 revisit_request.valid = 1;
                 revisit_request.pc = next_pc;
                 revisit_line = head_line;
+                revisit_linear = head_linear;
             end
         end
     end
@@ -212,23 +217,41 @@ module nextip
                     state.lines[line].base == base)
                 resident_half = line;
     endfunction
-    assign prediction_line = fetch_line_of(stage13_target, cs_base, a20_enable, code32);
+    assign prediction_linear = cs_base + fetch_offset_mask(stage13_target, code32);
+    assign prediction_line   = a20(prediction_linear, a20_enable) & 32'hfffffff0;
 
     // ---- Stage 11 — priority select (the authored narrow-IFU order) ---------
-    // 11: select the request, then its precomputed line and resident half in
-    // the same order. Compute non-restart linear address in parallel with
-    // `restart_request.valid` so late `recovery_accept` only drives a 2:1 mux.
+    // 11: select the request and its precomputed linear address in parallel
+    // (T4: no post-mux 32-bit `cs_base + pc` adder on the Stage-11 critical path).
     always_comb begin : select_source
         fetch_select_t non_restart_sel;
         logic [31:0] non_restart_lin;
         non_restart_sel = lookahead2_request;
-        if (target_next_request.valid) non_restart_sel = target_next_request;
-        if (revisit_request.valid) non_restart_sel = revisit_request;
-        if (sequential_request.valid) non_restart_sel = sequential_request;
-        if (target_request.valid) non_restart_sel = target_request;
-        if (demand_request.valid) non_restart_sel = demand_request;
-        if (prediction_request.valid) non_restart_sel = prediction_request;
-        non_restart_lin = cs_base + fetch_offset_mask(non_restart_sel.pc, code32);
+        non_restart_lin = next2_linear;
+        if (target_next_request.valid) begin
+            non_restart_sel = target_next_request;
+            non_restart_lin = target_next_request.target_next ? state.target_next_raw_lin : state.target_raw_lin;
+        end
+        if (revisit_request.valid) begin
+            non_restart_sel = revisit_request;
+            non_restart_lin = revisit_linear;
+        end
+        if (sequential_request.valid) begin
+            non_restart_sel = sequential_request;
+            non_restart_lin = next_linear;
+        end
+        if (target_request.valid) begin
+            non_restart_sel = target_request;
+            non_restart_lin = state.target_raw_lin;
+        end
+        if (demand_request.valid) begin
+            non_restart_sel = demand_request;
+            non_restart_lin = head_linear;
+        end
+        if (prediction_request.valid) begin
+            non_restart_sel = prediction_request;
+            non_restart_lin = prediction_linear;
+        end
         selected = restart_request.valid ? restart_request : non_restart_sel;
         linear   = restart_request.valid ? redirect_linear : non_restart_lin;
     end
@@ -267,9 +290,13 @@ module nextip
     end
 
 `ifndef SYNTHESIS
-    // 11 simulation check: the parallel lines equal the selected address's line.
-    always_ff @(posedge clk) if (reset_n && !init_valid && selected.valid)
+    // 11 simulation check: the parallel lines and precomputed linear address agree.
+    always_ff @(posedge clk) if (reset_n && !init_valid && selected.valid) begin
+        assert (linear == (cs_base + fetch_offset_mask(selected.pc, code32)))
+            else $fatal(1, "Next-IP precomputed linear=%h disagrees with cs_base+pc=%h (sel=%h)",
+                        linear, cs_base + fetch_offset_mask(selected.pc, code32), selected);
         assert (physical == (a20(linear, a20_enable) & 32'hfffffff0))
             else $fatal(1, "Next-IP source line disagrees with the selected linear address");
+    end
 `endif
 endmodule

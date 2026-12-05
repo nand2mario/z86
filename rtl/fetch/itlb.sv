@@ -33,10 +33,12 @@ module itlb
     input  logic [31:0] linear,
     output logic [31:0] physical,
     output logic        hit,
-    output logic        miss
+    output logic        miss,
+    output logic        pcd,
+    output logic        pwt
 );
     logic [31:0] arr_linear[1];
-    logic [0:0]  arr_found, arr_u, arr_w_unused, arr_d_unused, arr_pcd_unused, arr_pwt_unused;
+    logic [0:0]  arr_found, arr_u, arr_w_unused, arr_d_unused, arr_pcd, arr_pwt;
     logic [19:0] arr_pfn[1];
     assign arr_linear[0] = linear;
 
@@ -70,16 +72,18 @@ module itlb
         .resp_u         (arr_u),
         .resp_w         (arr_w_unused),
         .resp_d         (arr_d_unused),
-        .resp_pcd       (arr_pcd_unused),
-        .resp_pwt       (arr_pwt_unused)
+        .resp_pcd       (arr_pcd),
+        .resp_pwt       (arr_pwt)
     );
 
-    // 12: apply U/S permission check and select translated PFN when paging is enabled.
+    // 12: apply U/S permission check and select translated PFN/PCD/PWT when paging is enabled.
     always_comb begin : check_itlb_perms
         logic perm_fail;
         perm_fail = user_mode && !arr_u[0];
         physical  = paging_enable ? {arr_pfn[0], linear[11:0]} : linear;
         hit       = !paging_enable || (arr_found[0] && !perm_fail);
         miss      = !hit;
+        pcd       = paging_enable ? arr_pcd[0] : 1'b0;
+        pwt       = paging_enable ? arr_pwt[0] : 1'b0;
     end
 endmodule

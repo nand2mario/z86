@@ -28,6 +28,7 @@ module id
     input  logic reset_n,
     input  logic clear,
     input  logic stream_clear,
+    input  logic micro_redirect_valid = 1'b0,
     input  logic assist_freeze = 1'b0,
     input  logic queue_clear,
     input  logic stop_decode,
@@ -54,6 +55,8 @@ module id
     output logic [31:0] prefetch_pc,
     output logic        hold_sequential,
     output logic [31:0] hold_target,
+    output logic [1:0]  hold_target_kind,
+    output logic [31:0] hold_call_ret_pc,
 
     // RAT/ALLOC-facing interface: up to RENAME_LANES ordered Auops and their macro
     // headers/B/E markers. Consume is a contiguous prefix; unconsumed heads
@@ -69,6 +72,7 @@ module id
     output logic [31:0]             feedback_token[RENAME_LANES],
     input  logic        recovery_active,
     output logic        stream_active,
+    output logic        idq_empty,
 
     // BAC-facing interface: stage-15 facts out, stage-16 addresses and
     // stage-17 header completion back. Redirect replaces only the byte window;
@@ -114,10 +118,15 @@ module id
     output logic                       ms_lookup_valid,
     input  logic                       ms_lookup_ready,
     output z86_uop_alias_pkg::ms_lookup_t  ms_lookup,
+    output logic                       ms_lookup_streaming,
     output logic                       ms_entry_valid,
     input  logic                       ms_row_valid,
     output logic                       ms_row_ready,
     input  z86_uop_alias_pkg::ms_row_t     ms_row,
+    input  logic                       ms_spec_microbr = 1'b0,
+    input  logic                       ms_spec_pred_taken = 1'b0,
+    input  logic                       ms_enter_eom_hold = 1'b0,
+    input  logic                       ms_eom_hold_release = 1'b0,
     output logic                       ms_accept_supported,
     output logic [1:0]                 ms_accept_loop_command,
     input  logic [15:0]                ms_stop_target,
@@ -135,14 +144,16 @@ module id
     logic [31:0] macro_feedback_token;
     logic [5:0] macro_mask;
     logic [2:0] macro_slots;
-    logic [3:0] stream_used;
+    localparam int IDQ_DEPTH = 8;
+    logic [$clog2(IDQ_DEPTH):0] stream_used;
     logic [5:0][1:0] macro_flow;
     logic [4:0] macro_index;
     logic macro_first, macro_last;
     macro_info_t macro_info, pair_info, pair2_info;
     logic input_grab_valid, grabbed_valid, block_taken, block_taken_q;
     logic [4:0] input_grab_end_offset;
-    logic [31:0] input_grab_target, grabbed_target, block_target;
+    logic [1:0] input_grab_kind, grabbed_kind;
+    logic [31:0] input_grab_target, grabbed_target, grabbed_call_ret_pc, block_target;
     (* extract_reset = "no" *) logic [31:0] block_target_q;
     logic [4:0] window_available;
     logic window_taken_ahead;
@@ -160,8 +171,10 @@ module id
         grabbed_valid || block_taken_q || (window_available != 0 && window_taken_ahead);
     assign prefetch_pc = grabbed_valid ? grabbed_target :
         block_taken_q ? block_target_q : window_taken_target;
-    assign hold_sequential = grabbed_valid;
-    assign hold_target = grabbed_target;
+    assign hold_sequential  = grabbed_valid;
+    assign hold_target      = grabbed_target;
+    assign hold_target_kind = grabbed_kind;
+    assign hold_call_ret_pc = grabbed_call_ret_pc;
     logic branch_secondary1_valid, branch_secondary2_valid;
     bac_request_t branch_secondary1, branch_secondary2;
     logic cond_take_valid, cond_take_dir;
@@ -259,8 +272,11 @@ module id
         .input_grab_valid,
         .input_grab_end_offset,
         .input_grab_target,
+        .input_grab_kind,
         .grabbed_valid,
         .grabbed_target,
+        .grabbed_kind,
+        .grabbed_call_ret_pc,
         .taken_ahead            (window_taken_ahead),
         .taken_ahead_target     (window_taken_target),
         .decode_window,
@@ -280,6 +296,7 @@ module id
         input_grab_valid = 0;
         input_grab_end_offset = 0;
         input_grab_target = 0;
+        input_grab_kind = 2'd0;
         block_taken = 0;
         block_target = 0;
         earliest_block = 5'd16;
@@ -304,6 +321,7 @@ module id
                     // Keep PC addition/subtraction off the stage-14 capture path.
                     input_grab_end_offset = byte_offset + 5'd1;
                     input_grab_target = fetch_window.predictions[block].target;
+                    input_grab_kind   = fetch_window.predictions[block].kind;
                 end
             end
         end
@@ -330,7 +348,7 @@ module id
     assign ms_clear = sequence_clear;
     logic simple_eligible, simple_branch_or_taken, simple_in_ready, simple_out_valid;
     logic simple_out_ready;
-    logic simple2_eligible, simple2_in_ready, simple2_out_valid, simple2_out_ready;
+    logic simple2_eligible, simple2_branch_or_taken, simple2_in_ready, simple2_out_valid, simple2_out_ready;
     logic [4:0] view1_length, view2_length;
     logic macro_bac_pending, simple_bac_pending, simple2_bac_pending;
     logic [1:0] macro_bac_token, simple_bac_token, simple2_bac_token;
@@ -415,7 +433,7 @@ module id
             .info_bac_pending(simple2_bac_pending),
             .info_bac_token(simple2_bac_token),
             .eligible(simple2_eligible),
-            .branch_or_taken(),
+            .branch_or_taken(simple2_branch_or_taken),
             .instruction_length(view2_length),
             .branch_valid(branch_secondary2_valid),
             .branch_request(branch_secondary2),
@@ -432,6 +450,7 @@ module id
         assign simple2_bac_pending     = 1'b0;
         assign simple2_bac_token       = 2'd0;
         assign simple2_eligible        = 1'b0;
+        assign simple2_branch_or_taken = 1'b0;
         assign view2_length            = 5'd0;
         assign branch_secondary2_valid = 1'b0;
         assign branch_secondary2       = '0;
@@ -456,7 +475,7 @@ module id
         pair_issue,
         pair2_issue,
         full_prefix_active,
-        (stream_used >= 4'd6),
+        (stream_used >= ($clog2(IDQ_DEPTH)+1)'(IDQ_DEPTH - 2)),
         (ms_row_valid && !ms_row_ready)
     };
     assign pmu_id_events = pmu_id_events_k;
@@ -465,6 +484,7 @@ module id
         .reset_n,
         .clear,
         .stream_clear,
+        .micro_redirect_valid,
         .assist_freeze,
         .stop_decode(stop_decode || redirect_valid || bac_busy),
         .event_inject_valid,
@@ -475,10 +495,15 @@ module id
         .ms_lookup_valid,
         .ms_lookup_ready,
         .ms_lookup,
+        .ms_lookup_streaming,
         .ms_entry_valid,
         .ms_row_valid,
         .ms_row_ready,
         .ms_row,
+        .ms_spec_microbr,
+        .ms_spec_pred_taken,
+        .ms_enter_eom_hold,
+        .ms_eom_hold_release,
         .ms_accept_supported,
         .ms_accept_loop_command,
         .stop_target(ms_stop_target),
@@ -536,10 +561,13 @@ module id
     );
     // 15: 4-1-1 pair/triple selection. Keep simple Auops on sources 4 and 5 so
     // the queue packs sparse valid sources without a variable append mux on the
-    // Auop payload. Suppress D2 whenever D1 is a branch or predicted-taken so
-    // at most one branch enters BAC and no fall-through lane follows a taken branch.
-    assign pair_selected = (DECODE_WIDTH >= 2) && full_pair_eligible && simple_eligible && simple_in_ready;
+    // Auop payload. Allow non-branch D1/D2 pairing behind a quiet predicted not-taken
+    // D0 conditional branch, and suppress D2 whenever D1 is a branch/taken so at most
+    // one branch enters BAC and no fall-through lane follows a taken branch.
+    assign pair_selected = (DECODE_WIDTH >= 2) && full_pair_eligible && simple_eligible && simple_in_ready &&
+        !(branch_primary.fast_cond && simple_branch_or_taken);
     assign pair2_selected = (DECODE_WIDTH >= 3) && pair_selected && !simple_branch_or_taken &&
+        !(branch_primary.fast_cond && simple2_branch_or_taken) &&
         simple2_eligible && simple2_in_ready;
     assign pair_issue = advance_valid && pair_selected;
     assign pair2_issue = advance_valid && pair2_selected;
@@ -555,8 +583,11 @@ module id
         if (reset_n) begin
             assert (!(branch_secondary1_valid && branch_secondary2_valid))
                 else $fatal(1, "Both simple decoders requested BAC in the same clock");
-            assert (!(pair_issue && branch_primary_valid) && !(pair2_issue && branch_secondary1_valid))
-                else $fatal(1, "Paired/tripled decode overlapped an older branch lane");
+            assert (!(pair_issue && branch_primary_valid &&
+                      (!branch_primary.conditional || branch_primary.kind != 2'd1 ||
+                       branch_primary.prediction_taken || branch_secondary1_valid || branch_secondary2_valid)) &&
+                    !(pair2_issue && branch_secondary1_valid))
+                else $fatal(1, "Paired/tripled decode overlapped an incompatible branch lane");
             if (pair2_issue)
                 assert(advance_pc == decode_window.pc + 32'(decode_window.lanes[2].offset) + 32'(view2_length))
                     else $fatal(1, "Tripled successor fall-through disagrees with ID advance");
@@ -589,22 +620,25 @@ module id
     assign pair_info = decode_macro_header(simple_metadata);
     assign pair2_info = decode_macro_header(simple2_metadata);
     // Recovery can finish the tail already admitted to the queue. It may
-    // not start another macro. Queue clear cancels the complete stream owner.
-    assign stream_valid = macro_valid && (!recovery_active || stream_active);
-    assign macro_ready = stream_ready && (!recovery_active || stream_active);
+    // not start another macro. Queue clear cancels the complete stream owner;
+    // JEClear micro_redirect_valid flushes wrong-path queue entries while keeping stream_active=1.
+    assign stream_valid = macro_valid && !micro_redirect_valid && (!recovery_active || stream_active);
+    assign macro_ready = stream_ready && !micro_redirect_valid && (!recovery_active || stream_active);
+    assign idq_empty = (stream_used == '0);
     // 16: track open multi-row stream ownership at queue admission.
     always_ff @(posedge clk) begin
         if (!reset_n || queue_clear) stream_active <= 0;
+        else if (micro_redirect_valid) stream_active <= 1'b1;
         else if (macro_valid && macro_ready) begin
             assert (macro_first == !stream_active)
                 else $fatal(1, "Decoder stream changed macro ownership");
             stream_active <= !macro_last;
         end
     end
-    id_output_queue #(.LANES(RENAME_LANES), .DECODE_WIDTH(DECODE_WIDTH)) output_queue (
+    id_output_queue #(.LANES(RENAME_LANES), .DECODE_WIDTH(DECODE_WIDTH), .DEPTH(IDQ_DEPTH)) output_queue (
         .clk,
         .reset_n             (reset_n),
-        .clear               (queue_clear),
+        .clear               (queue_clear || micro_redirect_valid),
         .input_valid         (stream_valid),
         .input_ready         (stream_ready),
         .input_uops          (macro_uops),

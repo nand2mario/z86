@@ -334,8 +334,10 @@ module dispatch_read
     // `branch_*_q` when `execution_valid[BR_PORT] && u.kind == U_BR`).
     assign branch_capture_p1 = !execution_valid[BR_PORT] || execution_consume[BR_PORT];
     assign branch_nlip_q = branch_train_pc_q;
-    // 32 -> 33: capture branch context and pre-decremented BTB train PC alongside P1 JEU handoff.
-    always_ff @(posedge clk) begin
+    // 32 -> 33: capture branch context and pre-decremented BTB train PC alongside P1 JEU handoff
+    // (resetless in synthesis; `ieu` only reads `branch_*_q` when `execution_valid[BR_PORT] && U_BR`).
+    always_ff @(posedge clk) begin : capture_branch_context
+`ifndef SYNTHESIS
         if (!reset_n || init_valid) begin
             branch_nextip_q <= 0;
             branch_train_pc_q <= 32'hffff_ffff;
@@ -348,7 +350,9 @@ module dispatch_read
             branch_restore_ghr_q <= 11'd0;
             branch_static_target_q <= 0;
             branch_last_tag_q <= 0;
-        end else if (branch_capture_p1) begin
+        end else
+`endif
+        if (branch_capture_p1) begin
             branch_nextip_q <= macro_dispatch_nextip;
             branch_train_pc_q <= macro_dispatch_nlip - 32'd1;
             branch_prediction_q <= macro_dispatch_predicted;

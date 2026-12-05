@@ -437,12 +437,13 @@ def _classifier_branch(rows: list[dict], *, simple_only: bool) -> list[str]:
         ("fast_pair_el", "direct 1-bit simple-decoder pair eligibility.", lambda r, c, pe: bool(pe)),
         (
             "fast_prim_el",
-            "direct 1-bit primary-decoder pair eligibility.",
+            "direct 1-bit primary-decoder pair eligibility (non-branches and quiet relative Jcc).",
             lambda r, c, pe: (
                 r["route"] in ("xlat1", "xlat4")
                 and 0 < (c & 31) <= 4
                 and bool(c & (1 << 21))
-                and not (c & ((3 << 15) | (1 << 20) | (1 << 22)))
+                and (not (c & (3 << 15)) or (((c >> 15) & 3) == 1 and bool(c & (1 << 17))))
+                and not (c & ((1 << 20) | (1 << 22)))
             ),
         ),
         ("fast_route_0", "direct route[0] decode.", lambda r, c, pe: bool(ROUTES[r["route"]] & 1)),
@@ -872,28 +873,36 @@ module cuop_tables #(parameter string IMAGE_DIR = ".") (
         end
     end
     // 15 -> 16: reset/kill clears ownership independently of the ROM payload.
+    // T6: capture out_error/out_context/out_route_q/row_q unconditionally on `in_ready`
+    // (no `in_valid` on CE, no `reset || kill` on /R in synthesis) to sever `rat_clear`
+    // and `resume_matches` from the 20-replica `out_route_q` / `row_q` control pins.
     always_ff @(posedge clk) begin
         if (reset || kill) begin
             out_valid    <= 0;
             skid_valid_q <= 0;
-            out_error    <= 0;
-            out_context  <= 0;
-            out_route_q  <= 0;
-            row_q        <= 0;
         end else begin
             if (out_valid && !out_ready)
                 skid_valid_q <= 1'b1;
             else if (out_ready)
                 skid_valid_q <= 1'b0;
-            if (in_ready) begin
+            if (in_ready)
                 out_valid <= in_valid;
-                if (in_valid) begin
-                    out_error   <= !row_legal;
-                    out_context <= in_context;
-                    out_route_q <= in_route;
-                    row_q       <= in_row;
-                end
-            end
+        end
+    end
+    always_ff @(posedge clk) begin
+`ifndef SYNTHESIS
+        if (reset || kill) begin
+            out_error    <= 0;
+            out_context  <= 0;
+            out_route_q  <= 0;
+            row_q        <= 0;
+        end else
+`endif
+        if (in_ready) begin
+            out_error   <= !row_legal;
+            out_context <= in_context;
+            out_route_q <= in_route;
+            row_q       <= in_row;
         end
     end
     // 16: mux skid vs live BRAM output, align pure-word predecode.

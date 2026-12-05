@@ -84,6 +84,91 @@ module btb_cache
         return p[0] ? {1'b1, p[2]} : {1'b0, p[1]};
     endfunction
 
+    typedef struct packed {
+        logic        hit;
+        logic        taken;
+        logic [3:0]  end_off;
+        logic [1:0]  kind;
+        logic [31:0] target;
+    } btb_cand_t;
+
+    function automatic void btb_cmp_swap(inout btb_cand_t a, inout btb_cand_t b);
+        if (b.taken && (!a.taken || (b.end_off < a.end_off))) begin
+            btb_cand_t tmp;
+            tmp = a;
+            a   = b;
+            b   = tmp;
+        end
+    endfunction
+
+    // 5-comparator odd-even sorting network across all 4 BTB ways in the 16B set:
+    // s[0] is the earliest taken branch >= lookup_pc[3:0] (2 comparator levels);
+    // s[1]/s[2] cache up to two additional static unconditional CALL/JMPs (`kind[1]==1`)
+    // so multi-CALL 16B lines never stall on BTB revisits, while any dynamic Jcc/RET
+    // (`kind[1]==0`) beyond s[0] sets `has_more_taken=1` so BTB re-probes live GHR/BHR/RSB.
+    function automatic btb_block_t pack_sorted_btb_ways(
+        input btb_block_t base_res,
+        input btb_cand_t  c0,
+        input btb_cand_t  c1,
+        input btb_cand_t  c2,
+        input btb_cand_t  c3
+    );
+        btb_block_t r;
+        btb_cand_t c_arr[4];
+        btb_cand_t s0, s1, s2, s3;
+        logic      any_dyn_after_s0, ret_nt_found;
+        logic [3:0] ret_nt_off;
+        r  = base_res;
+        c_arr[0] = c0; c_arr[1] = c1; c_arr[2] = c2; c_arr[3] = c3;
+        s0 = c0; s1 = c1; s2 = c2; s3 = c3;
+        btb_cmp_swap(s0, s1);
+        btb_cmp_swap(s2, s3);
+        btb_cmp_swap(s0, s2);
+        btb_cmp_swap(s1, s3);
+        btb_cmp_swap(s1, s2);
+        ret_nt_found = 1'b0;
+        ret_nt_off   = 4'd0;
+        any_dyn_after_s0 = 1'b0;
+        for (int w = 0; w < 4; w++) begin
+            if (c_arr[w].hit && c_arr[w].kind == 2'b01 &&
+                (!ret_nt_found || c_arr[w].end_off < ret_nt_off)) begin
+                ret_nt_found = 1'b1;
+                ret_nt_off   = c_arr[w].end_off;
+            end
+            if (s0.taken && c_arr[w].hit && (c_arr[w].end_off > s0.end_off) && !c_arr[w].kind[1])
+                any_dyn_after_s0 = 1'b1;
+        end
+        if (s0.taken) begin
+            r.taken      = 1'b1;
+            r.end_offset = s0.end_off;
+            r.kind       = s0.kind;
+            r.target     = s0.target;
+        end else if (ret_nt_found) begin
+            r.taken      = 1'b0;
+            r.end_offset = ret_nt_off;
+            r.kind       = 2'b01;
+            r.target     = 32'd0;
+        end
+        if ((DECODE_WIDTH > 1) && s0.taken && !any_dyn_after_s0 && s1.taken && s1.kind[1]) begin
+            r.taken2      = 1'b1;
+            r.end_offset2 = s1.end_off;
+            r.kind2       = s1.kind;
+            r.target2     = s1.target;
+            if (s2.taken && s2.kind[1]) begin
+                r.taken3         = 1'b1;
+                r.end_offset3    = s2.end_off;
+                r.kind3          = s2.kind;
+                r.target3        = s2.target;
+                r.has_more_taken = s3.taken;
+            end else begin
+                r.has_more_taken = s2.taken;
+            end
+        end else begin
+            r.has_more_taken = s0.taken && (any_dyn_after_s0 || s1.taken);
+        end
+        return r;
+    endfunction
+
     generate
     if (SYNC_READ) begin : gen_bram
         // 2048-entry (SET_BITS=9 -> 512 sets x 4 ways, 62b <= 72b RAMB36E2, 35b <= 36b RAMB18E2)
@@ -257,22 +342,16 @@ module btb_cache
         assign s1_pat_word_eff     = !s1_set_dirty          ? {3'd0, 32'haaaa_aaa9} :
                                      fwd_s1_pat_match_q     ? fwd_pat_word_q : train_pat_raw;
 
-        // Stage 12: parallel 4-way tag/pattern/gshare eval + 2-level binary earliest-taken tree.
+        // Stage 12: parallel 4-way tag/pattern/gshare eval + 5-swap earliest-3 taken network.
         always_comb begin : stage12_lookup_eval
-            logic [3:0]  w_tag_hit, w_ge_pc, w_hit, w_earlier, w_taken;
-            logic [3:0]  w_end[4];
-            logic [1:0]  w_kind[4];
-            logic [31:0] w_target[4];
-            logic        pick01_1, pick23_3, pick_hi;
-            logic        t01_taken, t23_taken;
-            logic [3:0]  t01_end, t23_end;
-            logic [1:0]  t01_kind, t23_kind;
-            logic [31:0] t01_target, t23_target;
+            logic [3:0] w_tag_hit, w_ge_pc, w_hit, w_earlier;
+            btb_cand_t  w_cand[4];
+            btb_block_t base_r;
 
-            lookup_result = '0;
-            lookup_result.valid = 1'b1;
-            lookup_result.linear_base = {lookup_pc[31:4], 4'b0};
-            lookup_result.ghr = lookup_ghr_q;
+            base_r = '0;
+            base_r.valid = 1'b1;
+            base_r.linear_base = {lookup_pc[31:4], 4'b0};
+            base_r.ghr = lookup_ghr_q;
 
             for (int way = 0; way < 4; way++) begin
                 automatic logic [1:0] w_loc_st;
@@ -287,33 +366,17 @@ module btb_cache
                 w_ge_pc[way]   = (lookup_way_eff[way].tag[3:0] >= lookup_pc[3:0]);
                 w_hit[way]     = w_tag_hit[way] && w_ge_pc[way];
                 w_earlier[way] = w_tag_hit[way] && !w_ge_pc[way];
-                w_taken[way]   = w_hit[way] && predict_taken(lookup_way_eff[way].kind, w_eff_st);
-                w_end[way]     = lookup_way_eff[way].tag[3:0];
-                w_kind[way]    = lookup_way_eff[way].kind;
-                w_target[way]  = predict_target(lookup_way_eff[way].kind, lookup_way_eff[way].target);
+                w_cand[way].hit     = w_hit[way];
+                w_cand[way].taken   = w_hit[way] && predict_taken(lookup_way_eff[way].kind, w_eff_st);
+                w_cand[way].end_off = lookup_way_eff[way].tag[3:0];
+                w_cand[way].kind    = lookup_way_eff[way].kind;
+                w_cand[way].target  = predict_target(lookup_way_eff[way].kind, lookup_way_eff[way].target);
                 if (w_hit[way])
-                    lookup_result.hit_marks[w_end[way]] = 1'b1;
+                    base_r.hit_marks[w_cand[way].end_off] = 1'b1;
             end
-
-            pick01_1   = w_taken[1] && (!w_taken[0] || (w_end[1] < w_end[0]));
-            t01_taken  = w_taken[0] || w_taken[1];
-            t01_end    = pick01_1 ? w_end[1]    : w_end[0];
-            t01_kind   = pick01_1 ? w_kind[1]   : w_kind[0];
-            t01_target = pick01_1 ? w_target[1] : w_target[0];
-
-            pick23_3   = w_taken[3] && (!w_taken[2] || (w_end[3] < w_end[2]));
-            t23_taken  = w_taken[2] || w_taken[3];
-            t23_end    = pick23_3 ? w_end[3]    : w_end[2];
-            t23_kind   = pick23_3 ? w_kind[3]   : w_kind[2];
-            t23_target = pick23_3 ? w_target[3] : w_target[2];
-
-            pick_hi                  = t23_taken && (!t01_taken || (t23_end < t01_end));
-            lookup_result.taken      = t01_taken || t23_taken;
-            lookup_result.end_offset = lookup_result.taken ? (pick_hi ? t23_end    : t01_end)    : 4'd0;
-            lookup_result.kind       = lookup_result.taken ? (pick_hi ? t23_kind   : t01_kind)   : 2'd0;
-            lookup_result.target     = lookup_result.taken ? (pick_hi ? t23_target : t01_target) : 32'd0;
-            // If no BTB entry sits below lookup_pc[3:0], this result already covers [0..end_offset].
-            lookup_result.lookup_offset = (|w_earlier) ? lookup_pc[3:0] : 4'd0;
+            // If no BTB entry sits below lookup_pc[3:0], this result already covers [0..15].
+            base_r.lookup_offset = (|w_earlier) ? lookup_pc[3:0] : 4'd0;
+            lookup_result = pack_sorted_btb_ways(base_r, w_cand[0], w_cand[1], w_cand[2], w_cand[3]);
         end
 
         // JEU training stage 2: match resident ways, choose tree-PLRU victim, and update BHR/PLRU/pattern/gshare.
@@ -483,31 +546,32 @@ module btb_cache
         // Stage 12: asynchronous 4-way BTB tag/target/BHR lookup for the current fetch block.
         always_comb begin
             logic earlier_any_hit;
-            lookup_result = '0;
-            lookup_result.valid = 1;
-            lookup_result.linear_base = {lookup_pc[31:4], 4'b0};
+            btb_cand_t w_cand[4];
+            btb_block_t base_r;
+            base_r = '0;
+            base_r.valid = 1;
+            base_r.linear_base = {lookup_pc[31:4], 4'b0};
             earlier_any_hit = 1'b0;
             for (int way = 0; way < 4; way++) begin
+                w_cand[way] = '0;
                 if (enable && valid[lookup_pc[SET_BITS+3:4]][way] &&
                         lookup_way[way].tag[TAG_BITS-1:4] == lookup_pc[31:SET_BITS+4]) begin
                     if (lookup_way[way].tag[3:0] >= lookup_pc[3:0]) begin
-                        lookup_result.hit_marks[lookup_way[way].tag[3:0]] = 1;
-                        if (predict_taken(lookup_way[way].kind,
-                                pattern[lookup_pc[SET_BITS+3:4]][lookup_way[way].bhr]) &&
-                                (!lookup_result.taken ||
-                                 lookup_way[way].tag[3:0] < lookup_result.end_offset)) begin
-                            lookup_result.taken = 1;
-                            lookup_result.end_offset = lookup_way[way].tag[3:0];
-                            lookup_result.kind = lookup_way[way].kind;
-                            lookup_result.target = predict_target(lookup_way[way].kind,
-                                lookup_way[way].target);
-                        end
+                        base_r.hit_marks[lookup_way[way].tag[3:0]] = 1;
+                        w_cand[way].hit   = 1'b1;
+                        w_cand[way].taken = predict_taken(lookup_way[way].kind,
+                            pattern[lookup_pc[SET_BITS+3:4]][lookup_way[way].bhr]);
+                        w_cand[way].end_off = lookup_way[way].tag[3:0];
+                        w_cand[way].kind    = lookup_way[way].kind;
+                        w_cand[way].target  = predict_target(lookup_way[way].kind,
+                            lookup_way[way].target);
                     end else begin
                         earlier_any_hit = 1'b1;
                     end
                 end
             end
-            lookup_result.lookup_offset = earlier_any_hit ? lookup_pc[3:0] : 4'd0;
+            base_r.lookup_offset = earlier_any_hit ? lookup_pc[3:0] : 4'd0;
+            lookup_result = pack_sorted_btb_ways(base_r, w_cand[0], w_cand[1], w_cand[2], w_cand[3]);
         end
 
         // JEU branch resolution: probe resident ways at train_pc and select hit or victim way.

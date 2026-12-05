@@ -145,7 +145,7 @@ module perf
                 else                          raw_event_count = ev_q.rep_elements;
             end
             PMU_BR_INST_DECODED: raw_event_count = {5'd0, ev_q.branch_decoded && unhalted_q};
-            PMU_BTB_MISSES:      raw_event_count = {5'd0, ev_q.bac_clear && unhalted_q};
+            PMU_BTB_MISSES:      raw_event_count = {5'd0, ev_q.btb_miss && unhalted_q};
             PMU_BACLEARS:        raw_event_count = {5'd0, ev_q.bac_clear && unhalted_q};
             default:             raw_event_count = 6'd0;
         endcase

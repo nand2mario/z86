@@ -26,8 +26,11 @@ module ild
     input  logic [31:0] response_id,
     input  logic [127:0] response_data,
     input  ild_byte_pre_t [15:0] response_pre = '0,
+    input  logic response_marks_hit,
     output logic mark_busy,
-    output fetch_mark_result_t result
+    output logic carry_active,
+    output fetch_mark_result_t result,
+    output icache_mark_wb_t mark_wb
 );
     localparam int LINES = FETCH_LINES;
 
@@ -128,6 +131,7 @@ module ild
     (* extract_reset = "no" *) logic [31:0] scan_pc_q, blocked_pc_q, result_next_pc_q, wait_carry_pc_q, wait_carry_id_q;
     logic [LINES-1:0] wait_carry_sel_q;
     logic first_q, pause_q, blocked_q, wait_carry_q, use_result_pc, target_second_q, owner_rescan_q;
+    logic owner_mc_ok_q, owner_code32_q, result_mc_ok_q, result_code32_q;
     logic [SCAN_BYTES-1:0] pre_pfx;
     (* extract_reset = "no" *) logic [SCAN_BYTES-1:0] pos_pfx_q;
     logic [4:0]  pre_avail[SCAN_BYTES];
@@ -149,21 +153,23 @@ module ild
     logic [3:0] mark_start_off, res_start_off, seq_start_off;
     logic target_start_marked, target_next_safe;
     logic target_ready, choose_target;
-    (* max_fanout = 32 *) logic capture;
+    (* max_fanout = 32 *) logic capture_raw, capture;
     logic owner_live, next_live, scan_valid, terminal, finish, handoff, handoff_slot, target_handoff_slot;
     logic [31:0] following_pc, handoff_pc, handoff_next_base;
     instruction_byte_mark_t [15:0] raw_block_marks, block_marks;
     logic [15:0] block_mask;
 
-    // 13: overlay same-edge cache fill response onto registered ISB lines for capture.
+    // 13: overlay same-edge cache fill response onto registered ISB lines using
+    // 6-bit id match (decoupled from late `response_marks_hit` -> `capture` only).
     always_comb begin
         byte_view = state_view;
         if (response_valid) begin
             for (int line = 0; line < LINES; line++) begin
-                if (state_view.lines[line].pending && state_view.lines[line].id == response_id) begin
+                if (state_view.lines[line].pending && state_view.lines[line].id[5:0] == response_id[5:0]) begin
                     byte_view.lines[line].valid = 1;
                     byte_view.lines[line].data = response_data;
                     byte_view.lines[line].pre = eff_response_pre;
+                    byte_view.lines[line].marks_cached = 1'b0;
                     byte_view.target_mark_attempted = 0;
                 end
             end
@@ -294,7 +300,7 @@ module ild
         end
         assign target_ready = |target_sel && {1'b0, target_linear[3:0]} < count_of(byte_view.lines, target_sel);
         assign choose_target_pre = state_view.target_valid && target_ready &&
-            (!target_start_marked || state_view.target_next_rescan) &&
+            (!target_start_marked || (state_view.target_next_rescan && (|target_carry_sel))) &&
             !byte_view.target_mark_attempted &&
             !(result_q.valid && result_q.target && result_q.done && result_q.target_epoch == state_view.target_epoch);
         assign choose_target_k = choose_target_pre &&
@@ -341,11 +347,25 @@ module ild
         selection.valid = |selection.block_sel &&
             {1'b0, selection.start_offset} < count_of(byte_view.lines, selection.block_sel);
     end
-    logic wait_carry_active;
+    logic wait_carry_active, cached_tail_wait_carry;
     assign wait_carry_active = wait_carry_q && effective_mark_pc == wait_carry_pc_q &&
         seq_carry_sel == '0 && still_holds(byte_view.lines, wait_carry_sel_q, wait_carry_id_q);
-    assign capture = !owner_q.valid && !pause_q && selection.valid &&
-        (choose_target || ((!blocked_q || effective_mark_pc != blocked_pc_q) && !wait_carry_active));
+    // 13H: a line pre-marked by the L1I mark cache with marks_self_only=1 has already
+    // marked every complete instruction strictly inside bytes 0..15; its trailing split
+    // instruction cannot finish without carry bytes, so stay idle until seq_carry_sel arrives.
+    always_comb begin : check_cached_tail_wait
+        cached_tail_wait_carry = 1'b0;
+        if (L1I_MARK_CACHE_EN && (SCAN_BYTES == 16) && seq_carry_sel == '0) begin
+            for (int line = 0; line < LINES; line++)
+                if (seq_block_sel[line] && byte_view.lines[line].marks_cached &&
+                        byte_view.lines[line].marks_self_only)
+                    cached_tail_wait_carry = 1'b1;
+        end
+    end
+    assign capture_raw = !owner_q.valid && !pause_q && selection.valid &&
+        (choose_target || ((!blocked_q || effective_mark_pc != blocked_pc_q) &&
+                           !wait_carry_active && !cached_tail_wait_carry));
+    assign capture = capture_raw && !(response_valid && response_marks_hit);
 
     assign capture_block_count = count_of(byte_view.lines, selection.block_sel);
     assign capture_count = {1'b0, capture_block_count} +
@@ -646,6 +666,10 @@ module ild
             first_q <= 0;
             target_second_q <= 0;
             owner_rescan_q <= 0;
+            owner_mc_ok_q <= 1'b0;
+            owner_code32_q <= 1'b0;
+            result_mc_ok_q <= 1'b0;
+            result_code32_q <= 1'b0;
             pause_q <= 0;
             blocked_q <= 0;
             wait_carry_q <= 0;
@@ -671,8 +695,9 @@ module ild
                 carry_q <= result_carry_q;
             if (blocked_q && effective_mark_pc != blocked_pc_q) blocked_q <= 0;
             if (wait_carry_q && !wait_carry_active) wait_carry_q <= 0;
-            if (capture) begin
+            if (capture_raw) begin
                 owner_q <= selection;
+                owner_q.valid <= capture;
                 if (SCAN_BYTES == 16) begin
                     bytes_hi_q <= capture_view[255:128];
                     pre_hi_q <= capture_pre[31:16];
@@ -698,6 +723,11 @@ module ild
                 first_q <= 1;
                 target_second_q <= 0;
                 owner_rescan_q <= choose_target && state_view.target_next_rescan;
+                owner_code32_q <= code32;
+                owner_mc_ok_q  <= 1'b1;
+                for (int line = 0; line < LINES; line++)
+                    if (selection.block_sel[line] && byte_view.lines[line].marks_cached)
+                        owner_mc_ok_q <= 1'b0;
                 pos_pfx_q <= pre_pfx;
                 pos_usable_q <= pre_usable;
                 pos_diag_q <= pre_diag;
@@ -722,6 +752,8 @@ module ild
                 result_q.block_mask <= block_mask;
                 result_q.marks <= block_marks;
                 result_q.marked_bytes <= progress;
+                result_mc_ok_q        <= owner_mc_ok_q;
+                result_code32_q       <= owner_code32_q;
                 result_next_pc_q <= following_pc;
                 res_raw_lin_q <= following_raw_lin;
                 res_carry_raw_lin_q <= following_carry_raw_lin;
@@ -781,6 +813,11 @@ module ild
                     owner_q.carry_sel <= handoff_carry_sel;
                     owner_q.carry_id <= id_of(byte_view.lines, handoff_carry_sel);
                     target_second_q <= owner_q.target;
+                    owner_code32_q  <= code32;
+                    owner_mc_ok_q   <= 1'b1;
+                    for (int line = 0; line < LINES; line++)
+                        if (owner_q.carry_sel[line] && byte_view.lines[line].marks_cached)
+                            owner_mc_ok_q <= 1'b0;
                     bytes_hi_q <= handoff_view[255:128];
                     pre_hi_q <= handoff_pre[31:16];
                     count_q <= handoff_count;
@@ -805,6 +842,65 @@ module ild
 
     assign result = result_q;
     assign mark_busy = owner_q.valid || capture || (result_q.valid && result_q.marked_bytes != 0);
+    assign carry_active = owner_q.valid || result_q.valid || carry_q.valid || result_carry_q.valid || scan_carry_q.valid;
+
+    // 13L->L1I: extract self-contained complete instruction marks [first_start .. last_end]
+    // from registered `result_q` for L1I BRAM mark-cache writeback (0 dependency on L-16/L+16).
+    generate
+        if (L1I_MARK_CACHE_EN && (SCAN_BYTES == 16)) begin : gen_mark_wb
+            always_comb begin : build_mark_wb
+                logic [15:0] m_start, m_opcode, m_last;
+                logic        any_diag, has_start, has_last;
+                logic [3:0]  first_start, last_end;
+                m_start   = 16'd0;
+                m_opcode  = 16'd0;
+                m_last    = 16'd0;
+                any_diag  = 1'b0;
+                has_start = 1'b0;
+                has_last  = 1'b0;
+                first_start = 4'd15;
+                last_end    = 4'd0;
+                for (int bi = 0; bi < 16; bi++) begin
+                    if (result_q.block_mask[bi]) begin
+                        m_start[bi]  = result_q.marks[bi].start;
+                        m_opcode[bi] = result_q.marks[bi].opcode;
+                        m_last[bi]   = result_q.marks[bi].last;
+                        if (result_q.marks[bi].unknown || result_q.marks[bi].overlength)
+                            any_diag = 1'b1;
+                    end
+                end
+                for (int bi = 15; bi >= 0; bi--) begin
+                    if (m_start[bi]) begin
+                        has_start   = 1'b1;
+                        first_start = 4'(bi);
+                    end
+                end
+                for (int bi = 0; bi < 16; bi++) begin
+                    if (m_last[bi]) begin
+                        has_last = 1'b1;
+                        last_end = 4'(bi);
+                    end
+                end
+                mark_wb = '0;
+                if (result_q.valid && result_q.has_block_marks && result_mc_ok_q &&
+                        !any_diag && has_start && has_last && (first_start <= last_end)) begin
+                    mark_wb.valid      = 1'b1;
+                    mark_wb.block_id   = result_q.block_id[5:0];
+                    mark_wb.code32     = result_code32_q;
+                    mark_wb.marked_end = {1'b0, last_end} + 5'd1;
+                    for (int bi = 0; bi < 16; bi++) begin
+                        if (bi >= int'(first_start) && bi <= int'(last_end)) begin
+                            mark_wb.start[bi]  = m_start[bi];
+                            mark_wb.opcode[bi] = m_opcode[bi];
+                            mark_wb.last[bi]   = m_last[bi];
+                        end
+                    end
+                end
+            end
+        end else begin : gen_no_mark_wb
+            assign mark_wb = '0;
+        end
+    endgenerate
 endmodule
 
 
@@ -1047,11 +1143,15 @@ endmodule
 
 // Stage-13L one-hot move# propagation chain (US5758116 Figs. 3B, 12): consumes
 // predecoded position properties and resolves all SCAN_BYTES marks in one pass.
+// For SCAN_BYTES == 16, uses 4-nibble carry-select lookahead (4 parallel 4-byte
+// speculative slices per nibble + 3 nibble-level one-hot mux hops, ~8 LUT levels
+// vs. 24+ levels for a 16-byte serial ripple chain).
 module ild_chain
     import z86_pkg::*;
     import z86_fetch_pkg::*;
 #(
-    parameter int SCAN_BYTES = 16
+    parameter int SCAN_BYTES   = 16,
+    parameter bit CARRY_SELECT = 1'b1
 ) (
     input  logic [3:0]                    start_offset,
     input  logic                          start_valid,
@@ -1067,95 +1167,452 @@ module ild_chain
     output logic [5:0]                    marked_to,
     output fetch_ild_carry_t              exit
 );
-    logic [15:0] instruction_start;
+    generate
+        if (SCAN_BYTES == 16 && CARRY_SELECT) begin : gen_csel16
+            typedef struct packed {
+                logic [15:0] move_out;
+                logic        stopped_out;
+                logic [1:0]  stop_off;
+                logic [3:0]  starts;
+                logic [3:0]  lasts;
+            } ild_nib_t;
 
-    // 13L: propagate one-hot move# across predecoded positions and form byte marks.
-    // Track prefix-run state (`in_pfx`) in a 1-bit recurrence alongside `move` instead
-    // of a 16x16 `span_all_pfx` matrix.
-    always_comb begin
-        logic [15:0] move;
-        logic running, stopped, starts_here, in_pfx;
-        logic [4:0] diagnostic_first;
-        logic diagnostic_unknown, diagnostic_over;
-        logic [SCAN_BYTES-1:0] in_pfx_at;
-        byte_marks = '0;
-        instruction_start = '0;
-        marked_to = {2'd0, start_offset};
-        exit = '0;
-        move = entry.valid ? entry.move : 16'd1;
-        running = 1'b0;
-        stopped = !start_valid;
-        starts_here = 1'b0;
-        diagnostic_first = 0;
-        diagnostic_unknown = 0;
-        diagnostic_over = 0;
-        in_pfx = entry.valid && entry.begun;
-        in_pfx_at = '0;
-        for (int at = 0; at < SCAN_BYTES; at++) begin
-            if (6'(at) == {2'd0, start_offset}) running = 1'b1;
-            if (running && !stopped) begin
-                starts_here = move[0];
-                if (starts_here) begin
-                    if (position_available[at] == 5'd0) begin
-                        stopped = 1'b1;
-                        marked_to = 6'(at);
-                    end else if (position_over[at]) begin
-                        instruction_start[at] = 1'b1;
-                        diagnostic_first = 5'(at);
-                        diagnostic_over = 1'b1;
-                        exit.stop = 1'b1;
-                        byte_marks[at].last = 1'b1;
-                        marked_to = 6'(at) + 6'd1;
-                        stopped = 1'b1;
-                    end else if (position_diagnosable[at]) begin
-                        instruction_start[at] = 1'b1;
-                        diagnostic_first = 5'(at);
-                        diagnostic_unknown = 1'b1;
-                        exit.stop = 1'b1;
-                        if (6'(at) + position_opcode_end[at] <= 6'(SCAN_BYTES))
-                            byte_marks[5'(6'(at) + position_opcode_end[at] - 6'd1)].last = 1'b1;
-                        else begin
-                            exit.move = 16'd1 << (6'(at) + position_opcode_end[at] - 6'(SCAN_BYTES));
-                            exit.valid = 1'b1;
+            ild_nib_t nib_spec[4][4];
+
+            // 13L: precompute all 4 speculative first-start entries (s = 0..3)
+            // for each 4-byte nibble in parallel (max 4 serial byte steps).
+            // Defer diagnostic/marked_to arithmetic to a single post-mux evaluator.
+            for (genvar g = 0; g < 4; g++) begin : nib_pre_g
+                for (genvar s = 0; s < 4; s++) begin : nib_pre_s
+                    always_comb begin : eval_nib_slice
+                        logic [15:0] mv;
+                        logic        stp;
+                        ild_nib_t    r;
+                        int          at;
+                        r    = '0;
+                        mv   = 16'd1;
+                        stp  = 1'b0;
+                        at   = 0;
+                        for (int i = s; i < 4; i++) begin
+                            at = g * 4 + i;
+                            if (!stp) begin
+                                if (mv[0]) begin
+                                    if (position_available[at] == 5'd0) begin
+                                        stp        = 1'b1;
+                                        r.stop_off = 2'(i);
+                                    end else if (position_over[at]) begin
+                                        r.starts[i] = 1'b1;
+                                        r.lasts[i]  = 1'b1;
+                                        r.stop_off  = 2'(i);
+                                        stp         = 1'b1;
+                                    end else if (position_diagnosable[at]) begin
+                                        r.starts[i] = 1'b1;
+                                        r.stop_off  = 2'(i);
+                                        stp         = 1'b1;
+                                    end else if (!position_usable[at]) begin
+                                        stp        = 1'b1;
+                                        r.stop_off = 2'(i);
+                                    end else begin
+                                        r.starts[i] = 1'b1;
+                                        mv          = position_load[at];
+                                        r.lasts[i]  = mv[0];
+                                    end
+                                end else begin
+                                    mv         = {1'b0, mv[15:1]};
+                                    r.lasts[i] = mv[0];
+                                end
+                            end
                         end
-                        marked_to = 6'(at) + position_opcode_end[at] > 6'(SCAN_BYTES) ?
-                            6'(SCAN_BYTES) : 6'(at) + position_opcode_end[at];
-                        stopped = 1'b1;
-                    end else if (!position_usable[at]) begin
-                        stopped = 1'b1;
-                        marked_to = 6'(at);
-                    end else begin
-                        instruction_start[at] = 1'b1;
-                        move = position_load[at];
-                        byte_marks[at].last = move[0];
-                    end
-                end else begin
-                    move = {1'b0, move[15:1]};
-                    byte_marks[at].last = move[0];
-                    if (entry.stop && move[0]) begin
-                        exit.stop = 1'b1;
-                        marked_to = 6'(at) + 6'd1;
-                        stopped = 1'b1;
+                        r.move_out    = mv;
+                        r.stopped_out = stp;
+                        nib_spec[g][s] = r;
                     end
                 end
             end
-            byte_marks[at].start = instruction_start[at];
-            if (instruction_start[at]) in_pfx = 1'b1;
-            in_pfx_at[at] = in_pfx;
-            if (in_pfx && !byte_is_prefix[at]) byte_marks[at].opcode = 1'b1;
-            in_pfx = in_pfx && byte_is_prefix[at];
+
+            // 13L: propagate carry across 4 nibbles via one-hot move[3:0] selects,
+            // compute diagnostic/marked_to once on the resolved stop_at, plus
+            // parallel 4-nibble prefix-run lookahead for opcode & exit.begun.
+            always_comb begin : csel_combine
+                logic [15:0] mv_in[5];
+                logic [4:0]  stp_in;
+                logic [3:0]  stop_at_in[5];
+                logic [15:0] instruction_start;
+                logic [15:0] raw_last;
+                logic [3:0]  nib_all_pfx, nib_gen_pfx, in_pfx_in;
+                logic [15:0] in_pfx_at;
+                logic [15:0] mv_s, cur_mv;
+                logic        stp_s, active_g, hit_start, p;
+                logic [1:0]  r0, hit_s;
+                logic [2:0]  rem;
+                logic [3:0]  pre_lasts, stop_at;
+                logic [5:0]  stop_dend;
+                logic        stop_dunk, stop_dover;
+                ild_nib_t    sel;
+                int          at;
+
+                byte_marks        = '0;
+                instruction_start = 16'd0;
+                raw_last          = 16'd0;
+                marked_to         = {2'd0, start_offset};
+                exit              = '0;
+                stp_in            = 5'd0;
+                nib_all_pfx       = 4'd0;
+                nib_gen_pfx       = 4'd0;
+                in_pfx_in         = 4'd0;
+                in_pfx_at         = 16'd0;
+                mv_s              = 16'd0;
+                cur_mv            = 16'd0;
+                stp_s             = 1'b0;
+                active_g          = 1'b0;
+                hit_start         = 1'b0;
+                p                 = 1'b0;
+                r0                = 2'd0;
+                hit_s             = 2'd0;
+                rem               = 3'd0;
+                pre_lasts         = 4'd0;
+                stop_at           = 4'd0;
+                stop_dend         = 6'd0;
+                stop_dunk         = 1'b0;
+                stop_dover        = 1'b0;
+                sel               = '0;
+                at                = 0;
+                for (int k = 0; k < 5; k++) begin
+                    mv_in[k]      = 16'd0;
+                    stop_at_in[k] = 4'd0;
+                end
+                mv_in[0]      = entry.valid ? entry.move : 16'd1;
+                stp_in[0]     = !start_valid;
+                stop_at_in[0] = start_offset;
+
+                if (entry.stop) begin
+                    // Split rejected-opcode tail: shift-only until move hits bit 0 (no new starts).
+                    mv_s  = mv_in[0];
+                    stp_s = stp_in[0];
+                    for (int idx = 0; idx < 16; idx++) begin
+                        if (!stp_s && (4'(idx) >= start_offset)) begin
+                            mv_s = {1'b0, mv_s[15:1]};
+                            if (mv_s[0]) begin
+                                raw_last[idx] = 1'b1;
+                                exit.stop     = 1'b1;
+                                marked_to     = 6'(idx) + 6'd1;
+                                stp_s         = 1'b1;
+                            end
+                        end
+                    end
+                    if (!stp_s) begin
+                        marked_to  = 6'd16;
+                        exit.move  = mv_s;
+                        exit.valid = !mv_s[0];
+                        exit.stop  = 1'b1;
+                    end
+                    stp_in[4] = stp_s;
+                end else begin
+                    for (int g = 0; g < 4; g++) begin
+                        r0       = (start_offset[3:2] == 2'(g)) ? start_offset[1:0] : 2'd0;
+                        rem      = 3'd4 - {1'b0, r0};
+                        cur_mv   = mv_in[g];
+                        active_g = !stp_in[g] && (2'(g) >= start_offset[3:2]);
+
+                        mv_in[g + 1]      = cur_mv;
+                        stp_in[g + 1]     = stp_in[g];
+                        stop_at_in[g + 1] = stop_at_in[g];
+
+                        pre_lasts = 4'b0000;
+                        hit_start = 1'b0;
+                        hit_s     = 2'd0;
+                        sel       = '0;
+                        if (active_g) begin
+                            if (cur_mv[0]) begin
+                                hit_start = 1'b1;
+                                hit_s     = r0;
+                            end else if ((r0 <= 2'd2) && cur_mv[1]) begin
+                                hit_start     = 1'b1;
+                                hit_s         = r0 + 2'd1;
+                                pre_lasts[r0] = 1'b1;
+                            end else if ((r0 <= 2'd1) && cur_mv[2]) begin
+                                hit_start            = 1'b1;
+                                hit_s                = r0 + 2'd2;
+                                pre_lasts[r0 + 2'd1] = 1'b1;
+                            end else if ((r0 == 2'd0) && cur_mv[3]) begin
+                                hit_start    = 1'b1;
+                                hit_s        = 2'd3;
+                                pre_lasts[2] = 1'b1;
+                            end
+
+                            if (hit_start) begin
+                                sel = nib_spec[g][hit_s];
+                                mv_in[g + 1]                = sel.move_out;
+                                stp_in[g + 1]               = sel.stopped_out;
+                                stop_at_in[g + 1]           = {2'(g), sel.stop_off};
+                                instruction_start[g*4 +: 4] = sel.starts;
+                                raw_last[g*4 +: 4]          = sel.lasts | pre_lasts;
+                            end else begin
+                                mv_in[g + 1]       = cur_mv >> rem;
+                                stp_in[g + 1]      = 1'b0;
+                                raw_last[g*4 + 3]  = cur_mv[{1'b0, rem}];
+                            end
+                        end
+                    end
+
+                    if (!stp_in[4]) begin
+                        marked_to  = 6'd16;
+                        exit.move  = mv_in[4];
+                        exit.valid = !mv_in[4][0];
+                        exit.stop  = 1'b0;
+                    end else if (!start_valid) begin
+                        marked_to = {2'd0, start_offset};
+                    end else begin
+                        stop_at = stop_at_in[4];
+                        if (position_available[stop_at] == 5'd0) begin
+                            marked_to = {2'd0, stop_at};
+                        end else if (position_over[stop_at]) begin
+                            stop_dover = 1'b1;
+                            exit.stop  = 1'b1;
+                            marked_to  = {2'd0, stop_at} + 6'd1;
+                        end else if (position_diagnosable[stop_at]) begin
+                            stop_dunk = 1'b1;
+                            exit.stop = 1'b1;
+                            stop_dend = {2'd0, stop_at} + position_opcode_end[stop_at];
+                            marked_to = (stop_dend > 6'd16) ? 6'd16 : stop_dend;
+                            if (stop_dend <= 6'd16)
+                                raw_last[4'(stop_dend - 6'd1)] = 1'b1;
+                            else begin
+                                exit.move  = 16'd1 << (stop_dend - 6'd16);
+                                exit.valid = 1'b1;
+                            end
+                        end else begin
+                            marked_to = {2'd0, stop_at};
+                        end
+                    end
+                end
+
+                // 13L: 4-nibble parallel prefix-run lookahead for opcode & exit.begun.
+                for (int g = 0; g < 4; g++) begin
+                    nib_all_pfx[g] = &byte_is_prefix[g*4 +: 4];
+                    p = 1'b0;
+                    for (int i = 0; i < 4; i++) begin
+                        if (instruction_start[g*4 + i]) p = 1'b1;
+                        p = p && byte_is_prefix[g*4 + i];
+                    end
+                    nib_gen_pfx[g] = p;
+                end
+                in_pfx_in[0] = entry.valid && entry.begun;
+                in_pfx_in[1] = nib_gen_pfx[0] || (in_pfx_in[0] && nib_all_pfx[0]);
+                in_pfx_in[2] = nib_gen_pfx[1] ||
+                               (nib_gen_pfx[0] && nib_all_pfx[1]) ||
+                               (in_pfx_in[0] && nib_all_pfx[0] && nib_all_pfx[1]);
+                in_pfx_in[3] = nib_gen_pfx[2] ||
+                               (nib_gen_pfx[1] && nib_all_pfx[2]) ||
+                               (nib_gen_pfx[0] && nib_all_pfx[1] && nib_all_pfx[2]) ||
+                               (in_pfx_in[0] && nib_all_pfx[0] && nib_all_pfx[1] && nib_all_pfx[2]);
+
+                for (int g = 0; g < 4; g++) begin
+                    p = in_pfx_in[g];
+                    for (int i = 0; i < 4; i++) begin
+                        at = g * 4 + i;
+                        if (instruction_start[at]) p = 1'b1;
+                        in_pfx_at[at]          = p;
+                        byte_marks[at].start   = instruction_start[at];
+                        byte_marks[at].last    = raw_last[at];
+                        byte_marks[at].opcode  = p && !byte_is_prefix[at];
+                        p                      = p && byte_is_prefix[at];
+                    end
+                end
+
+                if ((!stp_in[4] || exit.valid) && in_pfx_at[15] && byte_is_prefix[15]) begin
+                    exit.begun = 1'b1;
+                    if (!stp_in[4]) exit.valid = 1'b1;
+                end
+                if (!entry.stop && stop_dunk)  byte_marks[stop_at].unknown    = 1'b1;
+                if (!entry.stop && stop_dover) byte_marks[stop_at].overlength = 1'b1;
+            end
+
+`ifndef SYNTHESIS
+            // Simulation-only bit-exact equivalence check against serial reference chain.
+            always_comb begin : check_csel16_equiv
+                instruction_byte_mark_t [15:0] ref_marks;
+                logic [5:0]                    ref_mto;
+                fetch_ild_carry_t              ref_exit;
+                logic [15:0]                   ref_mv, ref_istart, ref_ipfx_at;
+                logic                          ref_run, ref_stp, ref_ipfx, ref_dunk, ref_dover;
+                logic [4:0]                    ref_dfirst;
+                ref_marks   = '0;
+                ref_istart  = '0;
+                ref_mto     = {2'd0, start_offset};
+                ref_exit    = '0;
+                ref_mv      = entry.valid ? entry.move : 16'd1;
+                ref_run     = 1'b0;
+                ref_stp     = !start_valid;
+                ref_dfirst  = 5'd0;
+                ref_dunk    = 1'b0;
+                ref_dover   = 1'b0;
+                ref_ipfx    = entry.valid && entry.begun;
+                ref_ipfx_at = '0;
+                for (int at = 0; at < 16; at++) begin
+                    if (6'(at) == {2'd0, start_offset}) ref_run = 1'b1;
+                    if (ref_run && !ref_stp) begin
+                        if (ref_mv[0]) begin
+                            if (position_available[at] == 5'd0) begin
+                                ref_stp = 1'b1;
+                                ref_mto = 6'(at);
+                            end else if (position_over[at]) begin
+                                ref_istart[at] = 1'b1;
+                                ref_dfirst     = 5'(at);
+                                ref_dover      = 1'b1;
+                                ref_exit.stop  = 1'b1;
+                                ref_marks[at].last = 1'b1;
+                                ref_mto        = 6'(at) + 6'd1;
+                                ref_stp        = 1'b1;
+                            end else if (position_diagnosable[at]) begin
+                                ref_istart[at] = 1'b1;
+                                ref_dfirst     = 5'(at);
+                                ref_dunk       = 1'b1;
+                                ref_exit.stop  = 1'b1;
+                                if (6'(at) + position_opcode_end[at] <= 6'd16)
+                                    ref_marks[5'(6'(at) + position_opcode_end[at] - 6'd1)].last = 1'b1;
+                                else begin
+                                    ref_exit.move  = 16'd1 << (6'(at) + position_opcode_end[at] - 6'd16);
+                                    ref_exit.valid = 1'b1;
+                                end
+                                ref_mto = 6'(at) + position_opcode_end[at] > 6'd16 ?
+                                    6'd16 : 6'(at) + position_opcode_end[at];
+                                ref_stp = 1'b1;
+                            end else if (!position_usable[at]) begin
+                                ref_stp = 1'b1;
+                                ref_mto = 6'(at);
+                            end else begin
+                                ref_istart[at]     = 1'b1;
+                                ref_mv             = position_load[at];
+                                ref_marks[at].last = ref_mv[0];
+                            end
+                        end else begin
+                            ref_mv             = {1'b0, ref_mv[15:1]};
+                            ref_marks[at].last = ref_mv[0];
+                            if (entry.stop && ref_mv[0]) begin
+                                ref_exit.stop = 1'b1;
+                                ref_mto       = 6'(at) + 6'd1;
+                                ref_stp       = 1'b1;
+                            end
+                        end
+                    end
+                    ref_marks[at].start = ref_istart[at];
+                    if (ref_istart[at]) ref_ipfx = 1'b1;
+                    ref_ipfx_at[at] = ref_ipfx;
+                    if (ref_ipfx && !byte_is_prefix[at]) ref_marks[at].opcode = 1'b1;
+                    ref_ipfx = ref_ipfx && byte_is_prefix[at];
+                end
+                if (!ref_stp) begin
+                    ref_mto        = 6'd16;
+                    ref_exit.move  = ref_mv;
+                    ref_exit.valid = !ref_mv[0];
+                    ref_exit.stop  = entry.stop;
+                end
+                if ((!ref_stp || ref_exit.valid) && ref_ipfx_at[15] && byte_is_prefix[15]) begin
+                    ref_exit.begun = 1'b1;
+                    if (!ref_stp) ref_exit.valid = 1'b1;
+                end
+                if (ref_dunk)  ref_marks[ref_dfirst].unknown    = 1'b1;
+                if (ref_dover) ref_marks[ref_dfirst].overlength = 1'b1;
+                if (start_valid) begin
+                    assert final (byte_marks === ref_marks && marked_to === ref_mto && exit === ref_exit)
+                        else $fatal(1, "ild_chain 4-nibble carry-select diverged from serial reference: off=%0d entry=%h mto=%0d/%0d exit=%h/%h",
+                                    start_offset, entry, marked_to, ref_mto, exit, ref_exit);
+                end
+            end
+`endif
+        end else begin : gen_ripple
+            logic [15:0] instruction_start;
+
+            // 13L: propagate one-hot move# across predecoded positions and form byte marks.
+            // Track prefix-run state (`in_pfx`) in a 1-bit recurrence alongside `move` instead
+            // of a 16x16 `span_all_pfx` matrix.
+            always_comb begin
+                logic [15:0] move;
+                logic running, stopped, starts_here, in_pfx;
+                logic [4:0] diagnostic_first;
+                logic diagnostic_unknown, diagnostic_over;
+                logic [SCAN_BYTES-1:0] in_pfx_at;
+                byte_marks = '0;
+                instruction_start = '0;
+                marked_to = {2'd0, start_offset};
+                exit = '0;
+                move = entry.valid ? entry.move : 16'd1;
+                running = 1'b0;
+                stopped = !start_valid;
+                starts_here = 1'b0;
+                diagnostic_first = 0;
+                diagnostic_unknown = 0;
+                diagnostic_over = 0;
+                in_pfx = entry.valid && entry.begun;
+                in_pfx_at = '0;
+                for (int at = 0; at < SCAN_BYTES; at++) begin
+                    if (6'(at) == {2'd0, start_offset}) running = 1'b1;
+                    if (running && !stopped) begin
+                        starts_here = move[0];
+                        if (starts_here) begin
+                            if (position_available[at] == 5'd0) begin
+                                stopped = 1'b1;
+                                marked_to = 6'(at);
+                            end else if (position_over[at]) begin
+                                instruction_start[at] = 1'b1;
+                                diagnostic_first = 5'(at);
+                                diagnostic_over = 1'b1;
+                                exit.stop = 1'b1;
+                                byte_marks[at].last = 1'b1;
+                                marked_to = 6'(at) + 6'd1;
+                                stopped = 1'b1;
+                            end else if (position_diagnosable[at]) begin
+                                instruction_start[at] = 1'b1;
+                                diagnostic_first = 5'(at);
+                                diagnostic_unknown = 1'b1;
+                                exit.stop = 1'b1;
+                                if (6'(at) + position_opcode_end[at] <= 6'(SCAN_BYTES))
+                                    byte_marks[5'(6'(at) + position_opcode_end[at] - 6'd1)].last = 1'b1;
+                                else begin
+                                    exit.move = 16'd1 << (6'(at) + position_opcode_end[at] - 6'(SCAN_BYTES));
+                                    exit.valid = 1'b1;
+                                end
+                                marked_to = 6'(at) + position_opcode_end[at] > 6'(SCAN_BYTES) ?
+                                    6'(SCAN_BYTES) : 6'(at) + position_opcode_end[at];
+                                stopped = 1'b1;
+                            end else if (!position_usable[at]) begin
+                                stopped = 1'b1;
+                                marked_to = 6'(at);
+                            end else begin
+                                instruction_start[at] = 1'b1;
+                                move = position_load[at];
+                                byte_marks[at].last = move[0];
+                            end
+                        end else begin
+                            move = {1'b0, move[15:1]};
+                            byte_marks[at].last = move[0];
+                            if (entry.stop && move[0]) begin
+                                exit.stop = 1'b1;
+                                marked_to = 6'(at) + 6'd1;
+                                stopped = 1'b1;
+                            end
+                        end
+                    end
+                    byte_marks[at].start = instruction_start[at];
+                    if (instruction_start[at]) in_pfx = 1'b1;
+                    in_pfx_at[at] = in_pfx;
+                    if (in_pfx && !byte_is_prefix[at]) byte_marks[at].opcode = 1'b1;
+                    in_pfx = in_pfx && byte_is_prefix[at];
+                end
+                if (!stopped) begin
+                    marked_to = 6'(SCAN_BYTES);
+                    exit.move = move;
+                    exit.valid = !move[0];
+                    exit.stop = entry.stop;
+                end
+                if ((!stopped || exit.valid) && in_pfx_at[SCAN_BYTES - 1] && byte_is_prefix[SCAN_BYTES - 1]) begin
+                    exit.begun = 1'b1;
+                    if (!stopped) exit.valid = 1'b1;
+                end
+                if (diagnostic_unknown) byte_marks[diagnostic_first].unknown = 1'b1;
+                if (diagnostic_over) byte_marks[diagnostic_first].overlength = 1'b1;
+            end
         end
-        if (!stopped) begin
-            marked_to = 6'(SCAN_BYTES);
-            exit.move = move;
-            exit.valid = !move[0];
-            exit.stop = entry.stop;
-        end
-        if ((!stopped || exit.valid) && in_pfx_at[SCAN_BYTES - 1] && byte_is_prefix[SCAN_BYTES - 1]) begin
-            exit.begun = 1'b1;
-            if (!stopped) exit.valid = 1'b1;
-        end
-        if (diagnostic_unknown) byte_marks[diagnostic_first].unknown = 1'b1;
-        if (diagnostic_over) byte_marks[diagnostic_first].overlength = 1'b1;
-    end
+    endgenerate
 endmodule

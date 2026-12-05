@@ -75,7 +75,7 @@ module execute_fp_pipe
     logic [META_W-1:0] mul_out_meta;
     fp_result_t        mul_out_res;
 
-    logic              add_out_valid, add_busy, add_early_valid;
+    logic              add_out_valid, add_busy, add_early_valid, add_in_ready, add_rprep_req;
     uop_tag_t          add_out_tag, add_early_tag;
     logic [META_W-1:0] add_out_meta;
     fp_result_t        add_out_res;
@@ -111,14 +111,14 @@ module execute_fp_pipe
     assign mul_base_en     = !mul_out_valid || (!ds_resp_valid && out_ready);
     assign add_base_en     = !add_out_valid || (!ds_resp_valid && !mul_out_valid && out_ready);
     assign mul_want_rprep  = mul_base_en && mul_early_valid;
-    assign add_want_rprep  = add_base_en && add_early_valid;
+    assign add_want_rprep  = add_base_en && add_rprep_req;
     assign ds_rprep_grant  = ds_round_req;
     assign mul_rprep_grant = !ds_round_req && mul_want_rprep && (!add_want_rprep || !rprep_turn_q);
     assign add_rprep_grant = !ds_round_req && add_want_rprep && (!mul_want_rprep ||  rprep_turn_q);
     assign rprep_any_grant = ds_rprep_grant || mul_rprep_grant || add_rprep_grant;
     assign cvt_need_shr    = execute_valid && is_cvt && (op inside {FP_PIPE_SHIFT_EXP, FP_PIPE_CVT_FIX});
     assign mul_pipe_en     = mul_base_en && (!mul_early_valid || mul_rprep_grant);
-    assign add_pipe_en     = add_base_en && (!add_early_valid || add_rprep_grant);
+    assign add_pipe_en     = add_base_en;
     assign cvt_pipe_en     = (!cvt_out_valid || (!ds_resp_valid && !mul_out_valid && !add_out_valid && out_ready)) &&
                              !(cvt_need_shr && rprep_any_grant);
     assign cmp_pipe_en     = !cmp_out_valid || (!ds_resp_valid && !mul_out_valid && !add_out_valid && !cvt_out_valid && out_ready);
@@ -139,7 +139,7 @@ module execute_fp_pipe
         else if (is_rom) execute_ready = rom_pipe_en;
         else if (is_cmp) execute_ready = cmp_pipe_en && denorm_a_ready;
         else if (is_cvt) execute_ready = cvt_pipe_en;
-        else if (is_add) execute_ready = add_pipe_en;
+        else if (is_add) execute_ready = add_in_ready;
         else if (is_mul) execute_ready = mul_pipe_en && denorm_a_ready;
         else if (is_ds)  execute_ready = ds_req_ready && denorm_a_ready;
         else             execute_ready = 1'b1;
@@ -417,6 +417,7 @@ module execute_fp_pipe
         .clear          (clear),
         .pipe_en        (add_pipe_en),
         .in_valid       (request_valid && is_add),
+        .in_ready       (add_in_ready),
         .in_tag         (payload.tag),
         .in_meta        (req_meta),
         .in_is_sub      (op == FP_PIPE_SUB),
@@ -435,7 +436,9 @@ module execute_fp_pipe
         .out_bypass     (add_out_bypass),
         .out_bypass_res (add_out_bypass_res),
         .out_rprep      (add_out_rprep),
+        .rprep_req      (add_rprep_req),
         .out_rprep_in   (add_rprep_in),
+        .rprep_grant    (add_rprep_grant),
         .in_ext_rprep   (shared_rprep_out),
         .early_valid    (add_early_valid),
         .early_tag      (add_early_tag),

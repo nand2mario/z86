@@ -34,10 +34,7 @@ module execute_integer
     // Architectural EFLAGS modification masks & 619 SIGEVENT / CREG.1CF / REG.37 protocol constants.
     localparam logic [31:0] EFLAGS_MOD_MASK         = 32'h003f_7fd5,
                             EFLAGS_MOD_MASK_NO_RF   = 32'h003e_7fd5;
-    localparam logic [8:0]  SIGEVENT_COMPLETE_231   = 9'h0e7,
-                            SIGEVENT_ITLB_FLUSH_204 = 9'h0cc,
-                            SIGEVENT_TASK_EIP_92    = 9'h05c,
-                            SIGEVENT_SYNC_98        = 9'h062;
+    // SIGEVENT_* codes are shared from z86_pkg.sv and cross-checked by microcode/tools/isa.py.
     localparam logic [31:0] CREG1CF_EVENT_COMPLETE  = 32'd1,
                             CREG1CF_IRET_BEGIN      = 32'd4,
                             CREG1CF_IRQ_SHADOW_8    = 32'd8,
@@ -96,9 +93,57 @@ module execute_integer
     assign ea_offset_c = (!payload.u.address.enabled || !payload.u.address.addr32) ?
                          {16'd0, ea_raw_c[15:0]} : ea_raw_c;
 
+    // 33: shared 65-bit funnel shifter for U_DOUBLE_SHIFT (SHLD/SHRD) reused by
+    // both `calculate_bypass` and full `calculate` on Port 0 (`!PORT1_ALU`).
+    logic [31:0] dsh_v32_c, dsh_flags_c;
+    logic [5:0]  dsh_valid_c, dsh_fmask_c;
+    logic        dsh_nz_c;
+    if (!PORT1_ALU) begin : p0_double_shifter
+        always_comb begin : calc_double_shift
+            int width_bits;
+            logic [64:0] w65;
+            logic [5:0]  rsh;
+            logic [32:0] sh33;
+            logic [31:0] a32_d, b32_d, f_d, fl_d, v32_d;
+            a32_d = payload.a[31:0];
+            b32_d = payload.b[31:0];
+            f_d   = unpack_execution_flags(payload.flags);
+            fl_d  = f_d;
+            width_bits = payload.u.size == 1 ? 16 : 32;
+            dsh_nz_c   = |payload.count_packet.count;
+            if (payload.u.size == 1)
+                w65 = payload.u.op[0] ? {16'd0, a32_d[15:0], b32_d[15:0], a32_d[15:0], 1'b0} :
+                                        {17'd0, a32_d[15:0], b32_d[15:0], a32_d[15:0]};
+            else
+                w65 = payload.u.op[0] ? {b32_d, a32_d, 1'b0} : {1'b0, a32_d, b32_d};
+            rsh  = payload.u.op[0] ? {1'b0, payload.count_packet.count} :
+                                     (6'd32 - {1'b0, payload.count_packet.count});
+            sh33 = 33'(w65 >> rsh);
+            v32_d = dsh_nz_c ? (payload.u.op[0] ? sh33[32:1] : sh33[31:0]) : a32_d;
+            dsh_v32_c = v32_d & sizemask(payload.u.size);
+            dsh_valid_c = (payload.count_packet.count == 5'd1) ? 6'h3b : 6'h1b;
+            dsh_fmask_c = dsh_nz_c ? (payload.u.mask & dsh_valid_c) : 6'd0;
+            if (dsh_nz_c) begin
+                fl_d[0] = payload.u.op[0] ? sh33[0] : (payload.u.size == 1 ? sh33[16] : sh33[32]);
+                fl_d[2] = ~^dsh_v32_c[7:0];
+                fl_d[6] = dsh_v32_c == 0;
+                fl_d[7] = dsh_v32_c[width_bits-1];
+                if (payload.count_packet.count == 5'd1)
+                    fl_d[11] = a32_d[width_bits-1] ^ dsh_v32_c[width_bits-1];
+            end
+            dsh_flags_c = fl_d;
+        end
+    end else begin : p1_no_double_shifter
+        assign dsh_v32_c   = 32'd0;
+        assign dsh_flags_c = 32'd0;
+        assign dsh_valid_c = 6'd0;
+        assign dsh_fmask_c = 6'd0;
+        assign dsh_nz_c    = 1'b0;
+    end
+
     // 33: fast EU-bypass payload restricted strictly to `is_eu_bypass_producer`
     // integer kinds (zero dependence on `control_read_data`, `U_SYSTEM`, `U_FLAGS`,
-    // `U_SEG`, `U_BAD`, `U_BIT`, `U_DOUBLE_SHIFT`, `U_BR`, `ALU_SUB_NZ`, `MOV_FLAG_EXTRACT`,
+    // `U_SEG`, `U_BAD`, `U_BIT`, `U_BR`, `ALU_SUB_NZ`, `MOV_FLAG_EXTRACT`,
     // or fault decode; severs `control_registers -> eu_bypass0 -> rs_buffer`).
     always_comb begin : calculate_bypass
         execute_t u;
@@ -232,6 +277,15 @@ module execute_integer
                 else
                     bypass_candidate.local_flags = '{value: pack_flags(f), valid: 6'h3f};
             end
+            U_DOUBLE_SHIFT: if (!PORT1_ALU) begin
+                v = {32'd0, dsh_v32_c};
+                fl = dsh_flags_c;
+                bypass_candidate.flag_mask = dsh_fmask_c;
+                if (dsh_nz_c)
+                    bypass_candidate.local_flags = '{value: pack_flags(dsh_flags_c) & dsh_valid_c, valid: dsh_valid_c};
+                else
+                    bypass_candidate.local_flags = '{value: pack_flags(f), valid: 6'h3f};
+            end
             U_SEXT: begin
                 if (u.op == SEXT_SIGN_WORD) v = {32'd0, a32[15] ? 32'hffff : 32'd0};
                 else if (u.op == SEXT_WORD) v = {32'd0, {16{a32[15]}}, a32[15:0]};
@@ -258,11 +312,14 @@ module execute_integer
     end
 
     // 33: calculate integer/packet/flag result and attached local predicates.
+    // Reuses `bypass_candidate` directly for all single-cycle bypass-eligible ops
+    // so `calculate_bypass` and `calculate` share one single source of truth.
     always_comb begin : calculate
         execute_t u;
         logic [63:0] a, b, v;
-        logic [31:0] a32, b32, f, fl, m, offset, linear, branch_value;
+        logic [31:0] a32, b32, f, fl, m, branch_value;
         logic [7:0] eventcode;
+        logic use_bypass_val;
         u = payload.u;
         a = payload.a;
         b = payload.b;
@@ -272,10 +329,9 @@ module execute_integer
         v = 0;
         fl = f;
         m = 0;
-        offset = 0;
-        linear = 0;
         branch_value = 0;
         eventcode = 0;
+        use_bypass_val = 1'b0;
         supported = 1;
         candidate = '0;
         candidate.tag = payload.tag;
@@ -285,164 +341,89 @@ module execute_integer
             supported = 0;
         end else case (u.kind)
             U_MOV: begin
-                if (PORT1_ALU) begin
+                if (!PORT1_ALU && (u.op inside {MOV_FLAG_EXTRACT, MOV_FLAG_EXTRACT_PREWRITE,
+                                                MOV_CONTROL_REG37, MOV_EVENT_RETURN_IP})) begin
                     case (u.op)
-                        MOV_BSWAP: begin
-                            v = {32'd0, a32[7:0], a32[15:8], a32[23:16], a32[31:24]};
-                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                        MOV_FLAG_EXTRACT, MOV_FLAG_EXTRACT_PREWRITE: begin
+                            v = {32'd0, ((b[0] ? (rrf_flags & ~FM) : 32'd0) | (f & FM) | 32'd2) & sizemask(u.size)};
+                            candidate.local_flags = '{value: 6'h00,
+                                valid: u.op == MOV_FLAG_EXTRACT_PREWRITE ? 6'h00 : 6'h3f};
+                            if (u.op == MOV_FLAG_EXTRACT_PREWRITE && system_flags_written)
+                                eventcode = 8'd255; // E87 does not qualify a post-write version.
                         end
-                        MOV_EXTRACT_HI16: begin
-                            v = {48'd0, a[31:16]};
-                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                        end
-                        MOV_TRANSPORTUIP: begin
-                            v = {32'd0, a32};
-                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                        end
-                        MOV_FPEXTRACT_FLAGS: begin
-                            v = {58'd0, pack_flags(f) & payload.flags_valid};
-                            candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                        end
-                        default: begin
-                            logic top_bit_mov;
-                            v = {32'd0, a32 & sizemask(u.size)};
-                            top_bit_mov = u.size == 2'd0 ? v[7] : u.size == 2'd1 ? v[15] : v[31];
+                        MOV_CONTROL_REG37: begin
+                            logic reg37_open_cmd, reg37_close_cmd, reg37_top;
+                            v = a & sizemask64(u.size);
+                            reg37_top = u.size == 2'd1 ? v[15] : v[31];
                             candidate.local_flags = '{
-                                value: (v[31:0] == 32'd0 ? 6'h08 : 6'h00) | (top_bit_mov ? 6'h10 : 6'h00),
+                                value: (v == 64'd0 ? 6'h08 : 6'h00) | (reg37_top ? 6'h10 : 6'h00),
                                 valid: 6'h3f
                             };
-                        end
-                    endcase
-                end else case (u.op)
-                    MOV_BSWAP: begin
-                        v = {32'd0, a32[7:0], a32[15:8], a32[23:16], a32[31:24]};
-                        candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                    end
-                    MOV_EXTRACT_HI32: begin
-                        v = {32'd0, a[63:32]};
-                        candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                    end
-                    MOV_EXTRACT_HI16: begin
-                        v = {48'd0, a[31:16]};
-                        candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                    end
-                    MOV_CONCAT: begin
-                        int wbits;
-                        wbits = 8 << u.size;
-                        v = ((a & sizemask64(u.size)) << wbits) | (b & sizemask64(u.size));
-                        candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                    end
-                    MOV_WUINSERT_FLAGS: begin
-                        v = a;
-                        candidate.fp_hi = payload.a_fp;
-                        fl = (f & ~FM) | unpack_flags(b[5:0]);
-                        candidate.local_flags = '{value: b[5:0], valid: 6'h3f};
-                        candidate.count_packet = '{valid: 1'b1, size: 2'd0, count: b[4:0]};
-                    end
-                    MOV_FLAG_EXTRACT, MOV_FLAG_EXTRACT_PREWRITE: begin
-                        v = {32'd0, ((b[0] ? (rrf_flags & ~FM) : 32'd0) | (f & FM) | 32'd2) & sizemask(u.size)};
-                        candidate.local_flags = '{value: 6'h00,
-                            valid: u.op == MOV_FLAG_EXTRACT_PREWRITE ? 6'h00 : 6'h3f};
-                        if (u.op == MOV_FLAG_EXTRACT_PREWRITE && system_flags_written)
-                            eventcode = 8'd255; // E87 does not qualify a post-write version.
-                    end
-                    MOV_MOVEMERGEFLGS: begin
-                        v = b & sizemask64(u.size);
-                        candidate.fp_hi = payload.b_fp;
-                        fl = f;
-                        candidate.local_flags.value = pack_flags(f) & payload.flags_valid;
-                        candidate.local_flags.valid = payload.flags_valid;
-                    end
-                    MOV_TRANSPORTUIP: begin
-                        v = {32'd0, a32};
-                        candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                    end
-                    MOV_FPEXTRACT_FLAGS: begin
-                        v = {58'd0, pack_flags(f) & payload.flags_valid};
-                        candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
-                    end
-                    MOV_CONTROL_REG37: begin
-                        logic reg37_open_cmd, reg37_close_cmd, reg37_top;
-                        v = a & sizemask64(u.size);
-                        reg37_top = u.size == 2'd1 ? v[15] : v[31];
-                        candidate.local_flags = '{
-                            value: (v == 64'd0 ? 6'h08 : 6'h00) | (reg37_top ? 6'h10 : 6'h00),
-                            valid: 6'h3f
-                        };
 `ifndef SYNTHESIS
-                        if (!cr0[0] &&
-                            !(a32 inside {32'd28, 32'd32, 32'd44, 32'd48}) &&
-                            !(a32 == REG37_CLOSE && control_protocol.reg37_phase == REG37_IDLE) &&
-                            !(control_protocol.reg37_input inside {32'd28, 32'd32, 32'd44, 32'd48})) begin
-                            reg37_open_cmd = u.size == 2'd2 &&
-                                (a32 inside {REG37_FAR_BRANCH, REG37_IRET, REG37_EVENT_A, REG37_EVENT_B});
-                            reg37_close_cmd = u.size == 2'd2 && a32 == REG37_CLOSE &&
-                                control_protocol.reg37_phase != REG37_IDLE;
-                            if (reg37_open_cmd) begin
-                                if (control_protocol.reg37_phase != REG37_IDLE)
-                                    eventcode = FAULT_UNSUPPORTED;
-                            end else if (reg37_close_cmd) begin
-                                if (control_protocol.reg37_phase != REG37_OPEN) begin
-                                    eventcode = FAULT_UNSUPPORTED;
-                                end else if (control_protocol.reg37_input == REG37_FAR_BRANCH) begin
-                                    if (!(control_protocol.working_cs_ready && control_protocol.cs_base_ready &&
-                                          control_protocol.cs_checked && control_protocol.far_ip_ready))
+                            if (!cr0[0] &&
+                                !(a32 inside {32'd28, 32'd32, 32'd44, 32'd48}) &&
+                                !(a32 == REG37_CLOSE && control_protocol.reg37_phase == REG37_IDLE) &&
+                                !(control_protocol.reg37_input inside {32'd28, 32'd32, 32'd44, 32'd48})) begin
+                                reg37_open_cmd = u.size == 2'd2 &&
+                                    (a32 inside {REG37_FAR_BRANCH, REG37_IRET, REG37_EVENT_A, REG37_EVENT_B});
+                                reg37_close_cmd = u.size == 2'd2 && a32 == REG37_CLOSE &&
+                                    control_protocol.reg37_phase != REG37_IDLE;
+                                if (reg37_open_cmd) begin
+                                    if (control_protocol.reg37_phase != REG37_IDLE)
                                         eventcode = FAULT_UNSUPPORTED;
-                                end else if (control_protocol.reg37_input == REG37_IRET) begin
-                                    if (!(control_protocol.iret_entry_requested && control_protocol.working_cs_ready &&
-                                          control_protocol.cs_base_ready && control_protocol.cs_checked &&
-                                          control_protocol.macro_len_written &&
-                                          control_protocol.macro_len_packet == {segment_cs_limit_plus1, 32'd0}))
+                                end else if (reg37_close_cmd) begin
+                                    if (control_protocol.reg37_phase != REG37_OPEN) begin
                                         eventcode = FAULT_UNSUPPORTED;
-                                end else if (control_protocol.reg37_input inside {REG37_EVENT_A, REG37_EVENT_B}) begin
-                                    if (!(control_protocol.event_completion_requested && control_protocol.cs_copied_r4 &&
-                                          control_protocol.far_ip_ready && control_protocol.cs_base_ready &&
-                                          control_protocol.cs_checked && control_protocol.event_frame_stores == 2'd3))
+                                    end else if (control_protocol.reg37_input == REG37_FAR_BRANCH) begin
+                                        if (!(control_protocol.working_cs_ready && control_protocol.cs_base_ready &&
+                                              control_protocol.cs_checked && control_protocol.far_ip_ready))
+                                            eventcode = FAULT_UNSUPPORTED;
+                                    end else if (control_protocol.reg37_input == REG37_IRET) begin
+                                        if (!(control_protocol.iret_entry_requested && control_protocol.working_cs_ready &&
+                                              control_protocol.cs_base_ready && control_protocol.cs_checked &&
+                                              control_protocol.macro_len_written &&
+                                              control_protocol.macro_len_packet == {segment_cs_limit_plus1, 32'd0}))
+                                            eventcode = FAULT_UNSUPPORTED;
+                                    end else if (control_protocol.reg37_input inside {REG37_EVENT_A, REG37_EVENT_B}) begin
+                                        if (!(control_protocol.event_completion_requested && control_protocol.cs_copied_r4 &&
+                                              control_protocol.far_ip_ready && control_protocol.cs_base_ready &&
+                                              control_protocol.cs_checked && control_protocol.event_frame_stores == 2'd3))
+                                            eventcode = FAULT_UNSUPPORTED;
+                                    end else begin
                                         eventcode = FAULT_UNSUPPORTED;
-                                end else begin
+                                    end
+                                end else if (control_protocol.reg37_phase != REG37_IDLE) begin
                                     eventcode = FAULT_UNSUPPORTED;
                                 end
-                            end else if (control_protocol.reg37_phase != REG37_IDLE) begin
-                                eventcode = FAULT_UNSUPPORTED;
                             end
+`endif
                         end
-`endif
-                    end
-                    MOV_EVENT_RETURN_IP: begin
-                        v = {32'd0, a32};
-                        candidate.local_flags = '{
-                            value: (v == 64'd0 ? 6'h08 : 6'h00) | (a32[31] ? 6'h10 : 6'h00),
-                            valid: 6'h3f
-                        };
+                        MOV_EVENT_RETURN_IP: begin
+                            v = {32'd0, a32};
+                            candidate.local_flags = '{
+                                value: (v == 64'd0 ? 6'h08 : 6'h00) | (a32[31] ? 6'h10 : 6'h00),
+                                valid: 6'h3f
+                            };
 `ifndef SYNTHESIS
-                        if (!cr0[0] && control_protocol.reg37_input != 32'd32 &&
-                            !(control_protocol.reg37_phase == REG37_OPEN &&
-                              (control_protocol.reg37_input inside {REG37_EVENT_A, REG37_EVENT_B}) &&
-                              control_protocol.event_alt_requested && control_protocol.far_ip_ready &&
-                              !control_protocol.event_return_recorded &&
-                              a32 == control_protocol.expected_saved_ip))
-                            eventcode = FAULT_UNSUPPORTED;
+                            if (!cr0[0] && control_protocol.reg37_input != 32'd32 &&
+                                !(control_protocol.reg37_phase == REG37_OPEN &&
+                                  (control_protocol.reg37_input inside {REG37_EVENT_A, REG37_EVENT_B}) &&
+                                  control_protocol.event_alt_requested && control_protocol.far_ip_ready &&
+                                  !control_protocol.event_return_recorded &&
+                                  a32 == control_protocol.expected_saved_ip))
+                                eventcode = FAULT_UNSUPPORTED;
 `endif
-                    end
-                    default: begin
-                        logic top_bit_mov;
-                        v = a & sizemask64(u.size);
-                        top_bit_mov = u.size == 2'd0 ? v[7] : u.size == 2'd1 ? v[15] : u.size == 2'd2 ? v[31] : v[63];
-                        candidate.local_flags = '{
-                            value: (v == 64'd0 ? 6'h08 : 6'h00) | (top_bit_mov ? 6'h10 : 6'h00),
-                            valid: 6'h3f
-                        };
-                    end
-                endcase
+                        end
+                        default: ;
+                    endcase
+                end else begin
+                    use_bypass_val = 1'b1;
+                end
             end
-            U_SET: v = {63'd0, cond(u.op, f)};
+            U_SET: use_bypass_val = 1'b1;
             U_SELECT: begin
                 if (!u.op[4]) begin
-                    logic sel_take;
-                    sel_take = cond(u.op, f);
-                    v = sel_take ? a : b;
-                    if (!PORT1_ALU) candidate.fp_hi = sel_take ? payload.a_fp : payload.b_fp;
-                    candidate.local_flags = '{value: 6'h00, valid: 6'h3f};
+                    use_bypass_val = 1'b1;
                 end else begin
                     logic pe, vm86, vme, pvi, pselect_first;
                     logic [1:0] cpl, iopl;
@@ -575,28 +556,12 @@ module execute_integer
                         };
                     end
                 end else begin
-                    // The reused ALU computes all 32 slices. DSZ bounds the result
-                    // even for full-cell microcode temps consumed by wider probes.
-                    v = {32'd0, alu_result & sizemask(u.size)};
-                    fl = alu_flags;
-                    if (alu_packet) begin
-                        candidate.local_flags.value = pack_flags(alu_flags);
-                        candidate.local_flags.valid = 6'h3f;
-                    end
+                    use_bypass_val = 1'b1;
                 end
             end
-            U_FLAG_MERGE: if (!PORT1_ALU) begin
-                v = b & sizemask64(u.size);
-                candidate.fp_hi = payload.b_fp;
-                candidate.local_flags.value = pack_flags(f) & payload.flags_valid;
-                candidate.local_flags.valid = payload.flags_valid;
-            end
+            U_FLAG_MERGE: if (!PORT1_ALU) use_bypass_val = 1'b1;
             U_EA: begin
-                // Generated LEA and 619 ADDR_ADD use the renamed base/index pair
-                // plus captured displacement (DF-signed when u.op == EA_STRIDE).
-                // Real memory accesses always route through AGU (Ports 2/3).
-                offset = ea_offset_c;
-                v = {32'd0, offset};
+                use_bypass_val = 1'b1;
                 if (!PORT1_ALU && u.op == EA_REG37_FINAL && control_protocol.reg37_phase != REG37_IDLE)
                     eventcode = 8'd255;
             end
@@ -606,7 +571,9 @@ module execute_integer
                 v = {31'd0, cond(u.op, f), branch_value};
             end
             U_MICROBRANCH: begin
-                if (u.op == BR_ABSOLUTE)
+                if (u.counted)
+                    v = {48'd0, cond(u.op, f) ? b32[15:0] : b32[31:16]};
+                else if (u.op == BR_ABSOLUTE)
                     v = {48'd0, a32[15:0]};
                 else if (u.high8)
                     v = cond(u.op, f) ? {48'd0, b32[15:0]} : 64'h0001_0000;
@@ -786,68 +753,14 @@ module execute_integer
                 endcase
                 end
             end
-            U_SHIFT: if (!PORT1_ALU) begin
-                v = {32'd0, shift_result};
-                fl = (f & ~shift_mask) | (shift_flags & shift_mask);
-                candidate.flag_mask = u.mask & pack_flags(shift_mask);
-                if (b32[4:0] != 5'd0)
-                    candidate.local_flags = '{value: pack_flags(fl) & pack_flags(shift_mask), valid: pack_flags(shift_mask)};
-                else
-                    candidate.local_flags = '{value: pack_flags(f), valid: 6'h3f};
-            end
+            U_SHIFT: if (!PORT1_ALU) use_bypass_val = 1'b1;
             U_DOUBLE_SHIFT: if (!PORT1_ALU) begin
-                int width_bits, count_bits;
-                logic [64:0] w65;
-                logic [5:0]  rsh;
-                logic [32:0] sh33;
-                logic [31:0] v32;
-                width_bits = u.size == 1 ? 16 : 32;
-                count_bits = int'(payload.count_packet.count);
-                // Single 65-bit right funnel shifter replaces 4x 64-bit shifters
-                // while preserving E99 16-bit word-stream wrap for counts > 16.
-                if (u.size == 1)
-                    w65 = u.op[0] ? {16'd0, a32[15:0], b32[15:0], a32[15:0], 1'b0} :
-                                    {17'd0, a32[15:0], b32[15:0], a32[15:0]};
-                else
-                    w65 = u.op[0] ? {b32, a32, 1'b0} : {1'b0, a32, b32};
-                rsh  = u.op[0] ? {1'b0, payload.count_packet.count} :
-                                 (6'd32 - {1'b0, payload.count_packet.count});
-                sh33 = 33'(w65 >> rsh);
-                if (count_bits == 0)
-                    v32 = a32;
-                else
-                    v32 = u.op[0] ? sh33[32:1] : sh33[31:0];
-                v32 &= sizemask(u.size);
-                v = {32'd0, v32};
-                candidate.flag_mask = 0;
-                if (count_bits != 0) begin
-                    logic [5:0] dsh_valid;
-                    // E99 qualifies local CF/PF/ZF/SF throughout the word
-                    // stream, including counts >16 (architecturally undefined).
-                    dsh_valid = count_bits == 1 ? 6'h3b : 6'h1b;
-                    candidate.flag_mask = u.mask & dsh_valid;
-                    fl[0] = u.op[0] ? sh33[0] : (u.size == 1 ? sh33[16] : sh33[32]);
-                    fl[2] = ~^v32[7:0];
-                    fl[6] = v32 == 0;
-                    fl[7] = v32[width_bits-1];
-                    if (count_bits == 1) fl[11] = a32[width_bits-1] ^ v32[width_bits-1];
-                    candidate.local_flags = '{value: pack_flags(fl) & dsh_valid, valid: dsh_valid};
-                end else begin
-                    candidate.local_flags = '{value: pack_flags(f), valid: 6'h3f};
-                end
+                use_bypass_val = 1'b1;
                 if (!payload.count_packet.valid ||
                     (!u.flags_local && payload.count_packet.size != u.size))
                     eventcode = 255;
             end
-            U_SEXT: begin
-                if (u.op == SEXT_SIGN_WORD) v = {32'd0, a32[15] ? 32'hffff : 32'd0};
-                else if (u.op == SEXT_WORD) v = {32'd0, {16{a32[15]}}, a32[15:0]};
-                else v = {32'd0, {24{a32[7]}}, a32[7:0]};
-                candidate.local_flags = '{
-                    value: (v[31:0] == 32'd0 ? 6'h08 : 6'h00) | (v[31] ? 6'h10 : 6'h00),
-                    valid: 6'h3f
-                };
-            end
+            U_SEXT: use_bypass_val = 1'b1;
             U_FLAGS: if (!PORT1_ALU) begin
                 candidate.irq_shadow = u.op == FLAGS_STAGE_IRQ && !f[9];
                 v = {32'd0, rrf_flags};
@@ -928,25 +841,29 @@ module execute_integer
             default: begin eventcode = FAULT_UNSUPPORTED; supported = 0; end
         endcase
 
-        // 33: optional in-place partial-register upper-bit merge (Stage-21 RAT elision).
-        // Applied after local_flags/EFLAGS calculation so architectural and microcode
-        // flags strictly reflect the unmerged 8-bit/16-bit operation width.
-        if (u.merge_mode != 2'd0) begin
-            logic [31:0] hi_src;
-            hi_src = u.merge_from_b ? b32 : a32;
-            case (u.merge_mode)
-                2'd1: v = {32'd0, hi_src[31:8], v[7:0]};
-                2'd2: v = {32'd0, hi_src[31:16], v[7:0], hi_src[7:0]};
-                2'd3: v = {32'd0, hi_src[31:16], v[15:0]};
-                default: ;
-            endcase
+        if (use_bypass_val) begin
+            candidate = bypass_candidate;
+        end else begin
+            // 33: optional in-place partial-register upper-bit merge (Stage-21 RAT elision).
+            // Applied after local_flags/EFLAGS calculation so architectural and microcode
+            // flags strictly reflect the unmerged 8-bit/16-bit operation width.
+            if (u.merge_mode != 2'd0) begin
+                logic [31:0] hi_src;
+                hi_src = u.merge_from_b ? b32 : a32;
+                case (u.merge_mode)
+                    2'd1: v = {32'd0, hi_src[31:8], v[7:0]};
+                    2'd2: v = {32'd0, hi_src[31:16], v[7:0], hi_src[7:0]};
+                    2'd3: v = {32'd0, hi_src[31:16], v[15:0]};
+                    default: ;
+                endcase
+            end
+            candidate.data = PORT1_ALU ? {31'd0, v[32:0]} : v;
+            candidate.flags = fl;
         end
         if ((payload.flags_valid & u.required_flags) != u.required_flags) begin
             eventcode = FAULT_UNSUPPORTED;
             candidate.local_flags = '0;
         end
-        candidate.data = PORT1_ALU ? {31'd0, v[32:0]} : v;
-        candidate.flags = fl;
         candidate.fault = eventcode;
     end
 endmodule

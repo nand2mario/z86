@@ -96,28 +96,28 @@ ms_rep_done:
 ; -----------------------------------------------------------------------------
 ms_rep_movs_prefix:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
     TMP9 := BTEST.DSZ32(SystemFlags, #10)
-    U_JCC_T.C(TMP9, ms_rep_movs_scalar)
+    U_JCC_N.C(TMP9, ms_rep_movs_scalar)
     TMP9 := MOVE.DSZ32(M_OPSZ)
     TMP0 := SHR.DSZ32(TMP9, #1)
     TMPB := SHR.DSZ32(#64, TMP0)
     TMP6 := SUB.DSZ32(ECX_ASZ, TMPB)
-    U_JCC_T.B(TMP6, ms_rep_movs_scalar)
+    U_JCC_N.B(TMP6, ms_rep_movs_scalar)
     ; Check 8-byte alignment of linear dst (ES:EDI) and linear src (override:ESI)
     TMP6 := RDSEGFLD(SEG_FIELD.BASE, SEG_FIELD.BASE, SEG_ES)
     TMP6 := ADD.DSZ32(TMP6, EDI_ASZ)
     TMP7 := AND.DSZ32(TMP6, #7)
-    U_JCC_T.NZ(TMP7, ms_rep_movs_scalar)
+    U_JCC_N.NZ(TMP7, ms_rep_movs_scalar)
     TMP7 := RDSEGFLD(SEG_FIELD.BASE, SEG_FIELD.BASE, SEG_OVR)
     TMP7 := ADD.DSZ32(TMP7, ESI_ASZ)
     TMPA := AND.DSZ32(TMP7, #7)
-    U_JCC_T.NZ(TMPA, ms_rep_movs_scalar)
+    U_JCC_N.NZ(TMPA, ms_rep_movs_scalar)
     ; Reject unsafe forward overlap (0 < dst_lin - src_lin < 32)
     TMPA := SUB.DSZ32(TMP6, TMP7)
-    U_JCC_T.Z(TMPA, ms_rep_movs_fast_ok)
+    U_JCC_N.Z(TMPA, ms_rep_movs_fast_ok)
     TMP6 := SUB.DSZ32(TMPA, #32)
-    U_JCC_T.B(TMP6, ms_rep_movs_scalar)
+    U_JCC_N.B(TMP6, ms_rep_movs_scalar)
 ms_rep_movs_fast_ok:
     TMP8 := TRANSPORTUIP(ms_rep_movs_fast_exit)
     TMP7 := SUB.DSZ32(#5, TMP0)
@@ -132,16 +132,18 @@ ms_rep_movs_fast_loop:
     CHECK_MEM_WB.DSZ8(DISP(24), TMPB, SEG_OVR, OA_ASZ)
     CHECK_MEM_WB.DSZ8(DISP(0), TMP3, SEG_ES, OA_ASZ)
     CHECK_MEM_WB.DSZ8(DISP(24), TMP3, SEG_ES, OA_ASZ)
+    ; Interleave LOAD/STRD/STA triples so each 3-wide rename clock allocates
+    ; at most 1 LB + 1 SB entry (restoring 3-wide rename vs 1-wide grouped loads).
     TMP5 := LOAD.DSZ64(DISP(0), TMPB, OA_ASZ, SEG_OVR)
-    TMP6 := LOAD.DSZ64(DISP(8), TMPB, OA_ASZ, SEG_OVR)
-    TMP7 := LOAD.DSZ64(DISP(16), TMPB, OA_ASZ, SEG_OVR)
-    TMP9 := LOAD.DSZ64(DISP(24), TMPB, OA_ASZ, SEG_OVR)
     STRD.DSZ64(ZERO_VAL, TMP5)
     STA.ALLOC.DSZ64(DISP(0), TMP3, SEG_ES, OA_ASZ)
+    TMP6 := LOAD.DSZ64(DISP(8), TMPB, OA_ASZ, SEG_OVR)
     STRD.DSZ64(ZERO_VAL, TMP6)
     STA.ALLOC.DSZ64(DISP(8), TMP3, SEG_ES, OA_ASZ)
+    TMP7 := LOAD.DSZ64(DISP(16), TMPB, OA_ASZ, SEG_OVR)
     STRD.DSZ64(ZERO_VAL, TMP7)
     STA.ALLOC.DSZ64(DISP(16), TMP3, SEG_ES, OA_ASZ)
+    TMP9 := LOAD.DSZ64(DISP(24), TMPB, OA_ASZ, SEG_OVR)
     STRD.DSZ64(ZERO_VAL, TMP9)
     STA.ALLOC.DSZ64(DISP(24), TMP3, SEG_ES, OA_ASZ)
     TMPB := ADD.DSZ32(TMPB, #32)
@@ -181,22 +183,22 @@ ms_rep_movs_elem:
 ; -----------------------------------------------------------------------------
 ms_rep_stos_prefix:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
     TMP9 := BTEST.DSZ32(SystemFlags, #10)
-    U_JCC_T.C(TMP9, ms_rep_stos_scalar)
+    U_JCC_N.C(TMP9, ms_rep_stos_scalar)
     TMP9 := MOVE.DSZ32(M_OPSZ)
     TMP0 := SHR.DSZ32(TMP9, #1)
     TMPB := SHR.DSZ32(#64, TMP0)
     TMP6 := SUB.DSZ32(ECX_ASZ, TMPB)
-    U_JCC_T.B(TMP6, ms_rep_stos_scalar)
+    U_JCC_N.B(TMP6, ms_rep_stos_scalar)
     TMP6 := RDSEGFLD(SEG_FIELD.BASE, SEG_FIELD.BASE, SEG_ES)
     TMP6 := ADD.DSZ32(TMP6, EDI_ASZ)
     TMP7 := AND.DSZ32(TMP6, #7)
-    U_JCC_T.NZ(TMP7, ms_rep_stos_scalar)
+    U_JCC_N.NZ(TMP7, ms_rep_stos_scalar)
     ; Splat AL / AX / EAX into 64-bit fill pattern in TMP5
     TMP6 := SUB.DSZ32(TMP9, #2)
-    U_JCC_T.B(TMP6, ms_rep_stos_splat8)
-    U_JCC_T.Z(TMP6, ms_rep_stos_splat16)
+    U_JCC_N.B(TMP6, ms_rep_stos_splat8)
+    U_JCC_N.Z(TMP6, ms_rep_stos_splat16)
     TMP6 := MOVE.DSZ32(EAX)
     U_JMP.NT(ms_rep_stos_splat64)
 ms_rep_stos_splat8:
@@ -259,7 +261,7 @@ ms_rep_stos_elem:
 ; -----------------------------------------------------------------------------
 ms_rep_lods_prefix:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_rep_lods_loop:
     EAX_OPSZ := LOAD.OPSZ(ZERO_OFFSET, ESI_ASZ, OA_DSZ_ASZ, SEG_OVR)
     ESI_ASZ := ADDR_ADD(M_STRIDE, ESI_ASZ, SEG_LINSEG, OA_ASZ)
@@ -274,7 +276,7 @@ ms_rep_lods_loop:
 ; -----------------------------------------------------------------------------
 ms_repe_cmps:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_repe_cmps_loop:
     TMP0 := LOAD.OPSZ(ZERO_OFFSET, ESI_ASZ, OA_DSZ_ASZ, SEG_OVR)
     TMP1 := LOAD.OPSZ(ZERO_OFFSET, EDI_ASZ, SEG_ES, OA_DSZ_ASZ)
@@ -282,14 +284,14 @@ ms_repe_cmps_loop:
     ESI_ASZ := ADDR_ADD(M_STRIDE, ESI_ASZ, SEG_LINSEG, OA_ASZ)
     EDI_ASZ := ADDR_ADD(M_STRIDE, EDI_ASZ, SEG_LINSEG, OA_ASZ)
     [Fl3] ECX_ASZ := SUB.DSZ32(ECX_ASZ, #1)
-    U_JCC_T.NZ(TMP2, ms_rep_done)
+    U_JCC_N.NZ(TMP2, ms_rep_done)
     TMP3 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
     U_JCC_T.NZ(TMP3, ms_repe_cmps_loop)
     [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
 
 ms_repne_cmps:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_repne_cmps_loop:
     TMP0 := LOAD.OPSZ(ZERO_OFFSET, ESI_ASZ, OA_DSZ_ASZ, SEG_OVR)
     TMP1 := LOAD.OPSZ(ZERO_OFFSET, EDI_ASZ, SEG_ES, OA_DSZ_ASZ)
@@ -297,7 +299,7 @@ ms_repne_cmps_loop:
     ESI_ASZ := ADDR_ADD(M_STRIDE, ESI_ASZ, SEG_LINSEG, OA_ASZ)
     EDI_ASZ := ADDR_ADD(M_STRIDE, EDI_ASZ, SEG_LINSEG, OA_ASZ)
     [Fl3] ECX_ASZ := SUB.DSZ32(ECX_ASZ, #1)
-    U_JCC_T.Z(TMP2, ms_rep_done)
+    U_JCC_N.Z(TMP2, ms_rep_done)
     TMP3 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
     U_JCC_T.NZ(TMP3, ms_repne_cmps_loop)
     [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
@@ -307,26 +309,26 @@ ms_repne_cmps_loop:
 ; -----------------------------------------------------------------------------
 ms_repe_scas:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_repe_scas_loop:
     TMP1 := LOAD.OPSZ(ZERO_OFFSET, EDI_ASZ, SEG_ES, OA_DSZ_ASZ)
     TMP2 := SUB.DSZ?(EAX_OPSZ, TMP1, OA_DSZ, F_ALL)
     EDI_ASZ := ADDR_ADD(M_STRIDE, EDI_ASZ, SEG_LINSEG, OA_ASZ)
     [Fl3] ECX_ASZ := SUB.DSZ32(ECX_ASZ, #1)
-    U_JCC_T.NZ(TMP2, ms_rep_done)
+    U_JCC_N.NZ(TMP2, ms_rep_done)
     TMP3 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
     U_JCC_T.NZ(TMP3, ms_repe_scas_loop)
     [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
 
 ms_repne_scas:
     [BOM] TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_repne_scas_loop:
     TMP1 := LOAD.OPSZ(ZERO_OFFSET, EDI_ASZ, SEG_ES, OA_DSZ_ASZ)
     TMP2 := SUB.DSZ?(EAX_OPSZ, TMP1, OA_DSZ, F_ALL)
     EDI_ASZ := ADDR_ADD(M_STRIDE, EDI_ASZ, SEG_LINSEG, OA_ASZ)
     [Fl3] ECX_ASZ := SUB.DSZ32(ECX_ASZ, #1)
-    U_JCC_T.Z(TMP2, ms_rep_done)
+    U_JCC_N.Z(TMP2, ms_rep_done)
     TMP3 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
     U_JCC_T.NZ(TMP3, ms_repne_scas_loop)
     [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
@@ -344,7 +346,7 @@ ms_rep_ins:
     .goto ms_iopb_check
 ms_rep_ins_chk_ecx:
     TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_rep_ins_loop:
     CHECK_WRITE.OPSZ(ZERO_OFFSET, EDI_ASZ, SEG_ES, OA_DSZ_ASZ)
     TMP5 := PORTIN.OPSZ(TMP1, ZERO_VAL, OA_DSZ)
@@ -365,7 +367,7 @@ ms_rep_outs:
     .goto ms_iopb_check
 ms_rep_outs_chk_ecx:
     TMP0 := OR.DSZ32(ECX_ASZ, ECX_ASZ)
-    U_JCC_T.Z(TMP0, ms_rep_done)
+    U_JCC_N.Z(TMP0, ms_rep_done)
 ms_rep_outs_loop:
     TMP5 := LOAD.OPSZ(ZERO_OFFSET, ESI_ASZ, OA_DSZ_ASZ, SEG_OVR)
     STRD.DSZ32(ZERO_VAL, TMP5)

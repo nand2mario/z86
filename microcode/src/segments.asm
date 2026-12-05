@@ -1,35 +1,35 @@
 ; z86 Unified Clean-Room Microcode — Segment Loads, Far Control Transfer, PM Descriptors & Gates
 
-@inst mov_to_es_reg op=8E/0 modrm=reg [ENTRY, MICROCODE] -> ms_mov_es_register
-@inst mov_to_es_mem op=8E/0 modrm=mem [ENTRY, MICROCODE] -> ms_mov_es_memory
+@inst mov_to_es_reg op=8E/0 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_mov_es_register
+@inst mov_to_es_mem op=8E/0 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_mov_es_memory
 @inst mov_to_ss_reg op=8E/2 modrm=reg [ENTRY, MICROCODE] -> ms_mov_ss_register
 @inst mov_to_ss_mem op=8E/2 modrm=mem [ENTRY, MICROCODE] -> ms_mov_ss_memory
-@inst mov_to_ds_reg op=8E/3 modrm=reg [ENTRY, MICROCODE] -> ms_mov_ds_register
-@inst mov_to_ds_mem op=8E/3 modrm=mem [ENTRY, MICROCODE] -> ms_mov_ds_memory
-@inst mov_to_fs_reg op=8E/4 modrm=reg [ENTRY, MICROCODE] -> ms_mov_fs_register
-@inst mov_to_fs_mem op=8E/4 modrm=mem [ENTRY, MICROCODE] -> ms_mov_fs_memory
-@inst mov_to_gs_reg op=8E/5 modrm=reg [ENTRY, MICROCODE] -> ms_mov_gs_register
-@inst mov_to_gs_mem op=8E/5 modrm=mem [ENTRY, MICROCODE] -> ms_mov_gs_memory
-@inst popseg_es16 op=07 osz=16 [ENTRY, MICROCODE] -> ms_pop_es
-@inst popseg_es32 op=07 osz=32 [ENTRY, MICROCODE] -> ms_pop_es
+@inst mov_to_ds_reg op=8E/3 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_mov_ds_register
+@inst mov_to_ds_mem op=8E/3 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_mov_ds_memory
+@inst mov_to_fs_reg op=8E/4 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_mov_fs_register
+@inst mov_to_fs_mem op=8E/4 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_mov_fs_memory
+@inst mov_to_gs_reg op=8E/5 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_mov_gs_register
+@inst mov_to_gs_mem op=8E/5 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_mov_gs_memory
+@inst popseg_es16 op=07 osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_pop_es
+@inst popseg_es32 op=07 osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_pop_es
 @inst popseg_ss16 op=17 osz=16 [ENTRY, MICROCODE] -> ms_pop_ss
 @inst popseg_ss32 op=17 osz=32 [ENTRY, MICROCODE] -> ms_pop_ss
-@inst popseg_ds16 op=1F osz=16 [ENTRY, MICROCODE] -> ms_pop_ds
-@inst popseg_ds32 op=1F osz=32 [ENTRY, MICROCODE] -> ms_pop_ds
-@inst popseg_fs16 op=0FA1 osz=16 [ENTRY, MICROCODE] -> ms_pop_fs
-@inst popseg_fs32 op=0FA1 osz=32 [ENTRY, MICROCODE] -> ms_pop_fs
-@inst popseg_gs16 op=0FA9 osz=16 [ENTRY, MICROCODE] -> ms_pop_gs
-@inst popseg_gs32 op=0FA9 osz=32 [ENTRY, MICROCODE] -> ms_pop_gs
-@inst les16 op=C4 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_les
-@inst les32 op=C4 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_les
-@inst lds16 op=C5 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_lds
-@inst lds32 op=C5 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_lds
+@inst popseg_ds16 op=1F osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_pop_ds
+@inst popseg_ds32 op=1F osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_pop_ds
+@inst popseg_fs16 op=0FA1 osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_pop_fs
+@inst popseg_fs32 op=0FA1 osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_pop_fs
+@inst popseg_gs16 op=0FA9 osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_pop_gs
+@inst popseg_gs32 op=0FA9 osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_pop_gs
+@inst les16 op=C4 modrm=mem osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_les
+@inst les32 op=C4 modrm=mem osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_les
+@inst lds16 op=C5 modrm=mem osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lds
+@inst lds32 op=C5 modrm=mem osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lds
 @inst lss16 op=0FB2 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_lss
 @inst lss32 op=0FB2 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_lss
-@inst lfs16 op=0FB4 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_lfs
-@inst lfs32 op=0FB4 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_lfs
-@inst lgs16 op=0FB5 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_lgs
-@inst lgs32 op=0FB5 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_lgs
+@inst lfs16 op=0FB4 modrm=mem osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lfs
+@inst lfs32 op=0FB4 modrm=mem osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lfs
+@inst lgs16 op=0FB5 modrm=mem osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lgs
+@inst lgs32 op=0FB5 modrm=mem osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lgs
 @inst enter16 op=C8 osz=16 imm=16_8 [ENTRY, MICROCODE] -> ms_enter
 @inst enter32 op=C8 osz=32 imm=16_8 [ENTRY, MICROCODE] -> ms_enter
 @inst bt16_index_mem op=0FA3 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_bt_memory_register
@@ -109,27 +109,27 @@
 @inst sldt_reg op=0F00/0 modrm=reg [XLAT4, FRAME_DYNAMIC]
     .expand SEGMENT_READ_LDTR D=@REG_sss
 
-@inst sldt_mem op=0F00/0 modrm=mem [ENTRY, MICROCODE] -> ms_sldt_memory
+@inst sldt_mem op=0F00/0 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_sldt_memory
 @inst str_reg op=0F00/1 modrm=reg [XLAT4, FRAME_DYNAMIC]
     .expand SEGMENT_READ_TR D=@REG_sss
 
-@inst str_mem op=0F00/1 modrm=mem [ENTRY, MICROCODE] -> ms_str_memory
-@inst lldt_reg op=0F00/2 modrm=reg [ENTRY, MICROCODE] -> ms_lldt_register
-@inst lldt_mem op=0F00/2 modrm=mem [ENTRY, MICROCODE] -> ms_lldt_memory
+@inst str_mem op=0F00/1 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_str_memory
+@inst lldt_reg op=0F00/2 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_lldt_register
+@inst lldt_mem op=0F00/2 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_lldt_memory
 @inst ltr_reg op=0F00/3 modrm=reg [ENTRY, MICROCODE] -> ms_ltr_register
 @inst ltr_mem op=0F00/3 modrm=mem [ENTRY, MICROCODE] -> ms_ltr_memory
-@inst verr_reg op=0F00/4 modrm=reg [ENTRY, MICROCODE] -> ms_verr_register
-@inst verr_mem op=0F00/4 modrm=mem [ENTRY, MICROCODE] -> ms_verr_memory
-@inst verw_reg op=0F00/5 modrm=reg [ENTRY, MICROCODE] -> ms_verw_register
-@inst verw_mem op=0F00/5 modrm=mem [ENTRY, MICROCODE] -> ms_verw_memory
-@inst lar16_reg op=0F02 modrm=reg osz=16 [ENTRY, MICROCODE] -> ms_lar_register
-@inst lar32_reg op=0F02 modrm=reg osz=32 [ENTRY, MICROCODE] -> ms_lar_register
-@inst lar16_mem op=0F02 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_lar_memory
-@inst lar32_mem op=0F02 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_lar_memory
-@inst lsl16_reg op=0F03 modrm=reg osz=16 [ENTRY, MICROCODE] -> ms_lsl_register
-@inst lsl32_reg op=0F03 modrm=reg osz=32 [ENTRY, MICROCODE] -> ms_lsl_register
-@inst lsl16_mem op=0F03 modrm=mem osz=16 [ENTRY, MICROCODE] -> ms_lsl_memory
-@inst lsl32_mem op=0F03 modrm=mem osz=32 [ENTRY, MICROCODE] -> ms_lsl_memory
+@inst verr_reg op=0F00/4 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_verr_register
+@inst verr_mem op=0F00/4 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_verr_memory
+@inst verw_reg op=0F00/5 modrm=reg [ENTRY, FRAME_DYNAMIC] -> ms_verw_register
+@inst verw_mem op=0F00/5 modrm=mem [ENTRY, FRAME_DYNAMIC] -> ms_verw_memory
+@inst lar16_reg op=0F02 modrm=reg osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lar_register
+@inst lar32_reg op=0F02 modrm=reg osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lar_register
+@inst lar16_mem op=0F02 modrm=mem osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lar_memory
+@inst lar32_mem op=0F02 modrm=mem osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lar_memory
+@inst lsl16_reg op=0F03 modrm=reg osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lsl_register
+@inst lsl32_reg op=0F03 modrm=reg osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lsl_register
+@inst lsl16_mem op=0F03 modrm=mem osz=16 [ENTRY, FRAME_DYNAMIC] -> ms_lsl_memory
+@inst lsl32_mem op=0F03 modrm=mem osz=32 [ENTRY, FRAME_DYNAMIC] -> ms_lsl_memory
 @inst arpl_reg op=63 modrm=reg [ENTRY, MICROCODE] -> ms_arpl_register
 @inst arpl_mem op=63 modrm=mem [ENTRY, MICROCODE] -> ms_arpl_memory
 @inst jmp_far_imm16 op=EA osz=16 rep=any imm=ptr [ENTRY, MICROCODE] -> ms_jmp_far_immediate
@@ -163,69 +163,49 @@
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; MOV Sreg, r/m16 (8E /r) — ES, DS, FS, GS, SS
+; MOV Sreg, r/m16 (8E /r) — ES, DS, FS, GS, SS (DESC_READ_TI auto-selects GDT/LDT)
 ; -----------------------------------------------------------------------------
 ms_mov_es_register:
     [BOM] TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
-    .goto ms_install_es
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
+    TMP8 := INTEXTRACT.HI32(TMP7)
+    [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, ES))
 ms_mov_es_memory:
     [BOM] TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
-ms_install_es:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_install_es_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_install_es_build
-ms_install_es_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_install_es_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, ES))
 
 ms_mov_ds_register:
     [BOM] TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
-    .goto ms_install_ds
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
+    TMP8 := INTEXTRACT.HI32(TMP7)
+    [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, DS))
 ms_mov_ds_memory:
     [BOM] TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
-ms_install_ds:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_install_ds_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_install_ds_build
-ms_install_ds_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_install_ds_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, DS))
 
 ms_mov_fs_register:
     [BOM] TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
-    .goto ms_install_fs
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
+    TMP8 := INTEXTRACT.HI32(TMP7)
+    [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, FS))
 ms_mov_fs_memory:
     [BOM] TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
-ms_install_fs:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_install_fs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_install_fs_build
-ms_install_fs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_install_fs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, FS))
 
 ms_mov_gs_register:
     [BOM] TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
-    .goto ms_install_gs
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
+    TMP8 := INTEXTRACT.HI32(TMP7)
+    [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, GS))
 ms_mov_gs_memory:
     [BOM] TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
-ms_install_gs:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_install_gs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_install_gs_build
-ms_install_gs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_install_gs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     [EOM] SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, GS))
 
@@ -235,18 +215,19 @@ ms_mov_ss_register:
 ms_mov_ss_memory:
     [BOM] TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
 ms_install_ss:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_install_ss_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_install_ss_build
-ms_install_ss_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_install_ss_build:
+    TMP4 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, SS))
-    SYNC_SASZ(ZERO, ZERO)
+    TMP5 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
     TMP0 := MOVE.DSZ32(#8)
     MOVETOCREG(CR_EVENT_COMMIT, TMP0)
+    TMP4 := XOR.DSZ32(TMP4, TMP5)
+    TMP4 := BTEST.DSZ32(TMP4, #22)
+    U_JCC_N.C(TMP4, ms_install_ss_resync)
+    [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
+ms_install_ss_resync:
+    SYNC_SASZ(ZERO, ZERO)
     [EOM] FE_SYNC(ZERO, ZERO)
 
 ; -----------------------------------------------------------------------------
@@ -255,72 +236,46 @@ ms_install_ss_build:
 ; -----------------------------------------------------------------------------
 ms_pop_es:
     [BOM] TMP2 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_pop_es_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_pop_es_build
-ms_pop_es_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_pop_es_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, ES))
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, M_OPSZ, OA_DSZ)
 
 ms_pop_ds:
     [BOM] TMP2 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_pop_ds_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_pop_ds_build
-ms_pop_ds_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_pop_ds_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, DS))
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, M_OPSZ, OA_DSZ)
 
 ms_pop_fs:
     [BOM] TMP2 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_pop_fs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_pop_fs_build
-ms_pop_fs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_pop_fs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, FS))
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, M_OPSZ, OA_DSZ)
 
 ms_pop_gs:
     [BOM] TMP2 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_pop_gs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_pop_gs_build
-ms_pop_gs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_pop_gs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, GS))
     [EOM] ESP_SASZ := ADD.DSZ16(ESP_SASZ, M_OPSZ, OA_DSZ)
 
 ms_pop_ss:
     [BOM] TMP2 := LOAD.DSZ16.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_ASZ)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_pop_ss_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_pop_ss_build
-ms_pop_ss_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_pop_ss_build:
+    TMP4 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, SS))
-    SYNC_SASZ(ZERO, ZERO)
+    TMP5 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
     ESP_SASZ := ADD.DSZ16(ESP_SASZ, M_OPSZ, OA_DSZ)
     TMP0 := MOVE.DSZ32(#8)
     MOVETOCREG(CR_EVENT_COMMIT, TMP0)
-    [EOM] FE_SYNC(ZERO, ZERO)
+    TMP4 := XOR.DSZ32(TMP4, TMP5)
+    TMP4 := BTEST.DSZ32(TMP4, #22)
+    U_JCC_N.C(TMP4, ms_install_ss_resync)
+    [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
 
 ; -----------------------------------------------------------------------------
 ; LES / LDS / LFS / LGS / LSS r16/r32, m16:16 / m16:32
@@ -331,13 +286,7 @@ ms_les:
     TMP3 := LOAD.OPSZ(ZERO_OFFSET, TMP0, OA_DSZ_ASZ, SEG_OVR)
     TMP0 := ADD.DSZ32(TMP0, M_OPSZ)
     TMP2 := LOAD.DSZ16(ZERO_OFFSET, TMP0, OA_ASZ, SEG_OVR)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_les_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_les_build
-ms_les_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_les_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, ES))
     [EOM] @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP3, OA_DSZ)
@@ -347,13 +296,7 @@ ms_lds:
     TMP3 := LOAD.OPSZ(ZERO_OFFSET, TMP0, OA_DSZ_ASZ, SEG_OVR)
     TMP0 := ADD.DSZ32(TMP0, M_OPSZ)
     TMP2 := LOAD.DSZ16(ZERO_OFFSET, TMP0, OA_ASZ, SEG_OVR)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_lds_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_lds_build
-ms_lds_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_lds_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, DS))
     [EOM] @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP3, OA_DSZ)
@@ -363,13 +306,7 @@ ms_lfs:
     TMP3 := LOAD.OPSZ(ZERO_OFFSET, TMP0, OA_DSZ_ASZ, SEG_OVR)
     TMP0 := ADD.DSZ32(TMP0, M_OPSZ)
     TMP2 := LOAD.DSZ16(ZERO_OFFSET, TMP0, OA_ASZ, SEG_OVR)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_lfs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_lfs_build
-ms_lfs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_lfs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, FS))
     [EOM] @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP3, OA_DSZ)
@@ -379,13 +316,7 @@ ms_lgs:
     TMP3 := LOAD.OPSZ(ZERO_OFFSET, TMP0, OA_DSZ_ASZ, SEG_OVR)
     TMP0 := ADD.DSZ32(TMP0, M_OPSZ)
     TMP2 := LOAD.DSZ16(ZERO_OFFSET, TMP0, OA_ASZ, SEG_OVR)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_lgs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_lgs_build
-ms_lgs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_lgs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(DATA, GS))
     [EOM] @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP3, OA_DSZ)
@@ -395,20 +326,18 @@ ms_lss:
     TMP3 := LOAD.OPSZ(ZERO_OFFSET, TMP0, OA_DSZ_ASZ, SEG_OVR)
     TMP0 := ADD.DSZ32(TMP0, M_OPSZ)
     TMP2 := LOAD.DSZ16(ZERO_OFFSET, TMP0, OA_ASZ, SEG_OVR)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_lss_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_lss_build
-ms_lss_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_lss_build:
+    TMP4 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, SS))
-    SYNC_SASZ(ZERO, ZERO)
+    TMP5 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
     @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP3, OA_DSZ)
     TMP0 := MOVE.DSZ32(#8)
     MOVETOCREG(CR_EVENT_COMMIT, TMP0)
-    [EOM] FE_SYNC(ZERO, ZERO)
+    TMP4 := XOR.DSZ32(TMP4, TMP5)
+    TMP4 := BTEST.DSZ32(TMP4, #22)
+    U_JCC_N.C(TMP4, ms_install_ss_resync)
+    [EOM] SINK := MOVE.DSZ32(ZERO_VAL)
 
 ; -----------------------------------------------------------------------------
 ; Far Control Transfers (RM/VM86/PM): JMP FAR, CALL FAR, RETF [imm16]
@@ -428,16 +357,10 @@ ms_jmp_far_memory:
     .goto ms_jmp_far_commit
 
 ms_jmp_far_commit:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_jmp_far_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_jmp_far_build
-ms_jmp_far_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_jmp_far_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(JMP_FAR, CS))
-    U_JCC_T.O(TMP0, ms_far_assist_dispatch)
+    U_JCC_N.O(TMP0, ms_far_assist_dispatch)
     TMPB := SYNC_CS_BASE(CS_SYNC, ZERO)
     SINK := ADDR_ADD(ZERO_OFFSET, TMP3, SEG_CS)
     [EOM] SET_NEXT_IP(TMPB, TMP3, OA_DSZ)
@@ -460,16 +383,10 @@ ms_call_far_memory:
 ms_call_far_commit:
     TMP4 := RDSEGFLD(SEG_FIELD.SEL, SEG_CS)
     TMP5 := ADD.DSZ32(MACRO_IP, MACRO_LEN)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_call_far_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_call_far_build
-ms_call_far_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_call_far_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(CALL_FAR, CS))
-    U_JCC_T.O(TMP0, ms_far_assist_dispatch)
+    U_JCC_N.O(TMP0, ms_far_assist_dispatch)
     TMPB := SYNC_CS_BASE(CS_SYNC, ZERO)
     SINK := ADDR_ADD(ZERO_OFFSET, TMP3, SEG_CS)
     ; Direct far call: push old CS, then return IP/EIP
@@ -493,16 +410,10 @@ ms_return_far:
 ms_retf_common:
     TMP3 := LOAD.OPSZ.ASZ16(ZERO_OFFSET, ESP_SASZ, SEG_SS, OA_DSZ_ASZ)
     TMP2 := LOAD.DSZ16.ASZ16.SC2(OFFSET(1), ESP_SASZ, SEG_SS, OA_SCALE_ASZ)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_retf_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_retf_build
-ms_retf_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_retf_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(RETF, CS))
-    U_JCC_T.O(TMP0, ms_far_assist_dispatch)
+    U_JCC_N.O(TMP0, ms_far_assist_dispatch)
     TMPB := SYNC_CS_BASE(CS_SYNC, ZERO)
     SINK := ADDR_ADD(ZERO_OFFSET, TMP3, SEG_CS)
     TMP6 := MOVE.DSZ32(M_OPSZ)
@@ -539,7 +450,7 @@ ms_retf_build:
 desc_assist:
     [BOM] TMPE := RDSEGFLD(SEG_FIELD.SELECTOR, SEG_FIELD.SELECTOR, SEG_TEMP0)
     TMP8 := BTEST.DSZ32(TMPE, #2)
-    U_JCC_T.C(TMP8, desc_assist_ldt)
+    U_JCC_N.C(TMP8, desc_assist_ldt)
     TMP7 := XLOAD.LOCK.DSZ64(DESC_READ, TMPE, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP8 := OR.DSZ32(TMP8, CROM(MASK_ACCESSED))
@@ -575,7 +486,7 @@ ms_pm_gp0_fault:
 ; -----------------------------------------------------------------------------
 ms_arpl_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP0 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     TMP1 := MOVE.DSZ16(ZERO_VAL, @REG_ddd)
     TMP2 := AND.DSZ32(TMP0, #3)
@@ -592,7 +503,7 @@ ms_arpl_clear_zf:
 
 ms_arpl_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP5 := LEA.DSZ32(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ)
     TMP0 := LOAD.DSZ16(ZERO_OFFSET, TMP5, OA_ASZ, SEG_OVR)
     TMP1 := MOVE.DSZ16(ZERO_VAL, @REG_ddd)
@@ -616,125 +527,99 @@ ms_seg_query_fail:
 
 ms_lar_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     .goto ms_lar_common
 
 ms_lar_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     .goto ms_lar_common
 
 ms_lar_common:
     SEG_FAULT_CTX := MOVE.DSZ32(#8)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_lar_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_lar_check
-ms_lar_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_lar_check:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(QUERY_LAR, TEMP0))
-    U_JCC_T.O(TMP0, ms_seg_query_fail)
     TMP1 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TEMP0)
-    @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP1, OA_DSZ)
-    [EOM] SINK := OR.DSZ32(ZERO_VAL, ZERO_VAL, F_ZF)
+    TMP1 := MOVEMERGEFLGS(TMP0, TMP1)
+    @REG_ddd := CMOV.NO(TMP1, @REG_ddd, OA_DSZ)
+    [EOM] SINK := OR.DSZ32(TMP0, ZERO_VAL, F_ZF)
 
 ms_lsl_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     .goto ms_lsl_common
 
 ms_lsl_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     .goto ms_lsl_common
 
 ms_lsl_common:
     SEG_FAULT_CTX := MOVE.DSZ32(#8)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_lsl_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_lsl_check
-ms_lsl_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_lsl_check:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(QUERY_LSL, TEMP0))
-    U_JCC_T.O(TMP0, ms_seg_query_fail)
     TMP1 := RDSEGFLD(SEG_FIELD.LIMIT, SEG_FIELD.LIMIT, SEG_TEMP0)
-    @REG_ddd := MOVE.DSZ?(ZERO_VAL, TMP1, OA_DSZ)
-    [EOM] SINK := OR.DSZ32(ZERO_VAL, ZERO_VAL, F_ZF)
+    TMP1 := MOVEMERGEFLGS(TMP0, TMP1)
+    @REG_ddd := CMOV.NO(TMP1, @REG_ddd, OA_DSZ)
+    [EOM] SINK := OR.DSZ32(TMP0, ZERO_VAL, F_ZF)
 
 ms_verr_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     .goto ms_verr_common
 
 ms_verr_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     .goto ms_verr_common
 
 ms_verr_common:
     SEG_FAULT_CTX := MOVE.DSZ32(#8)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_verr_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_verr_check
-ms_verr_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_verr_check:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(QUERY_VERR, TEMP0))
-    U_JCC_T.O(TMP0, ms_seg_query_fail)
-    [EOM] SINK := OR.DSZ32(ZERO_VAL, ZERO_VAL, F_ZF)
+    [EOM] SINK := OR.DSZ32(TMP0, ZERO_VAL, F_ZF)
 
 ms_verw_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     .goto ms_verw_common
 
 ms_verw_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     .goto ms_verw_common
 
 ms_verw_common:
     SEG_FAULT_CTX := MOVE.DSZ32(#8)
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_verw_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_verw_check
-ms_verw_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_verw_check:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(QUERY_VERW, TEMP0))
-    U_JCC_T.O(TMP0, ms_seg_query_fail)
-    [EOM] SINK := OR.DSZ32(ZERO_VAL, ZERO_VAL, F_ZF)
+    [EOM] SINK := OR.DSZ32(TMP0, ZERO_VAL, F_ZF)
 
 ; -----------------------------------------------------------------------------
 ; SLDT m16 (0F 00 /0) & STR m16 (0F 00 /1) — #UD in RM/VM86
 ; -----------------------------------------------------------------------------
 ms_sldt_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP1 := RDSEGFLD(SEG_FIELD.SELECTOR, SEG_FIELD.SELECTOR, SEG_LDTR)
     STRD.DSZ32(ZERO_VAL, TMP1)
     [EOM] STA.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
 
 ms_str_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP1 := RDSEGFLD(SEG_FIELD.SELECTOR, SEG_FIELD.SELECTOR, SEG_TR)
     STRD.DSZ32(ZERO_VAL, TMP1)
     [EOM] STA.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
@@ -744,17 +629,17 @@ ms_str_memory:
 ; -----------------------------------------------------------------------------
 ms_lldt_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
+    SIGEVENT(#13, TMP0)
     TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     .goto ms_lldt_common
 
 ms_lldt_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
+    SIGEVENT(#13, TMP0)
     TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     .goto ms_lldt_common
 
@@ -769,17 +654,17 @@ ms_lldt_common:
 ; -----------------------------------------------------------------------------
 ms_ltr_register:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
+    SIGEVENT(#13, TMP0)
     TMP2 := MOVE.DSZ16(ZERO_VAL, @REG_sss)
     .goto ms_ltr_common
 
 ms_ltr_memory:
     [BOM] TMP0 := PSELECT_PM(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_ud_fault)
+    SIGEVENT(#6, TMP0)
     TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
-    U_JCC_T.NZ(TMP0, ms_pm_gp0_fault)
+    SIGEVENT(#13, TMP0)
     TMP2 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     .goto ms_ltr_common
 
@@ -836,20 +721,15 @@ ms_outer_clear_stub:
 ms_jmp_gate:
     ; Extract target selector (gate_lo[31:16]) -> TMP2
     TMP2 := SHR.DSZ32(TMP7, #16)
-    ; Extract target offset: {gate_hi[31:16], gate_lo[15:0]} if 32b gate (bit 11), else gate_lo[15:0]
+    ; Branchless target offset: {gate_hi[31:16], gate_lo[15:0]} if 32b gate (bit 11), else gate_lo[15:0]
     TMP3 := AND.DSZ32(TMP7, CROM(MASK_LO16_G))
-    TMP0 := AND.DSZ32(TMP8, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_jmp_gate_load_cs)
+    TMP0 := SHR.DSZ32(TMP8, #11)
+    TMP0 := AND.DSZ32(TMP0, #1)
+    TMP0 := SUB.DSZ32(ZERO_VAL, TMP0)
     TMP1 := AND.DSZ32(TMP8, CROM(MASK_HI16_G))
+    TMP1 := AND.DSZ32(TMP1, TMP0)
     TMP3 := OR.DSZ32(TMP3, TMP1)
-ms_jmp_gate_load_cs:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_jmp_gate_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_jmp_gate_build
-ms_jmp_gate_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_jmp_gate_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(JMP_GATE_CS, CS))
     TMPB := SYNC_CS_BASE(CS_SYNC, ZERO)
@@ -868,24 +748,17 @@ ms_call_gate:
     TMP2 := SHR.DSZ32(TMP7, #16)
     TMPD := AND.DSZ32(TMP8, #31)
     TMP3 := AND.DSZ32(TMP7, CROM(MASK_LO16_G))
-    TMPC := MOVE.DSZ32(#0)
-    TMP0 := AND.DSZ32(TMP8, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_call_gate_load_cs)
-    TMPC := MOVE.DSZ32(#1)
+    TMPC := SHR.DSZ32(TMP8, #11)
+    TMPC := AND.DSZ32(TMPC, #1)
+    TMP0 := SUB.DSZ32(ZERO_VAL, TMPC)
     TMP1 := AND.DSZ32(TMP8, CROM(MASK_HI16_G))
+    TMP1 := AND.DSZ32(TMP1, TMP0)
     TMP3 := OR.DSZ32(TMP3, TMP1)
-ms_call_gate_load_cs:
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_call_gate_cs_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_call_gate_cs_build
-ms_call_gate_cs_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_call_gate_cs_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     ; SEGBUILD_CALL_GATE_CS (mode 0x08 -> LSEG_CS): OF=1 means same-priv gate!
     TMP0 := SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(CALL_GATE_CS, CS))
-    U_JCC_T.O(TMP0, ms_same_priv_gate)
+    U_JCC_N.O(TMP0, ms_same_priv_gate)
 
     ; --- Inter-privilege Call Gate (target_cpl < caller_cpl) ---
     ; Save caller_cpl in TMP9, target_cpl in TMP6 (non-const s1 reads working LSEG_CS)
@@ -897,7 +770,7 @@ ms_call_gate_cs_build:
     ; Check TR type (32-bit TSS if access[3] == bit 11 of RDSEGFLD.ACCESS)
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TR)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT11))
-    U_JCC_T.Z(TMP0, ms_call_gate_tss16)
+    U_JCC_N.Z(TMP0, ms_call_gate_tss16)
     ; 32-bit TSS: ESPn at 4 + cpl*8, SSn at 8 + cpl*8
     TMP1 := SHL.DSZ32(TMP6, #3)
     TMP1 := ADD.DSZ32(TMP1, #4)
@@ -916,22 +789,16 @@ ms_call_gate_tss16:
 ms_call_gate_load_ss:
     ; Switch CPL temporarily to target_cpl so SEGBUILD_STACK validates RPL/DPL == target_cpl
     MOVETOCREG(CR_CPL, TMP6)
-    TMP0 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP0, ms_call_gate_ss_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_call_gate_ss_build
-ms_call_gate_ss_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_call_gate_ss_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     ; Build inner SS into SEG.2 (keeping caller SEG_SS intact for parameter copy!)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, TEMP0))
-    ; Check inner SS.B (bit 22 of RDSEGFLD.ACCESS = access[14]): mask TMPA to 16b if B=0
+    ; Branchless mask TMPA to 16b if inner SS.B (bit 22) == 0
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_TEMP0)
-    TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT22))
-    U_JCC_T.NZ(TMP0, ms_call_gate_ss_ready)
-    TMPA := AND.DSZ32(TMPA, CROM(MASK_LO16_G))
-ms_call_gate_ss_ready:
+    TMP0 := SHL.DSZ32(TMP0, #9)
+    TMP0 := SAR.DSZ32(TMP0, #31)
+    TMP0 := OR.DSZ32(TMP0, CROM(MASK_LO16_G))
+    TMPA := AND.DSZ32(TMPA, TMP0)
     ; Set REG.37 = REG37_GATE_DEST_SS (bit 19=is_gate_dest_ss, bit 20=#SS(sel) err)
     SEG_FAULT_CTX := MOVE.DSZ32(CROM(REG37_GATE_DEST_SS))
     ; Capture caller SS (TMP0) and caller ESP (TMP1)
@@ -1009,12 +876,12 @@ ms_call_gate_inter_commit:
     SYNC_SASZ(ZERO, ZERO)
     TMPB := SYNC_CS_BASE(CS_SYNC, ZERO)
     SINK := ADDR_ADD(ZERO_OFFSET, TMP3, SEG_CS)
-    ; Update ESP (if inner SS.B==0, mask to 16 bits)
+    ; Branchless mask ESP to 16b if inner SS.B (bit 22) == 0
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
-    TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT22))
-    U_JCC_T.NZ(TMP0, ms_call_gate_set_esp32)
-    TMPA := AND.DSZ32(TMPA, CROM(MASK_LO16_G))
-ms_call_gate_set_esp32:
+    TMP0 := SHL.DSZ32(TMP0, #9)
+    TMP0 := SAR.DSZ32(TMP0, #31)
+    TMP0 := OR.DSZ32(TMP0, CROM(MASK_LO16_G))
+    TMPA := AND.DSZ32(TMPA, TMP0)
     ESP := MOVE.DSZ32(ZERO_VAL, TMPA)
     SEG_FAULT_CTX := MOVE.DSZ32(#0)
     [EOM] SET_NEXT_IP(TMPB, TMP3)
@@ -1067,46 +934,26 @@ ms_outer_retf:
     TMP5 := AND.DSZ32(TMP5, #3)
     MOVETOCREG(CR_CPL, TMP5)
     ; Load outer SS descriptor from GDT/LDT and validate via SEGBUILD_STACK
-    TMP6 := BTEST.DSZ32(TMP2, #2)
-    U_JCC_T.C(TMP6, ms_outer_retf_ss_ldt)
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_GDTR)
-    .goto ms_outer_retf_ss_build
-ms_outer_retf_ss_ldt:
-    TMP7 := LOAD.DSZ64(DESC_READ, TMP2, SEG_LDTR)
-ms_outer_retf_ss_build:
+    TMP7 := LOAD.DSZ64(DESC_READ_TI, TMP2, SEG_GDTR)
     TMP8 := INTEXTRACT.HI32(TMP7)
     SEGBUILD(TMP8, TMP7, SEG_TEMP0, BUILD(STACK, SS))
     SYNC_SASZ(ZERO, ZERO)
-    ; Nullify ES/DS/FS/GS if DPL < new_cpl (non-conforming) via SEGBUILD_OUTER_DATA
-    TMP0 := SEGBUILD(ZERO, ZERO, SEG_ES, BUILD(OUTER_DATA, ES))
-    U_JCC_T.NO(TMP0, ms_outer_retf_chk_ds)
-    WRSEGFLD(ZERO, SEG_FIELD.SELECTOR, SEG_TEMP0)
-    SEGBUILD(ZERO, ZERO, SEG_TEMP0, BUILD(DATA, ES))
-ms_outer_retf_chk_ds:
-    TMP0 := SEGBUILD(ZERO, ZERO, SEG_DS, BUILD(OUTER_DATA, DS))
-    U_JCC_T.NO(TMP0, ms_outer_retf_chk_fs)
-    WRSEGFLD(ZERO, SEG_FIELD.SELECTOR, SEG_TEMP0)
-    SEGBUILD(ZERO, ZERO, SEG_TEMP0, BUILD(DATA, DS))
-ms_outer_retf_chk_fs:
-    TMP0 := SEGBUILD(ZERO, ZERO, SEG_FS, BUILD(OUTER_DATA, FS))
-    U_JCC_T.NO(TMP0, ms_outer_retf_chk_gs)
-    WRSEGFLD(ZERO, SEG_FIELD.SELECTOR, SEG_TEMP0)
-    SEGBUILD(ZERO, ZERO, SEG_TEMP0, BUILD(DATA, FS))
-ms_outer_retf_chk_gs:
-    TMP0 := SEGBUILD(ZERO, ZERO, SEG_GS, BUILD(OUTER_DATA, GS))
-    U_JCC_T.NO(TMP0, ms_outer_retf_commit)
-    WRSEGFLD(ZERO, SEG_FIELD.SELECTOR, SEG_TEMP0)
-    SEGBUILD(ZERO, ZERO, SEG_TEMP0, BUILD(DATA, GS))
-ms_outer_retf_commit:
+    ; Nullify ES/DS/FS/GS in hardware if DPL < new_cpl (non-conforming) via SEGBUILD_OUTER_DATA
+    SEGBUILD(ZERO, ZERO, SEG_ES, BUILD(OUTER_DATA, ES))
+    SEGBUILD(ZERO, ZERO, SEG_DS, BUILD(OUTER_DATA, DS))
+    SEGBUILD(ZERO, ZERO, SEG_FS, BUILD(OUTER_DATA, FS))
+    SEGBUILD(ZERO, ZERO, SEG_GS, BUILD(OUTER_DATA, GS))
     TMPB := SYNC_CS_BASE(CS_SYNC, ZERO)
     SINK := ADDR_ADD(ZERO_OFFSET, TMP3, SEG_CS)
-    ; Outer ESP = outer_ESP + imm16 (write 32-bit ESP if outer SS.B==1, else 16-bit SP)
+    ; Outer ESP = outer_ESP + imm16 (branchless SS.B: 32b ESP if B=1, preserve ESP[31:16] if B=0)
+    TMP4 := ADD.DSZ32(TMP4, TMPC)
     TMP0 := RDSEGFLD(SEG_FIELD.ACCESS, SEG_FIELD.ACCESS, SEG_SS)
-    TMP0 := AND.DSZ32(TMP0, CROM(MASK_BIT22))
-    U_JCC_T.NZ(TMP0, ms_outer_retf_esp32)
-    TMP4 := ADD.DSZ16(TMP4, TMPC)
-    SP := MOVE.DSZ16(ZERO_VAL, TMP4)
-    [EOM] SET_NEXT_IP(TMPB, TMP3, OA_DSZ)
+    TMP0 := SHL.DSZ32(TMP0, #9)
+    TMP0 := SAR.DSZ32(TMP0, #31)
+    TMP0 := OR.DSZ32(TMP0, CROM(MASK_LO16_G))
+    TMP1 := XOR.DSZ32(TMP0, #-1)
+    TMP4 := AND.DSZ32(TMP4, TMP0)
+    TMP1 := AND.DSZ32(ESP, TMP1)
+    ESP  := OR.DSZ32(TMP4, TMP1)
 ms_outer_retf_esp32:
-    ESP := ADD.DSZ32(TMP4, TMPC)
     [EOM] SET_NEXT_IP(TMPB, TMP3, OA_DSZ)

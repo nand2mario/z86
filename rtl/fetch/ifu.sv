@@ -61,6 +61,8 @@ module ifu
     input  logic [31:0]              prefetch_pc,
     input  logic                     hold_sequential,
     input  logic [31:0]              hold_target = 32'd0,
+    input  logic [1:0]               hold_target_kind = 2'd0,
+    input  logic [31:0]              hold_call_ret_pc = 32'd0,
     input  logic                     window_waiting_marks,
 
     // BTB 124 / BAC RSB: stage-11 pre-lookup, stage-12 lookup, stage-13 result and speculative RSB assist.
@@ -82,12 +84,17 @@ module ifu
     output icache_fetch_req_t        fetch_req,
     input  logic                     request_ready,
     input  icache_fetch_resp_t       fetch_resp,
-    output logic                     response_ready
+    output logic                     response_ready,
+
+    // US5721855 Fig. 4 snoop 455: 2-stage ISB physical-line SMC snoop aligned with icache smc_resp.
+    input  logic                     smc_probe_valid,
+    input  logic [31:4]              smc_probe_line,
+    output logic                     smc_isb_hit
 );
     // Shared IFU state: the ISB view read by the ILD and the rotator, the
     // marking handshake, and the registered mark-retry request.
     fetch_state_t fetch_state_view;
-    logic fetch_mark_busy;
+    logic fetch_mark_busy, ild_carry_active, response_marks_hit;
     fetch_mark_result_t fetch_mark_result;
     logic [5:0] mark_wait_count_q;
     logic [31:0] mark_retry_pc_q;
@@ -120,7 +127,7 @@ module ifu
     assign cs_base_ild_changed = (cs_base_ild != cs_base_ild_prev_q);
     assign linear_a20_enable = paging_enable || a20_enable;
     assign ifbr_linear_a20   = ifbr_paging_q || a20_enable;
-    assign effective_advance_valid = advance_valid || advance_cursor_valid;
+    assign effective_advance_valid = advance_valid || advance_cursor_valid || target_sync;
     // 13/14: register mode bits and prior CS base locally inside IFU for ILD and IFBR.
     // On a 1-cycle CS base update (checkpoint_publish / far transfer / init), ISB
     // recomputes `mark_raw_lin` with the new base while `cs_base_ild_changed` holds ILD quiet.
@@ -259,6 +266,7 @@ module ifu
         .head_linear,
         .next_line,
         .next_linear,
+        .next2_block_pc,
         .next2_line,
         .redirect_head,
         .redirect_next,
@@ -296,21 +304,25 @@ module ifu
         .return_pin_refresh,
         .return_pin_valid,
         .return_pin_pc,
-        .state_view     (fetch_state_view),
-        .mark_busy      (fetch_mark_busy),
-        .mark_result    (fetch_mark_result),
-        .lookup_valid   (fetch_req.lookup_valid),
-        .lookup_linear  (fetch_req.lookup_linear),
-        .lookup_id      (fetch_req.lookup_id),
-        .request_valid  (fetch_req.valid),
-        .request_ready  (request_ready),
-        .request_address(fetch_req.addr),
-        .request_id     (fetch_req.id),
-        .response_valid (fetch_resp.valid),
-        .response_ready (response_ready),
-        .response_id    (fetch_resp.id),
-        .response_data  (fetch_resp.data),
-        .response_pre   (fetch_resp.pre)
+        .state_view        (fetch_state_view),
+        .mark_busy         (fetch_mark_busy),
+        .ild_carry_active  (ild_carry_active),
+        .mark_result       (fetch_mark_result),
+        .response_marks_hit(response_marks_hit),
+        .lookup_valid      (fetch_req.lookup_valid),
+        .lookup_linear     (fetch_req.lookup_linear),
+        .lookup_id         (fetch_req.lookup_id),
+        .request_valid     (fetch_req.valid),
+        .request_ready     (request_ready),
+        .request_address   (fetch_req.addr),
+        .request_id        (fetch_req.id),
+        .request_bypass    (fetch_req.bypass),
+        .response_valid    (fetch_resp.valid),
+        .response_ready    (response_ready),
+        .response_id       (fetch_resp.id),
+        .response_data     (fetch_resp.data),
+        .response_pre      (fetch_resp.pre),
+        .response_marks    (fetch_resp.marks)
     );
     // Fig. 4 ILD 465 and valid bits 460. Pass un-bypassed `isb_state` (with live
     // `next_pc`) so ILD never sees a combinational self-bypass from its own
@@ -336,8 +348,11 @@ module ifu
         .response_id(fetch_resp.id),
         .response_data(fetch_resp.data),
         .response_pre(fetch_resp.pre),
+        .response_marks_hit(response_marks_hit),
         .mark_busy(fetch_mark_busy),
-        .result(fetch_mark_result)
+        .carry_active(ild_carry_active),
+        .result(fetch_mark_result),
+        .mark_wb(fetch_req.mark_wb)
     );
     // Fig. 4 IFBR 470. Backend recovery clears the instruction-buffer/steering
     // owners below, and its target enters through IFU's PC register. Do not
@@ -347,9 +362,11 @@ module ifu
     // window advance selects same-edge prepared target data in IFBR; BAC Stage-16/17
     // corrections (`prediction_request`) enter cleanly through `pointer_logic.next_pc_q`
     // and `isb.state_q` on the clock edge, severing `fire_corr17_q -> ifbr -> id_input_buffer` (35 lvls).
-    logic prefetch_rotate_select, unused_pred_ports;
+    logic prefetch_rotate_select, hold_is_call, hold_is_ret, unused_pred_ports;
     assign unused_pred_ports = return_pin_refresh;
     assign prefetch_rotate_select = hold_sequential;
+    assign hold_is_call = prefetch_rotate_select && (hold_target_kind == 2'b10);
+    assign hold_is_ret  = prefetch_rotate_select && (hold_target_kind == 2'b01);
     ifbr #(
         .HAS_ALT_PC(DECODE_WIDTH > 1),
         .HAS_PARALLEL_PCS(HAS_PARALLEL_IFBR),
@@ -364,19 +381,19 @@ module ifu
         .code32(ifbr_code32_q),
         .a20_enable(ifbr_linear_a20),
         .init_valid,
-        .redirect_valid(((DECODE_WIDTH == 1) && prefetch_rotate_select) || (advance_cursor_valid && target_sync)),
+        .redirect_valid(((DECODE_WIDTH == 1) && prefetch_rotate_select) || target_sync),
         .redirect_pc(((DECODE_WIDTH == 1) && prefetch_rotate_select) ? hold_target : advance_pc),
-        .prepared_target_select(((DECODE_WIDTH == 1) && prefetch_rotate_select) || advance_cursor_valid),
+        .prepared_target_select(((DECODE_WIDTH == 1) && prefetch_rotate_select) || advance_cursor_valid || target_sync),
         .prepared_target_pc(((DECODE_WIDTH == 1) && prefetch_rotate_select) ? hold_target : advance_pc),
         .retain_blocks(1'b1),
-        .return_pin_refresh(1'b0),
-        .return_pin_defer(prefetch_rotate_select),
-        .return_pin_valid,
-        .return_pin_pc,
+        .return_pin_refresh(prefetch_rotate_select ? !hold_is_ret : 1'b1),
+        .return_pin_defer(prefetch_rotate_select && hold_is_ret),
+        .return_pin_valid(hold_is_call ? 1'b1 : return_pin_valid),
+        .return_pin_pc(hold_is_call ? hold_call_ret_pc : return_pin_pc),
         .alt_select(prefetch_rotate_select),
         .alt_pc(hold_target),
         .alt_redirect_valid(1'b1),
-        .adv_select(advance_cursor_valid),
+        .adv_select(advance_cursor_valid || target_sync),
         .adv_pc(advance_pc),
         .adv_redirect_valid(target_sync),
         .marked_window(marked_window)
@@ -420,4 +437,36 @@ module ifu
         end
     end
 `endif
+    // US5721855 Fig. 4 snoop 455: snoop live ISB halves across both cycles of the
+    // 2-stage SMC probe pipeline so uncached / CR0.CD / PCD=1 lines retained in ISB
+    // always trigger SMC even if evicted from icache's bounded recent-line history.
+    logic        isb_smc_s2_valid_q, isb_smc_s2_hit_q, isb_smc_resp_hit_q;
+    logic [31:4] isb_smc_s2_line_q;
+    logic        isb_smc_t1_hit, isb_smc_t2_hit;
+    always_comb begin : isb_smc_snoop_match
+        isb_smc_t1_hit = 1'b0;
+        isb_smc_t2_hit = 1'b0;
+        for (int line = 0; line < FETCH_LINES; line++) begin
+            if (isb_state.lines[line].valid || isb_state.lines[line].pending) begin
+                if (isb_state.lines[line].base[31:4] == smc_probe_line)
+                    isb_smc_t1_hit = 1'b1;
+                if (isb_state.lines[line].base[31:4] == isb_smc_s2_line_q)
+                    isb_smc_t2_hit = 1'b1;
+            end
+        end
+    end
+    always_ff @(posedge clk) begin : isb_smc_snoop_pipe
+        if (!reset_n) begin
+            isb_smc_s2_valid_q <= 1'b0;
+            isb_smc_s2_hit_q   <= 1'b0;
+            isb_smc_s2_line_q  <= 28'd0;
+            isb_smc_resp_hit_q <= 1'b0;
+        end else begin
+            isb_smc_s2_valid_q <= smc_probe_valid;
+            isb_smc_s2_hit_q   <= smc_probe_valid && isb_smc_t1_hit;
+            isb_smc_s2_line_q  <= smc_probe_line;
+            isb_smc_resp_hit_q <= isb_smc_s2_valid_q && (isb_smc_s2_hit_q || isb_smc_t2_hit);
+        end
+    end
+    assign smc_isb_hit = isb_smc_resp_hit_q;
 endmodule

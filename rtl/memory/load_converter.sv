@@ -39,7 +39,8 @@ module load_converter
     output writeback_t              load_bypass_payload,
     output logic                    load_bypass_int_valid,
     output uop_tag_t                load_bypass_int_tag,
-    output logic [63:0]             load_bypass_int_data
+    output logic [63:0]             load_bypass_int_data,
+    output logic                    arriving_no_rrf_merge
 );
     localparam int LB_IDX_BITS = $clog2(LOADS);
 
@@ -78,6 +79,8 @@ module load_converter
         end
         return res;
     endfunction
+
+    assign arriving_no_rrf_merge = (lb_rrf_merge_mode_q[arriving_slot_index] == 2'd0);
 
     // 21L / 41: capture partial-load upper-byte merge metadata on LB reserve and arrival.
     always_ff @(posedge clk) begin : lb_rrf_merge_capture

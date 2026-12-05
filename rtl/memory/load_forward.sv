@@ -251,7 +251,7 @@ module load_forward_prealigned
                     if (store_valid[other] && other != row && (store_tag[other] != 0 || store_tag[row] != 0)) begin
                         r_dist = (row >= int'(store_head)) ? (row - int'(store_head)) : (row + STORES - int'(store_head));
                         o_dist = (other >= int'(store_head)) ? (other - int'(store_head)) : (other + STORES - int'(store_head));
-                        assert ((o_dist > r_dist) == (store_tag[other] > store_tag[row]))
+                        assert final ((o_dist > r_dist) == (store_tag[other] > store_tag[row]))
                             else $fatal(1, "SB head-relative order disagrees with store tag order");
                     end
             end
@@ -268,10 +268,10 @@ module load_forward_prealigned
                     end
                 end
                 ref_dr = data_ready[ref_idx];
-                assert (bank_hit[bank] == (ref_found && ref_dr))
+                assert final (bank_hit[bank] == (ref_found && ref_dr))
                     else $fatal(1, "load_forward parallel nibble bank_hit mismatch");
-                if (ref_found && ref_dr)
-                    assert (bank_byte[bank] == store_bank_byte[ref_idx][bank])
+                if (ref_found && ref_dr && !(Z86_HW_PATH_EN && EXTERNAL_BANK_DATA))
+                    assert final (bank_byte[bank] == store_bank_byte[ref_idx][bank])
                         else $fatal(1, "load_forward parallel nibble bank_byte mismatch");
             end
         end

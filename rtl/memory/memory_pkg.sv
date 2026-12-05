@@ -20,6 +20,7 @@ package z86_memory_pkg;
         logic write, bypass, io, wide, alloc_line;
         memory_owner_t owner;
         logic [$clog2(NL)-1:0] index;
+        logic [3:0] slot_gen;
     } memory_request_t;
     // MOB retry selection captures address/tag metadata before forwarding checks.
     // Every load entering retry has `have == 8'h00`, so no 72-bit data/have state is stored.

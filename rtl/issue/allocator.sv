@@ -22,6 +22,7 @@ module allocator
     input  logic                  reset_n,
     input  logic                  init_valid,
     input  logic                  rat_clear,
+    input  logic                  micro_clear = 1'b0,
     // Admission/recovery policy and matching retirement releases.
     input  logic                  single_step,
     input  logic                  halted,
@@ -29,10 +30,14 @@ module allocator
     input  logic                  recovery_active,
     input  logic                  recovery_accept,
     input  uop_tag_t              recovery_cutoff,
+    input  logic                  micro_rec_active = 1'b0,
+    input  uop_tag_t              micro_rec_cutoff = '0,
     input  logic                  retirement_redirect,
     input  logic                  retirement_serial_release,
     input  logic [3:0]            commit_store_id_next,
     input  logic [3:0]            commit_store_id_out = 4'd0,
+    input  logic [3:0]            tail_store_id_next = 4'd0,
+    input  logic [3:0]            tail_store_id_out = 4'd0,
     input  logic                  retirement_flags_state_release,
     input  logic                  tag_draining,
     input  logic                  replay_serialize = 1'b0,
@@ -81,6 +86,7 @@ module allocator
     output logic              rename_active_q,
     output logic              streaming_active,
     output logic              serial_active,
+    output uop_tag_t          serial_start_tag,
     output logic              flags_state_busy,
     output uop_tag_t          flags_state_tag,
     output uop_tag_t          next_tag,
@@ -304,33 +310,87 @@ module allocator
     // Stage 21: per-lane admission barriers from retained macro and backend ownership.
     always_comb begin : stream_barriers
         logic elem_open_cur;
+        logic [8:0] cr_idx;
+        cr_idx = 9'd0;
         for (int lane = 0; lane < LANES; lane++) begin
             stream_drain_before[lane] = 1'b1;
             stream_barrier_after[lane] = STREAM_EFFECT_BARRIER;
             case (emitting_uop[lane].kind)
                 U_MOV: begin
-                    stream_drain_before[lane] = emitting_uop[lane].op == MOV_WUINSERT_FLAGS;
+                    stream_drain_before[lane] = 1'b0;
                     stream_barrier_after[lane] = STREAM_NO_BARRIER;
                 end
-                U_ALU, U_SHIFT, U_BIT, U_SEXT, U_SELECT, U_FLAG_MERGE, U_EA, U_MICROBRANCH, U_CHECK_ADDR: begin
+                U_ALU, U_SHIFT, U_DOUBLE_SHIFT, U_BIT, U_SEXT, U_SELECT,
+                U_SET, U_FLAG_BYTE, U_FLAG_MERGE, U_MUL, U_DIV,
+                U_EA, U_MICROBRANCH, U_CHECK_ADDR, U_FP_PIPE: begin
                     stream_drain_before[lane] = 1'b0;
                     stream_barrier_after[lane] = STREAM_NO_BARRIER;
                 end
                 U_LD: begin
-                    // A REP memory element loads a checked RAM address; the MOB
-                    // already orders it after every older store address (C7 §7.6.2).
-                    // Other streamed loads follow retired checks and older stores.
-                    stream_drain_before[lane] = !allocating_info[lane].buffered_stores;
+                    // MOB orders streamed loads against older stores and holds MMIO / A-bit
+                    // updates until non-speculative (oldest in ROB); keep drain-before only
+                    // for locked atomic descriptor/RMW loads.
+                    stream_drain_before[lane] = (emitting_uop[lane].op == MEM_ATOMIC);
                     stream_barrier_after[lane] = STREAM_NO_BARRIER;
                 end
-                U_SYSTEM: if (emitting_uop[lane].op == SYSTEM_MS_LOCAL) begin
+                U_SEG: if (emitting_uop[lane].op == SEG_READ_FIELD) begin
+                    // Pure LSeg read: every older segment mutation already enforces STREAM_EFFECT_BARRIER.
                     stream_drain_before[lane] = 1'b0;
                     stream_barrier_after[lane] = STREAM_NO_BARRIER;
-                end else if (emitting_uop[lane].op == SYSTEM_MS_COUNT) begin
+                end else if (emitting_uop[lane].op == SEG_BUILD &&
+                             emitting_uop[lane].displacement_payload &&
+                             emitting_uop[lane].immediate[SEG_COMMAND_VALID_BIT] &&
+                             (emitting_uop[lane].immediate[8:4] inside {5'h0f, 5'h10, 5'h11, 5'h12, 5'h13})) begin
+                    // SEGBUILD query modes (LSL/LAR/VERR/VERW -> SEG_TEMP0 only) and OUTER_DATA
+                    // (in-place ES..GS nullification before SYNC_CS_BASE): ordered in RS via
+                    // older_seg_pending without full ROB drain bubbles.
                     stream_drain_before[lane] = 1'b0;
                     stream_barrier_after[lane] = STREAM_NO_BARRIER;
-                end else if (emitting_uop[lane].op == SYSTEM_ELEMENT_BEGIN) begin
+                end else if (is_agu_segment_op(emitting_uop[lane].kind, emitting_uop[lane].op)) begin
+                    // Mutating AGU segment ops enforce row_is_oldest + seg_busy in rs_ready.sv;
+                    // only SEG_SYNC_SASZ alters Stage-16 decoder stack-size state (`sasz_q`).
                     stream_drain_before[lane] = 1'b0;
+                    stream_barrier_after[lane] = (emitting_uop[lane].op == SEG_SYNC_SASZ) ?
+                        STREAM_EFFECT_BARRIER : STREAM_NO_BARRIER;
+                end
+                U_FLAGS: begin
+                    // System-flags mutations enforce row_is_oldest + barrier_active in rs_ready.sv.
+                    stream_drain_before[lane] = 1'b0;
+                    stream_barrier_after[lane] = STREAM_NO_BARRIER;
+                end
+                U_SYSTEM: if (emitting_uop[lane].op inside {SYSTEM_MS_LOCAL, SYSTEM_MS_COUNT}) begin
+                    stream_drain_before[lane] = 1'b0;
+                    stream_barrier_after[lane] = STREAM_NO_BARRIER;
+                end else if (emitting_uop[lane].op inside {
+                                 SYSTEM_ELEMENT_BEGIN, SYSTEM_WRITE_CREG, SYSTEM_COMMAND_CREG,
+                                 SYSTEM_FE_SYNC, SYSTEM_SET_NEXT_IP}) begin
+                    // Ordered via row_is_oldest + barrier_active in rs_ready.sv; keep Stage-21
+                    // barrier only on CREG_FP_VALID_PHYS (0x1A3) which updates Stage-21 FP RAT occupancy.
+                    stream_drain_before[lane] = 1'b0;
+                    if (emitting_uop[lane].op == SYSTEM_WRITE_CREG &&
+                        (!(emitting_uop[lane].b.imm && emitting_uop[lane].b.selector == LITERAL_PAYLOAD) ||
+                         emitting_uop[lane].immediate[8:0] == CREG_FP_VALID_PHYS))
+                        stream_barrier_after[lane] = STREAM_EFFECT_BARRIER;
+                    else
+                        stream_barrier_after[lane] = STREAM_NO_BARRIER;
+                end else if (emitting_uop[lane].op == SYSTEM_SIGEVENT && emitting_uop[lane].address_counted) begin
+                    // Conditional privilege/fault check SIGEVENT(vec_pkt, enable): raises a ROB
+                    // fault iff enable != 0; younger mutators still drain before executing.
+                    stream_drain_before[lane] = 1'b0;
+                    stream_barrier_after[lane] = STREAM_NO_BARRIER;
+                end else if (emitting_uop[lane].op == SYSTEM_READ_CREG &&
+                             emitting_uop[lane].a.imm &&
+                             emitting_uop[lane].a.selector == LITERAL_PAYLOAD) begin
+                    cr_idx = emitting_uop[lane].immediate[8:0];
+                    if (!(cr_idx inside {CREG_TSC_LOW, CREG_TSC_HIGH, CREG_MSRPLA_DATA,
+                                         CREG_FP_VALID_PHYS, CREG_FP_OPCODE_1CA,
+                                         CREG_FP_CONFIG_130, CREG_FP_DP_134})) begin
+                        stream_drain_before[lane] = 1'b0;
+                        stream_barrier_after[lane] = STREAM_NO_BARRIER;
+                    end else if (cr_idx inside {CREG_FP_VALID_PHYS, CREG_FP_OPCODE_1CA,
+                                                CREG_FP_CONFIG_130, CREG_FP_DP_134}) begin
+                        stream_barrier_after[lane] = STREAM_NO_BARRIER;
+                    end
                 end
                 U_STD: begin
                     stream_drain_before[lane] = 1'b0;
@@ -341,11 +401,11 @@ module allocator
                     stream_barrier_after[lane] = emitting_uop[lane].op[4] ? STREAM_EFFECT_BARRIER : STREAM_NO_BARRIER;
                 end
                 U_FP: begin
-                    stream_drain_before[lane] = emitting_uop[lane].op inside {
-                        FP_OP_CHECK, FP_OP_FSW_WRITE, FP_OP_FSW_AND, FP_OP_TOP_RESET};
-                    stream_barrier_after[lane] = (emitting_uop[lane].op inside {
-                        FP_OP_FSW_WRITE, FP_OP_FSW_AND, FP_OP_TOP_RESET,
-                        FP_OP_FIP_WRITE, FP_OP_FCC_CLEAR}) ? STREAM_EFFECT_BARRIER : STREAM_NO_BARRIER;
+                    // FP_OP_CHECK/FSW/FIP/FCC enforce row_is_oldest + barrier_active in rs_ready.sv;
+                    // only FP_OP_TOP_RESET alters Stage-21 FP RAT TOP mapping.
+                    stream_drain_before[lane] = 1'b0;
+                    stream_barrier_after[lane] = (emitting_uop[lane].op == FP_OP_TOP_RESET) ?
+                        STREAM_EFFECT_BARRIER : STREAM_NO_BARRIER;
                 end
                 default: begin end
             endcase
@@ -440,35 +500,37 @@ module allocator
     // registered `commit_store_id_out` on `rat_clear_q` (1 cycle after `rat_clear`,
     // while IDQ/ROB are flushed empty so 0 stores allocate or commit on `rat_clear_q`),
     // severing the 28-level `commit_index -> store_queue (12x CARRY8) -> sb_*_id_q` path.
-    logic rat_clear_q;
+    logic rat_clear_q, micro_clear_q;
 `ifndef SYNTHESIS
     logic [3:0] sim_clear_sb_id_q;
 `endif
     always_ff @(posedge clk) begin
         if (!reset_n || init_valid) begin
-            rat_clear_q <= 1'b0;
-            sb_std_id_q <= 4'd0;
-            sb_sta_id_q <= 4'd0;
+            rat_clear_q   <= 1'b0;
+            micro_clear_q <= 1'b0;
+            sb_std_id_q   <= 4'd0;
+            sb_sta_id_q   <= 4'd0;
 `ifndef SYNTHESIS
             sim_clear_sb_id_q <= 4'd0;
 `endif
         end else begin
-            rat_clear_q <= rat_clear;
+            rat_clear_q   <= rat_clear;
+            micro_clear_q <= rat_clear && micro_clear;
 `ifndef SYNTHESIS
-            if (rat_clear) sim_clear_sb_id_q <= commit_store_id_next;
+            if (rat_clear) sim_clear_sb_id_q <= micro_clear ? tail_store_id_next : commit_store_id_next;
             if (rat_clear_q && !rat_clear) begin
                 assert (rs_insert_valid == '0)
                     else $fatal(1, "allocator allocated during rat_clear_q quiescence");
-                assert (commit_store_id_out == sim_clear_sb_id_q)
-                    else $fatal(1, "allocator rat_clear_q commit_store_id_out (%0d) != commit_store_id_next (%0d)",
-                                commit_store_id_out, sim_clear_sb_id_q);
+                assert ((micro_clear_q ? tail_store_id_out : commit_store_id_out) == sim_clear_sb_id_q)
+                    else $fatal(1, "allocator rat_clear_q sb_id_out (%0d) != sb_id_next (%0d) (micro=%0b)",
+                                micro_clear_q ? tail_store_id_out : commit_store_id_out, sim_clear_sb_id_q, micro_clear_q);
             end
 `endif
             if (rat_clear) begin
-                // Hold for 1 cycle until store_queue registers commit_store_id_out.
+                // Hold for 1 cycle until store_queue registers commit_store_id_out / tail_store_id_out.
             end else if (rat_clear_q) begin
-                sb_std_id_q <= commit_store_id_out;
-                sb_sta_id_q <= commit_store_id_out;
+                sb_std_id_q <= micro_clear_q ? tail_store_id_out : commit_store_id_out;
+                sb_sta_id_q <= micro_clear_q ? tail_store_id_out : commit_store_id_out;
             end else begin
                 logic [3:0] std_inc, sta_inc;
                 std_inc = 4'd0;
@@ -486,7 +548,7 @@ module allocator
     end
     // 21L: remember the accepted streaming operation's barrier across accepted lanes.
     always_ff @(posedge clk) begin
-        if (!reset_n || init_valid || backend_stream_clear) stream_barrier_q <= STREAM_NO_BARRIER;
+        if (!reset_n || init_valid || backend_stream_clear || micro_clear) stream_barrier_q <= STREAM_NO_BARRIER;
         else begin
             if (rob_used == 0) stream_barrier_q <= STREAM_NO_BARRIER;
             for (int lane = 0; lane < LANES; lane++)
@@ -500,7 +562,8 @@ module allocator
     // ID output queue even though serial allocation kept them out of the ROB.
     // Discard those templates with the fetch redirect. Ordinary serial state
     // updates such as MOV DS still release without losing queued work.
-    assign backend_stream_clear = rat_clear ||
+    // US5729728 ROClear (`micro_clear`) does not flush ID/MS (JEClear already redirected them).
+    assign backend_stream_clear = (rat_clear && !micro_clear) ||
         (retirement_redirect && retirement_serial_release);
     assign streaming_active = admitted_info_q.streaming && serial_active;
     // Corrected decode may run while recovery drains, but old macro tails must
@@ -544,13 +607,17 @@ module allocator
             is_sta_id_consumer[lane] = emitting_uop[lane].kind == U_STA ||
                 (emitting_uop[lane].kind == U_IO &&
                  (emitting_uop[lane].op inside {IO_WRITE_PAIRED, IO_READ_PAIRED}));
-            emission_stop[lane] = halted || faulted ||
-                (recovery_active && emitting_tag[lane] > recovery_cutoff) || stream_emission_stop[lane] ||
+            emission_stop[lane] = halted || faulted || micro_clear_q ||
+                (recovery_active && emitting_tag[lane] > recovery_cutoff) ||
+                (micro_rec_active && emitting_tag[lane] > micro_rec_cutoff) ||
+                stream_emission_stop[lane] ||
                 (replay_serialize && (lane > 0 || !replay_exec_idle));
         end
     end
 
     // 21L: retain context only for accepted operations, youngest lane wins.
+    // On micro_clear (US5729728 ROClear), keep the streaming macro context open
+    // (`rename_active_q <= 1`) so corrected continuation uops resume allocation.
     always_ff @(posedge clk) begin
         if (!reset_n || init_valid || backend_stream_clear) begin
             rename_active_q <= 0;
@@ -558,6 +625,8 @@ module allocator
             admitted_slot_q <= 0;
             admitted_tag_q <= 0;
             admitted_info_q <= '0;
+        end else if (micro_clear) begin
+            rename_active_q <= 1'b1;
         end else begin
             // Ordered nonblocking writes leave the youngest accepted context.
             for (int lane = 0; lane < LANES; lane++) begin
@@ -596,6 +665,7 @@ module allocator
         .clk,
         .reset_n           (reset_n && !init_valid),
         .clear             (rat_clear),
+        .micro_clear       (micro_clear),
         .restart_identity  (rob_restart),
         .queue_valid       (template_pending),
         .first             (template_first),
@@ -628,6 +698,7 @@ module allocator
         .serializing       (decserial),
         .streaming         (decstream),
         .uses_flags_state  (decflags_state),
+        .serial_start_tag,
         .flags_state_busy,
         .flags_state_tag,
         .single_step,

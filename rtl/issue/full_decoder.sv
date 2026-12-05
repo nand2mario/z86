@@ -39,6 +39,7 @@ module full_decoder
     // discards an admitted MS tail too. sequence_clear also clears decoder 1.
     input  logic clear,
     input  logic stream_clear,
+    input  logic micro_redirect_valid = 1'b0,
     input  logic assist_freeze = 1'b0,
     input  logic stop_decode,
     output logic sequence_clear,
@@ -55,10 +56,15 @@ module full_decoder
     output logic            ms_lookup_valid,
     input  logic            ms_lookup_ready,
     output ms_lookup_t      ms_lookup,
+    output logic            ms_lookup_streaming,
     output logic            ms_entry_valid,
     input  logic            ms_row_valid,
     output logic            ms_row_ready,
     input  ms_row_t         ms_row,
+    input  logic            ms_spec_microbr = 1'b0,
+    input  logic            ms_spec_pred_taken = 1'b0,
+    input  logic            ms_enter_eom_hold = 1'b0,
+    input  logic            ms_eom_hold_release = 1'b0,
     output logic            ms_accept_supported,
     output logic [1:0]      ms_accept_loop_command,
     input  logic [15:0]     stop_target,       // Stopped-flow targets (simulation checks).
@@ -161,6 +167,7 @@ module full_decoder
     logic multi_prefix, prefix_start, prefix_step, decode_enabled;
     logic image_abort_q; // Registered stage-16 rejection also clears prefix state.
     logic output_open_q; // An accepted partial flow retains its MS owner across clear.
+    logic stream_eom_held_q; // Pin head MAR across speculative EOM until all spec U_JCC resolve.
     logic [31:0] fetch_pc, prediction_target;
     logic prediction_taken, prediction_hit;
     // Entry PLA outputs: macro resource contract, route and entry address.
@@ -827,6 +834,7 @@ module full_decoder
          pe_mode ? PM_EVENT_DELIVERY_ROW : EVENT_DELIVERY_ROW) : image_row;
     assign ms_lookup.form = event_inject_valid ?
         (event_is_assist ? assist_context.form : 16'hffff) : image_form;
+    assign ms_lookup_streaming = event_inject_valid ? 1'b1 : incoming_context.metadata.dynamic;
     assign ms_entry_valid = advance_valid && choose_image;
     assign image_ready = ms_lookup_ready;
     // 16: unpack the registered row from the MS lane ROMs.
@@ -858,10 +866,14 @@ module full_decoder
     // row may pair with its one-Cuop successor. A limited miss is not issued;
     // the successor stays at the head (resteer to D0).
     (* keep = "true" *) logic pair_pre_cls_k, advance_diag_k, advance_norm_choose_k, advance_norm_miss_k;
+    wire primary_quiet_cond = !incoming_contract.branch_kind[1] &&
+        (!incoming_contract.branch_kind[0] ||
+         (incoming_contract.conditional && !incoming_contract.serial &&
+          (prediction_hit || !prediction_enabled || !relative_displacement[31])));
     assign pair_pre_cls_k = candidate_normal && !frontend_fault &&
         !prediction_taken &&
         !multi_prefix && !long_active_q && !fallback_pending_q && !event_inject_valid;
-    assign pair_eligible = pair_pre_cls_k && image_selected && image_pair_eligible;
+    assign pair_eligible = pair_pre_cls_k && image_selected && image_pair_eligible && primary_quiet_cond;
 
     // Registered Cuops and MAR contexts feed expansion below. Only queue
     // acceptance advances the lookup/context owners.
@@ -941,8 +953,11 @@ module full_decoder
             else $fatal(1, "ILD/semantic decoder length disagreement pc=%h marked=%0d decoded=%0d bytes=%h",
                 fetch_pc, image_length, instruction_format.immediate_offset + 5'(image_immediate_bytes), bytes_in);
         if (advance_valid && choose_image && incoming_context.metadata.branch)
-            assert (!pair_selected && !pair2_selected)
-            else $fatal(1, "Decoder-0 branch unexpectedly paired with simple decoders");
+            assert ((!pair_selected && !pair2_selected) ||
+                    (incoming_contract.branch_kind == 2'd1 && incoming_contract.conditional &&
+                     !incoming_contract.serial && !incoming_context.metadata.prediction_taken &&
+                     (prediction_hit || !prediction_enabled || !relative_displacement[31])))
+            else $fatal(1, "Decoder-0 non-quiet branch unexpectedly paired with simple decoders");
         if (advance_valid && pair2_selected)
             assert (pair_selected)
             else $fatal(1, "Decoder 2 paired without decoder 1");
@@ -990,11 +1005,24 @@ module full_decoder
     // Do not feed expansion's current END/rejection decision into lookup kill.
     assign retain_sequence = long_active_q && output_open_q;
     assign sequence_clear = stream_clear || image_abort_q || (clear && !retain_sequence);
-    // Stage 15 admission / stage 16 completion: retain long-flow ownership.
+    // Stage 15 admission / stage 16 completion: retain long-flow ownership
+    // (including across speculative-microbranch EOM hold so MAR stays pinned for JEClear).
+    wire stream_eom_release = stream_eom_held_q && ms_eom_hold_release && !micro_redirect_valid;
     always_ff @(posedge clk) begin
-        if (!reset_n || sequence_clear) long_active_q <= 0;
-        else begin
-            if (output_transfer && last) long_active_q <= 0;
+        if (!reset_n || sequence_clear) begin
+            long_active_q     <= 0;
+            stream_eom_held_q <= 0;
+        end else if (micro_redirect_valid) begin
+            stream_eom_held_q <= 0;
+        end else begin
+            if (stream_eom_release) begin
+                stream_eom_held_q <= 0;
+                long_active_q     <= 0;
+            end else if (image_transfer && image_end && image_supported && ms_enter_eom_hold) begin
+                stream_eom_held_q <= 1;
+            end else if (output_transfer && last) begin
+                long_active_q <= 0;
+            end
             if (context_push && (event_inject_valid || !single_beat_xlat))
                 long_active_q <= 1;
         end
@@ -1127,15 +1155,57 @@ module full_decoder
     end
     wire incoming_is_rep_str = incoming_contract.dynamic &&
         mar_input.string_bytes != 3'd0;
-    // Stage 15: write serial/FIST* (slots 0..(SERIAL_CTX_DEPTH-1)) or REP string (slot 8) payload
-    // into distributed LUTRAM (or synchronous BRAM when `SERIAL_CTX_BRAM=1`).
+    // Stage 15 -> 16 (T7): pipeline 250b serial/FIST*/REP assist-context write by one
+    // clock so `decode_context` never drives `serial_ctx_bram` combinationally in Stage 15.
+    // Stage 16 reconstructs the 250b payload from `ctx_static_ram[assist_wr_ctx_idx_q]`
+    // (written on the same Stage-15 `context_push` edge and untouched on cycle t+1) plus
+    // registered `{stack32, cs_base}` (~40 FFs total). Assists only read at Stage 93.
+    logic                    assist_wr_pend_q;
+    logic [3:0]              assist_wr_addr_q;
+    logic [CTX_IDX_BITS-1:0] assist_wr_ctx_idx_q;
+    logic                    assist_wr_stack32_q;
+    logic [31:0]             assist_wr_cs_base_q;
+    assist_ctx_t             assist_wr_data_s16;
+`ifndef SYNTHESIS
+    assist_ctx_t             assist_wr_ref_q;
+`endif
+    assign assist_wr_data_s16 = '{
+        s:       ctx_static_t'(ctx_static_ram[assist_wr_ctx_idx_q]),
+        stack32: assist_wr_stack32_q,
+        cs_base: assist_wr_cs_base_q
+    };
+    always_ff @(posedge clk) begin : assist_context_wr_pipe
+        if (!reset_n) begin
+            assist_wr_pend_q    <= 1'b0;
+            assist_wr_addr_q    <= 4'd0;
+            assist_wr_ctx_idx_q <= '0;
+            assist_wr_stack32_q <= 1'b0;
+            assist_wr_cs_base_q <= 32'd0;
+`ifndef SYNTHESIS
+            assist_wr_ref_q     <= '0;
+`endif
+        end else begin
+            assist_wr_pend_q <= context_push && !event_inject_valid && !assist_freeze &&
+                (incoming_is_rep_str || record_assist_context);
+            if (context_push && !event_inject_valid && !assist_freeze &&
+                (incoming_is_rep_str || record_assist_context)) begin
+                assist_wr_addr_q    <= incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot);
+                assist_wr_ctx_idx_q <= CTX_IDX_BITS'(context_tail);
+                assist_wr_stack32_q <= decode_context.aliases.stack32;
+                assist_wr_cs_base_q <= decode_context.aliases.cs_base;
+`ifndef SYNTHESIS
+                assist_wr_ref_q     <= pack_assist_ctx(decode_context);
+`endif
+            end
+        end
+    end
     if (SERIAL_CTX_BRAM) begin : gen_serial_ctx_bram
         (* ram_style = "block" *) logic [$bits(assist_ctx_t)-1:0] serial_ctx_bram[16];
         logic [3:0] serial_ctx_raddr;
         assign serial_ctx_raddr = (event_inject_valid && !event_inject_ready_q) ? assist_rd_slot_c : assist_rd_slot_q;
         always_ff @(posedge clk) begin : assist_context_bram_rw
-            if (reset_n && context_push && !event_inject_valid && !assist_freeze && (incoming_is_rep_str || record_assist_context))
-                serial_ctx_bram[incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot)] <= pack_assist_ctx(decode_context);
+            if (reset_n && assist_wr_pend_q)
+                serial_ctx_bram[assist_wr_addr_q] <= assist_wr_data_s16;
             serial_ctx_bram_rd <= serial_ctx_bram[serial_ctx_raddr];
         end
     end else begin : no_serial_ctx_bram
@@ -1146,11 +1216,14 @@ module full_decoder
 `ifndef SYNTHESIS
              || 1'b1
 `endif
-            ) && reset_n && context_push && !event_inject_valid && !assist_freeze && (incoming_is_rep_str || record_assist_context))
-            serial_contexts_ram[incoming_is_rep_str ? REP_CTX_SLOT : 4'(assist_wr_slot)] <= pack_assist_ctx(decode_context);
+            ) && reset_n && assist_wr_pend_q)
+            serial_contexts_ram[assist_wr_addr_q] <= assist_wr_data_s16;
     end
 `ifndef SYNTHESIS
     always_ff @(posedge clk) begin
+        if (reset_n && assist_wr_pend_q)
+            assert (assist_wr_data_s16 === assist_wr_ref_q)
+                else $fatal(1, "full_decoder Stage-16 assist_wr_data_s16 diverged from Stage-15 decode_context");
         if (SERIAL_CTX_BRAM && reset_n && !clear && !stream_clear && !image_abort_q &&
                 event_inject_valid && event_inject_ready_q && assist_rd_valid_q)
             assert (serial_ctx_bram_rd === serial_contexts_ram[assist_rd_slot_q])
@@ -1284,20 +1357,21 @@ module full_decoder
     assign row_owned = lookup_pending_q &&
         (!context_paired || simple_out_valid) &&
         (!context_paired2 || simple2_out_valid);
-    assign collection_ready = row_owned && beat_is_last_of_row && ready && !clear;
+    assign collection_ready = row_owned && beat_is_last_of_row && ready && !clear && !micro_redirect_valid;
     assign simple_out_ready = image_transfer && context_paired;
     assign simple2_out_ready = image_transfer && context_paired2;
     // Keep late `stream_clear` off `image_transfer` and `row_valid` (Cone 10 / 874 EPs):
     // every consumer (id_output_queue, ms, simple_decoder, uar_q, context_*, image_received_q,
     // image_abort_q) already clears synchronously on `stream_clear` / `sequence_clear`.
-    assign image_transfer = image_valid && collection_ready && !clear;
-    wire   beat_transfer  = image_valid && row_owned && ready && !clear;
+    assign image_transfer = image_valid && collection_ready && !clear && !micro_redirect_valid;
+    wire   beat_transfer  = image_valid && row_owned && ready && !clear && !micro_redirect_valid;
     // A rejected row sets image_abort_q on this edge. Its registered flush
     // clears every context on the next edge and blocks intervening transfers;
     // there is no need to route expansion validation back into the context
     // pop and progress counters in the ROM-output cycle.
-    assign context_pop = image_transfer && image_end;
-    wire row_valid = image_valid && row_owned && !clear;
+    assign context_pop = (image_transfer && image_end && !(image_supported && ms_enter_eom_hold)) ||
+        stream_eom_release;
+    wire row_valid = image_valid && row_owned && !clear && !micro_redirect_valid;
     assign context_paired = head_context.paired;
     assign context_paired2 = head_context.paired2;
 `ifndef SYNTHESIS
@@ -1464,7 +1538,15 @@ module full_decoder
                 image_packets[lane].u.immediate_rom = 1'b0;
                 image_packets[lane].u.a = '{1'b1, LITERAL_PAYLOAD, 2'd2, 1'b0};
             end
-            if (exp_auops[lane].u.kind == U_MICROBRANCH && !exp_auops[lane].u.high8 &&
+            if (ms_spec_microbr && (eff_lane == 2'(image_count - 5'd1)) &&
+                exp_auops[lane].u.kind == U_MICROBRANCH) begin
+                // US5729728 Figs. 2-3: speculative direct U_JCC_T / U_JCC_N carries
+                // {fallthrough, target} in u.immediate, counted=1 (speculative), high8=pred_taken.
+                image_packets[lane].u.address_counted = 1'b1;
+                image_packets[lane].u.high8           = ms_spec_pred_taken;
+                image_packets[lane].u.b               = '{1'b1, LITERAL_PAYLOAD, 2'd2, 1'b0};
+                image_packets[lane].u.immediate       = {image_row_fallthrough, image_row_sequence.target};
+            end else if (exp_auops[lane].u.kind == U_MICROBRANCH && !exp_auops[lane].u.high8 &&
                 exp_auops[lane].u.op != BR_ABSOLUTE) begin
                 image_packets[lane].u.b = '{1'b1, LITERAL_PAYLOAD, 2'd2, 1'b0};
                 image_packets[lane].u.immediate = {image_row_fallthrough, image_row_sequence.target};
@@ -1576,7 +1658,7 @@ module full_decoder
 
     // Stage 16: advance 2-beat split state on `EXPAND_LANES == 2` 3..4 uop rows.
     always_ff @(posedge clk) begin : split_row_owner
-        if (!reset_n || sequence_clear) begin
+        if (!reset_n || sequence_clear || micro_redirect_valid) begin
             row_split_hi_q <= 1'b0;
             bad_beat0_q    <= 1'b0;
         end else if (EXPAND_LANES == 2 && beat_transfer) begin
@@ -1690,7 +1772,7 @@ module full_decoder
         // Stage 16: lane payload and B/E markers. Only lane 0 can receive a
         // stage-15 diagnostic; in synthesis omit `!mask[lane]` zeroing so late
         // `row_valid` (`simple_out_valid` / `stream_clear`) stays off `in_rat` (#45).
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
         assign ops[lane] = (lane == 0 && fallback_pending_q) ? diagnostic_uop : image_packets[lane].u;
 `else
         assign ops[lane] = !mask[lane] ? '0 :
@@ -1730,11 +1812,13 @@ module full_decoder
     // Stage 16 acceptance: track the macro boundary owned by the queue.
     always_ff @(posedge clk) begin
         if (!reset_n || stream_clear) output_open_q <= 0;
+        else if (micro_redirect_valid) output_open_q <= 1'b1;
         else if (output_transfer) output_open_q <= !last;
     end
     // Stage 16 acceptance: advance the current macro Cuop index.
     always_ff @(posedge clk) begin
         if (!reset_n || sequence_clear) image_received_q <= 0;
+        else if (micro_redirect_valid) image_received_q <= 5'd1;
         else if (image_transfer)
             image_received_q <= image_end ? 5'd0 : image_metadata.dynamic ? 5'd1 : image_total[4:0];
     end

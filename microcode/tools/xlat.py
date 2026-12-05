@@ -291,8 +291,8 @@ def derive_contract(compiled: CompiledForm, rom_by_uip: dict[int, int]) -> FormC
                 0xB42, 0xB43, 0x9C2, 0x9C3, 0xBC3
             ):
                 addresses += 1
-            elif family == 0xC0B:
-                pass  # CHECK_STACK / CHECK_WRITE probe (no LB/SB allocation)
+            elif family == 0xC0B or op == 0xCCC:
+                pass  # CHECK_STACK / CHECK_WRITE / SET_FP_DP (no LB/SB allocation)
             elif family != 0xC00:
                 raise ValueError(f"{compiled.form.name}: unqualified memory Cuop {op:03X}")
         elif (op & 0xC7F) == 0x430 or op in (0x432, 0x433, 0x533, 0x5B3, 0x633, 0x6B2, 0x6B3, 0x733, 0x7B3):
@@ -344,9 +344,11 @@ def derive_contract(compiled: CompiledForm, rom_by_uip: dict[int, int]) -> FormC
             muldiv = True
         elif (op & 0xC7F) in (0x42C, 0x42D, 0x42E, 0x42F, 0x46F) or op in (0x120, 0x160, 0x161):
             pass  # MUL/DIV packet extract & shift count
-        elif op == 0x203:
-            pass  # PSELECT_CPL0
-        elif op in (0x02A, 0x130):
+        elif op in (0x210, 0x250):
+            pass  # Unconditional straight-line MSROM goto already traced above
+        elif op in (0x203, 0x208):
+            pass  # PSELECT_CPL0 / PSELECT_PM
+        elif op in (0x02A, 0x03C, 0x130):
             serial_system = True
         elif (op & 0xFF0) in (0x280, 0x380) or op in (0x291, 0x292, 0x298):
             if branch_kind:

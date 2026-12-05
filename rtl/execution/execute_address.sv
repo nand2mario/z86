@@ -99,8 +99,10 @@ module execute_address
         logic ext_bit, task_committed, ts_table_ctx, is_tss_seg, is_gate_dest_ss, is_sys_seg, active_vm86;
         logic [7:0] seg_fault_vec, table_fault_vec;
         logic [3:0] ext_m1;
+        logic [1:0] next_size_pre;
         logic [11:0] idtr_pre_sum;
         logic       lim_lt_ext, lim_lt_7, ed_hi_fault, seg_lim_fault, idtr_wrap_fault, ac_fault;
+        logic       sum_gt_lim_adj, sum_gt_seg_lim;
         logic [31:0] lim_adj, lim_adj_7;
         logic [7:0] pre_fault, post_fault;
         logic [15:0] pre_fault_err, lim_fault_err;
@@ -154,17 +156,27 @@ module execute_address
         post_fault = FAULT_NONE;
         pre_fault_err = 16'd0;
         lim_fault_err = 16'd0;
+        next_size_pre = input_payload.u.size;
+        if (eff_kind == U_LD) begin
+            if (input_payload.u.op inside {LD_SX8, LD_ZX8}) next_size_pre = 2'd0;
+            if (input_payload.u.op inside {LD_SX16, LD_ZX16}) next_size_pre = 2'd1;
+        end
+        sum_gt_lim_adj = 1'b0;
+        sum_gt_seg_lim = 1'b0;
 
         is_idt_sel_load = eff_kind == U_LD && input_payload.u.size == 2'd3 &&
             lseg == LSEG_IDTR && input_payload.u.address.displacement == 32'd2;
         is_desc_sel_load = eff_kind == U_LD && input_payload.u.size == 2'd3 &&
             (lseg inside {LSEG_GDTR, LSEG_LDTR}) &&
-            (input_payload.u.address.displacement inside {32'd2, 32'd3});
+            (input_payload.u.address.displacement inside {32'd2, 32'd3, 32'd4});
         signed_displacement = ((input_payload.u.counted ||
             (eff_kind == U_EA && input_payload.u.op == EA_STRIDE)) && df) ?
             -input_payload.u.address.displacement : input_payload.u.address.displacement;
         begin
             automatic logic [31:0] idx_term, csa_s, csa_c, lin_s, lin_c, lin_addr32, lin_addr16, desc_lin;
+            automatic logic [32:0] sum33, lim_sum33, lim0_sum33;
+            automatic logic [31:0] lim_s, lim_c_lo, lim0_s, lim0_c_lo;
+            automatic logic        lim_c32, lim0_c32;
             automatic logic [16:0] sum17, l16_s, l16_c;
             automatic logic [17:0] l16_full;
             automatic logic [15:0] seg_hi_inc;
@@ -179,7 +191,8 @@ module execute_address
                       (input_payload.a[31:0] & signed_displacement) |
                       (idx_term & signed_displacement)) << 1;
             sum17  = {1'b0, csa_s[15:0]} + {1'b0, csa_c[15:0]};
-            sum    = csa_s + csa_c;
+            sum33  = {1'b0, csa_s} + {1'b0, csa_c};
+            sum    = sum33[31:0];
             offset = (is_desc_sel_load || is_idt_sel_load) ? {16'd0, input_payload.a[15:3], 3'b000} :
                 (input_payload.u.address.addr32 ? sum : {16'd0, sum[15:0]});
             // 33: parallel 3:2 CSAs compute both 32-bit `lin_addr32` and 16-bit `lin_addr16`
@@ -199,6 +212,27 @@ module execute_address
             desc_lin   = segment_base + {16'd0, input_payload.a[15:3], 3'b000};
             linear     = (is_desc_sel_load || is_idt_sel_load) ? desc_lin :
                          (input_payload.u.address.addr32 ? lin_addr32 : lin_addr16);
+            // 33: parallel 3:2 CSA computes `(sum > lim_adj)` and `(sum > segment_limit)` concurrently
+            // with `sum` (eliminates serial 2nd 32-bit CARRY8 chain: T5).
+            // Exact identity: `(sum > L) == ((csa_s + csa_c + ~L)[32] ^ sum33[32])`.
+            checked_extent = (eff_kind == U_CHECK_ADDR) ?
+                ((input_payload.u.op inside {CHECK_CS_OFFSET, CHECK_WB_PROBE}) ? 4'd1 :
+                 (input_payload.u.op inside {5'd4, 5'd6}) ? input_payload.u.op[3:0] :
+                 (4'd1 << next_size_pre)) :
+                (4'd1 << next_size_pre);
+            ext_m1     = checked_extent - 4'd1;
+            lim_lt_ext = segment_limit < {28'd0, ext_m1};
+            lim_adj    = segment_limit - {28'd0, ext_m1};
+            lim_s      = csa_s ^ csa_c ^ (~lim_adj);
+            lim_c_lo   = ((csa_s & csa_c) | (csa_s & (~lim_adj)) | (csa_c & (~lim_adj))) << 1;
+            lim_c32    = (csa_s[31] & csa_c[31]) | (csa_s[31] & (~lim_adj[31])) | (csa_c[31] & (~lim_adj[31]));
+            lim_sum33  = {1'b0, lim_s} + {1'b0, lim_c_lo};
+            sum_gt_lim_adj = lim_sum33[32] ^ lim_c32 ^ sum33[32];
+            lim0_s     = csa_s ^ csa_c ^ (~segment_limit);
+            lim0_c_lo  = ((csa_s & csa_c) | (csa_s & (~segment_limit)) | (csa_c & (~segment_limit))) << 1;
+            lim0_c32   = (csa_s[31] & csa_c[31]) | (csa_s[31] & (~segment_limit[31])) | (csa_c[31] & (~segment_limit[31]));
+            lim0_sum33 = {1'b0, lim0_s} + {1'b0, lim0_c_lo};
+            sum_gt_seg_lim = lim0_sum33[32] ^ lim0_c32 ^ sum33[32];
         end
         stack_segment = (lseg == LSEG_SS) || is_gate_dest_ss;
         next_payload = '0;
@@ -239,16 +273,6 @@ module execute_address
         next_payload.merge_mode = (eff_kind == U_LD) ? input_payload.u.merge_mode : 2'd0;
         next_payload.device = input_payload.device;
         physical = a20(linear, a20_enable);
-        checked_extent = (eff_kind == U_CHECK_ADDR) ?
-            ((input_payload.u.op inside {CHECK_CS_OFFSET, CHECK_WB_PROBE}) ? 4'd1 :
-             (input_payload.u.op inside {5'd4, 5'd6}) ? input_payload.u.op[3:0] :
-             (4'd1 << next_payload.size)) :
-            (4'd1 << next_payload.size);
-        // Pre-adjust registered `segment_limit` by `(checked_extent - 1)` and `7` so
-        // no 33-bit `offset + checked_extent` CARRY8 adder sits after `sum` (Cone 7).
-        ext_m1     = checked_extent - 4'd1;
-        lim_lt_ext = segment_limit < {28'd0, ext_m1};
-        lim_adj    = segment_limit - {28'd0, ext_m1};
         lim_lt_7   = segment_limit < 32'd7;
         lim_adj_7  = segment_limit - 32'd7;
         paddr_cfg = '{
@@ -297,7 +321,8 @@ module execute_address
             sel = input_payload.a[15:0];
             is_null = (sel[15:2] == 14'd0);
             ti_ldt = sel[2];
-            is_ldtr = (lseg == LSEG_LDTR);
+            is_ldtr = (lseg == LSEG_LDTR) ||
+                      (input_payload.u.address.displacement == 32'd4 && ti_ldt);
             table_ok = (!is_ldtr || ldtr_usable) && !lim_lt_7 && (offset <= lim_adj_7);
             next_payload.address = paging_enable ? linear : physical;
             next_payload.device  = !paging_enable && phys_attr.mmio_strict;
@@ -380,13 +405,13 @@ module execute_address
 
                 if (is_cs_check) begin
                     seg_lim_fault = expand_down ? ((offset <= segment_limit) || ed_hi_fault)
-                                                : (offset > segment_limit);
+                                                : (input_payload.u.address.addr32 ? sum_gt_seg_lim : (offset > segment_limit));
                     lim_fault_err = is_tss_seg ?
                         ((segment_selector & 16'hfffc) | {15'd0, ext_bit}) :
                         {15'd0, (!task_committed && ext_bit)};
                 end else if (lseg != LSEG_1) begin
                     seg_lim_fault = expand_down ? ((offset <= segment_limit) || ed_hi_fault)
-                                                : (lim_lt_ext || (offset > lim_adj));
+                                                : (lim_lt_ext || (input_payload.u.address.addr32 ? sum_gt_lim_adj : (offset > lim_adj)));
                     if (is_tss_seg)
                         lim_fault_err = (segment_selector & 16'hfffc) | {15'd0, ext_bit};
                     else if (stack_segment && pe_mode && live_reg37[20] && live_reg37[15:0] != 16'h000c)

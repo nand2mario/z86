@@ -60,7 +60,7 @@ module rs_cam
     for (genvar row = 0; row < ENTRIES; row++) begin : resident_cam
         logic [EARLY_SOURCES-1:0] row_early_a, row_early_b, row_early_f;
         logic a_nz, b_nz, f_nz;
-`ifdef SYNTHESIS
+`ifdef Z86_HW_PATH
         assign a_nz = NARROW_TAG_CAM ? resident[row].a.tag[CAM_TAG_BITS] : (|resident[row].a.tag);
         assign b_nz = NARROW_TAG_CAM ? resident[row].b.tag[CAM_TAG_BITS] : (|resident[row].b.tag);
         assign f_nz = NARROW_TAG_CAM ? resident[row].f.tag[CAM_TAG_BITS] : (|resident[row].f.tag);
@@ -89,9 +89,10 @@ module rs_cam
             assign row_early_b[src] = early_ok && (NARROW_TAG_CAM ?
                 (b_nz && resident[row].b.tag[CAM_TAG_BITS-1:0] == early_payload[src].tag[CAM_TAG_BITS-1:0]) :
                 (resident[row].b.tag == early_payload[src].tag));
-            assign row_early_f[src] = early_ok && (NARROW_TAG_CAM ?
+            // Source 7 (`load_spec_wake`) is an aligned 32-bit integer load and never produces flags.
+            assign row_early_f[src] = (src == 7) ? 1'b0 : (early_ok && (NARROW_TAG_CAM ?
                 (f_nz && resident[row].f.tag[CAM_TAG_BITS-1:0] == early_payload[src].tag[CAM_TAG_BITS-1:0]) :
-                (resident[row].f.tag == early_payload[src].tag));
+                (resident[row].f.tag == early_payload[src].tag)));
         end
         assign early_match_a[row] = |row_early_a;
         assign early_match_b[row] = |row_early_b;
@@ -121,7 +122,7 @@ module rs_cam
                 assign wb_early_lane_b[row][lane] = 1'b0;
             end
         end
-`ifndef SYNTHESIS
+`ifndef Z86_HW_PATH
         // Simulation-only proof: narrow 7-bit CAM matches full 16-bit equality for every live non-zero source.
         // Evaluate narrow and full compares on the same inputs to avoid delta-cycle skew in 4-state xsim.
         always_comb if (NARROW_TAG_CAM && resident[row].valid) begin

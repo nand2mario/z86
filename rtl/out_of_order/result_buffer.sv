@@ -9,6 +9,7 @@ module result_buffer
     parameter int READ_PORTS       = 24,
     parameter int SOURCE_LANES     = 1,
     parameter bit WB_LANE1_33BIT   = 1'b0,
+    parameter bit COMMIT_BRAM      = 1'b0,
     parameter logic [READ_PORTS-1:0] PORT_ACTIVE_MASK = '1,
     parameter logic [DISPATCH_PORTS-1:0] DISPATCH_MACRO_MASK = '1
 ) (
@@ -78,6 +79,7 @@ module result_buffer
     input  uop_tag_t   commit_tag2,
     output rob_entry_t commit_entry2,
     input  logic       commit_use_slots,
+    input  logic       commit_bram_en,
     input  logic [5:0] commit_slot0_in,
     input  logic [5:0] commit_slot1_in,
     input  logic [5:0] commit_slot2_in,
@@ -215,7 +217,7 @@ module result_buffer
             u_meta = install_metadata[lane];
             u_meta.dest = 6'd0;
             u_meta.lane = '0;
-            u_meta.op = 0;
+            if (!COMMIT_BRAM) u_meta.op = 0;
             u_meta.uip = 0;
             u_meta.fp = '0;
             inst_meta_in[lane] = '{u: u_meta};
@@ -279,34 +281,58 @@ module result_buffer
         end
         assign oldest_macro_bank[lane] = macro_words[head_next_noclear_c[ROB_IDX_BITS-1:0]];
 
-        (* ram_style = "distributed" *) logic [$bits(retirement_target_t)-1:0] words[NR];
-        // 21L: one immutable metadata write port per accepted install lane.
-        always_ff @(posedge clk) begin
-            if (reset_n && install_valid[lane]) begin
-                words[inst_slot[lane][ROB_IDX_BITS-1:0]] <= retirement_target_t'{
-                    install_tag[lane],
-                    install_metadata[lane].dest, install_metadata[lane].lane,
-                    install_metadata[lane].op, install_metadata[lane].uip,
-                    install_metadata[lane].fp};
+        if (!COMMIT_BRAM) begin : dist_tgt_bank
+            (* ram_style = "distributed" *) logic [$bits(retirement_target_t)-1:0] words[NR];
+            // 21L: one immutable metadata write port per accepted install lane.
+            always_ff @(posedge clk) begin
+                if (reset_n && install_valid[lane]) begin
+                    words[inst_slot[lane][ROB_IDX_BITS-1:0]] <= retirement_target_t'{
+                        install_tag[lane],
+                        install_metadata[lane].dest, install_metadata[lane].lane,
+                        install_metadata[lane].op, install_metadata[lane].uip,
+                        install_metadata[lane].fp};
+                end
             end
-        end
-        for (genvar port_index = 0; port_index < 3; port_index++) begin : reads
-            if (port_index < RETIRE_LANES) begin : active_rd
-                assign retirement_targets[port_index][lane] =
-                    retirement_target_t'(words[retirement_index[port_index][ROB_IDX_BITS-1:0]]);
-                assign commit_macro_bank[port_index][lane] = macro_words[retirement_index[port_index][ROB_IDX_BITS-1:0]];
-            end else begin : unused_rd
+            for (genvar port_index = 0; port_index < 3; port_index++) begin : reads
+                if (port_index < RETIRE_LANES) begin : active_rd
+                    assign retirement_targets[port_index][lane] =
+                        retirement_target_t'(words[retirement_index[port_index][ROB_IDX_BITS-1:0]]);
+                    assign commit_macro_bank[port_index][lane] = macro_words[retirement_index[port_index][ROB_IDX_BITS-1:0]];
+                end else begin : unused_rd
+                    assign retirement_targets[port_index][lane] = '0;
+                    assign commit_macro_bank[port_index][lane]  = 16'd0;
+                end
+            end
+`ifndef SYNTHESIS
+            // synthesis translate_off
+            for (genvar row = 0; row < NR; row++) begin : monitor
+                assign monitor_targets[lane][row] = retirement_target_t'(words[row]);
+            end
+            // synthesis translate_on
+`endif
+        end else begin : bram_tgt_stub
+            for (genvar port_index = 0; port_index < 3; port_index++) begin : reads
                 assign retirement_targets[port_index][lane] = '0;
                 assign commit_macro_bank[port_index][lane]  = 16'd0;
             end
-        end
 `ifndef SYNTHESIS
-        // synthesis translate_off
-        for (genvar row = 0; row < NR; row++) begin : monitor
-            assign monitor_targets[lane][row] = retirement_target_t'(words[row]);
-        end
-        // synthesis translate_on
+            // synthesis translate_off
+            logic [$bits(retirement_target_t)-1:0] sim_words[NR];
+            always_ff @(posedge clk) begin
+                if (reset_n && install_valid[lane]) begin
+                    sim_words[inst_slot[lane][ROB_IDX_BITS-1:0]] <= retirement_target_t'{
+                        install_tag[lane],
+                        install_metadata[lane].dest, install_metadata[lane].lane,
+                        install_metadata[lane].op, install_metadata[lane].uip,
+                        install_metadata[lane].fp};
+                end
+            end
+            for (genvar row = 0; row < NR; row++) begin : monitor
+                assign monitor_targets[lane][row] = retirement_target_t'(sim_words[row]);
+            end
+            // synthesis translate_on
 `endif
+        end
     end
     localparam int WRITER_BITS = $clog2(WB_LANES);
     // Each WB lane has one physical write port. Reads choose the latest bank
@@ -376,7 +402,7 @@ module result_buffer
         if (control.valid) begin
             entry.u.dest = target.dest;
             entry.u.lane = target.lane;
-            entry.u.op = target.op;
+            entry.u.op = COMMIT_BRAM ? control.u.op : target.op;
             entry.u.uip = target.uip;
             entry.u.fp = target.fp;
         end
@@ -387,7 +413,7 @@ module result_buffer
             entry.flags      = result.flags;
             entry.suppressed = result.suppressed;
         end else if (control.u.kind != U_STA &&
-                     !is_zero_exec_uop(control.u.kind, target.op)) begin
+                     !is_zero_exec_uop(control.u.kind, entry.u.op)) begin
             entry.data = result.data;
             entry.fp_hi = result.fp_hi;
             entry.flags = result.flags;
@@ -441,6 +467,9 @@ module result_buffer
         data_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= write_data_result[0];
         fp_hi_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= write_result[0].fp_hi;
         fast_flags_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= write_fast_flags[0];
+`ifdef SYNTHESIS
+        if (!COMMIT_BRAM)
+`endif
         commit_flags_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= write_commit_flags[0];
         fault_bank0[wb_slot_idx[0][ROB_IDX_BITS-1:0]] <= wb_payload[0].fault;
 `ifndef SYNTHESIS
@@ -456,6 +485,9 @@ module result_buffer
             data_bank1[wb_slot_idx[1][ROB_IDX_BITS-1:0]] <= DATA_BANK1_BITS'(data_result33_t'{
                 data: write_result[1].data[32:0]
             });
+`ifdef SYNTHESIS
+            if (!COMMIT_BRAM)
+`endif
             commit_flags_bank1[wb_slot_idx[1][ROB_IDX_BITS-1:0]] <= COMMIT_FLAGS_BANK1_BITS'(commit_flags_lane1_t'{
                 exec_flags: write_fast_flags[1].exec_flags,
                 flag_mask: write_result[1].flag_mask,
@@ -465,6 +497,9 @@ module result_buffer
         end else begin
             data_bank1[wb_slot_idx[1][ROB_IDX_BITS-1:0]] <= DATA_BANK1_BITS'(write_data_result[1]);
             fp_hi_bank1[wb_slot_idx[1][ROB_IDX_BITS-1:0]] <= FP_HI_BANK1_BITS'(write_result[1].fp_hi);
+`ifdef SYNTHESIS
+            if (!COMMIT_BRAM)
+`endif
             commit_flags_bank1[wb_slot_idx[1][ROB_IDX_BITS-1:0]] <= COMMIT_FLAGS_BANK1_BITS'(write_commit_flags[1]);
         end
         fast_flags_bank1[wb_slot_idx[1][ROB_IDX_BITS-1:0]] <= write_fast_flags[1];
@@ -486,6 +521,9 @@ module result_buffer
             data_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_data_result[2];
             fp_hi_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_result[2].fp_hi;
             fast_flags_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= write_fast_flags[2];
+`ifdef SYNTHESIS
+            if (!COMMIT_BRAM)
+`endif
             commit_flags_bank2[wb_slot_idx[2][ROB_IDX_BITS-1:0]] <= commit_flags_lane2_t'{
                 flags_b15:   write_result[2].flags[15],
                 flags_lo7:   write_result[2].flags[6:0],
@@ -843,7 +881,7 @@ module result_buffer
                 owns(retirement_tag + uop_tag_t'(s_lane)) && status_q[s_row].valid;
             assign retirement_stream_eom_vec[s_lane] = control_q[s_row].u.eom;
             assign retirement_stream_exclusive_vec[s_lane] =
-                control_q[s_row].u.kind inside {U_BR, U_SEG, U_SYSTEM, U_STOP, U_FLAGS} ||
+                control_q[s_row].u.kind inside {U_BR, U_MICROBRANCH, U_SEG, U_SYSTEM, U_STOP, U_FLAGS} ||
                 control_q[s_row].u.eom;
             assign retirement_stream_fl3_vec[s_lane] = control_q[s_row].u.flow_fl3;
         end else begin : unused_slane
@@ -855,18 +893,233 @@ module result_buffer
     end
     assign retirement_stream_valid = retirement_stream_valid_vec[0];
     assign retirement_eom = retirement_stream_eom_vec[0];
-    // 92: commit_entry0..2 reads from distributed LUTRAM banks (gated by RETIRE_LANES).
-    always_comb begin : read_commit_entries
-        commit_entry0 = read_entry(control_q[retirement_index[0][ROB_IDX_BITS-1:0]], read_result(retirement_index[0][ROB_IDX_BITS-1:0]),
-            retirement_targets[0][retirement_writer[retirement_index[0][ROB_IDX_BITS-1:0]]], read_fault_code(retirement_index[0][ROB_IDX_BITS-1:0]),
-            commit_macro_bank[0][retirement_writer[retirement_index[0][ROB_IDX_BITS-1:0]]]);
-        commit_entry1 = (RETIRE_LANES >= 2) ? read_entry(control_q[retirement_index[1][ROB_IDX_BITS-1:0]], read_result(retirement_index[1][ROB_IDX_BITS-1:0]),
-            retirement_targets[1][retirement_writer[retirement_index[1][ROB_IDX_BITS-1:0]]], read_fault_code(retirement_index[1][ROB_IDX_BITS-1:0]),
-            commit_macro_bank[1][retirement_writer[retirement_index[1][ROB_IDX_BITS-1:0]]]) : '0;
-        commit_entry2 = (RETIRE_LANES >= 3) ? read_entry(control_q[retirement_index[2][ROB_IDX_BITS-1:0]], read_result(retirement_index[2][ROB_IDX_BITS-1:0]),
-            retirement_targets[2][retirement_writer[retirement_index[2][ROB_IDX_BITS-1:0]]], read_fault_code(retirement_index[2][ROB_IDX_BITS-1:0]),
-            commit_macro_bank[2][retirement_writer[retirement_index[2][ROB_IDX_BITS-1:0]]]) : '0;
-    end
+    // 92: commit_entry0..2 reads from distributed LUTRAM banks (COMMIT_BRAM=0) or
+    // synchronous SDP BRAM commit mirrors (COMMIT_BRAM=1, A3: drops 3 read ports off
+    // data_bank0..2/fp_hi_bank0..2/macro_words and moves commit_flags+target out of LUTRAM).
+    generate
+        if (!COMMIT_BRAM) begin : gen_commit_lutram
+            logic unused_cm_bram_en;
+            assign unused_cm_bram_en = commit_bram_en;
+            always_comb begin : read_commit_entries
+                commit_entry0 = read_entry(control_q[retirement_index[0][ROB_IDX_BITS-1:0]], read_result(retirement_index[0][ROB_IDX_BITS-1:0]),
+                    retirement_targets[0][retirement_writer[retirement_index[0][ROB_IDX_BITS-1:0]]], read_fault_code(retirement_index[0][ROB_IDX_BITS-1:0]),
+                    commit_macro_bank[0][retirement_writer[retirement_index[0][ROB_IDX_BITS-1:0]]]);
+                commit_entry1 = (RETIRE_LANES >= 2) ? read_entry(control_q[retirement_index[1][ROB_IDX_BITS-1:0]], read_result(retirement_index[1][ROB_IDX_BITS-1:0]),
+                    retirement_targets[1][retirement_writer[retirement_index[1][ROB_IDX_BITS-1:0]]], read_fault_code(retirement_index[1][ROB_IDX_BITS-1:0]),
+                    commit_macro_bank[1][retirement_writer[retirement_index[1][ROB_IDX_BITS-1:0]]]) : '0;
+                commit_entry2 = (RETIRE_LANES >= 3) ? read_entry(control_q[retirement_index[2][ROB_IDX_BITS-1:0]], read_result(retirement_index[2][ROB_IDX_BITS-1:0]),
+                    retirement_targets[2][retirement_writer[retirement_index[2][ROB_IDX_BITS-1:0]]], read_fault_code(retirement_index[2][ROB_IDX_BITS-1:0]),
+                    commit_macro_bank[2][retirement_writer[retirement_index[2][ROB_IDX_BITS-1:0]]]) : '0;
+            end
+        end else begin : gen_commit_bram
+            localparam int CM_WB0_W = DATA_RESULT_BITS + FP_HI_BITS + COMMIT_FLAGS_BITS;
+            localparam int CM_WB1_W = WB_LANE1_33BIT ? (DATA_BANK1_BITS + COMMIT_FLAGS_BANK1_BITS)
+                                                     : (DATA_RESULT_BITS + FP_HI_BITS + COMMIT_FLAGS_BITS);
+            localparam int CM_WB2_W = DATA_RESULT_BITS + FP_HI_BITS + COMMIT_FLAGS_BANK2_BITS;
+            localparam int CM_TGT_W = $bits(retirement_target_t) + 16;
+
+            wire [CM_WB0_W-1:0] cm_wb0_din = {write_data_result[0], write_result[0].fp_hi, write_commit_flags[0]};
+            wire [CM_WB1_W-1:0] cm_wb1_din = WB_LANE1_33BIT ?
+                CM_WB1_W'({data_result33_t'{data: write_result[1].data[32:0]},
+                           commit_flags_lane1_t'{
+                               exec_flags:  write_fast_flags[1].exec_flags,
+                               flag_mask:   write_result[1].flag_mask,
+                               local_flags: write_result[1].local_flags,
+                               suppressed:  write_result[1].suppressed
+                           }}) :
+                CM_WB1_W'({write_data_result[1], write_result[1].fp_hi, write_commit_flags[1]});
+            wire [CM_WB2_W-1:0] cm_wb2_din = (WB_LANES == 3) ?
+                {write_data_result[(WB_LANES > 2) ? 2 : 0],
+                 write_result[(WB_LANES > 2) ? 2 : 0].fp_hi,
+                 commit_flags_lane2_t'{
+                     flags_b15:   write_result[(WB_LANES > 2) ? 2 : 0].flags[15],
+                     flags_lo7:   write_result[(WB_LANES > 2) ? 2 : 0].flags[6:0],
+                     local_flags: write_result[(WB_LANES > 2) ? 2 : 0].local_flags,
+                     suppressed:  write_result[(WB_LANES > 2) ? 2 : 0].suppressed
+                 }} : '0;
+            logic [CM_TGT_W-1:0] cm_tgt_din[LANES];
+            for (genvar lane = 0; lane < LANES; lane++) begin : pack_cm_tgt_din
+                assign cm_tgt_din[lane] = {
+                    install_macro[lane],
+                    retirement_target_t'{
+                        install_tag[lane],
+                        install_metadata[lane].dest, install_metadata[lane].lane,
+                        install_metadata[lane].op, install_metadata[lane].uip,
+                        install_metadata[lane].fp
+                    }
+                };
+            end
+
+            rob_entry_t cm_bram_entry[3];
+            for (genvar p = 0; p < 3; p++) begin : cm_port
+                if (p < RETIRE_LANES) begin : active_cm_port
+                    logic [CM_WB0_W-1:0] wb0_dout;
+                    logic [CM_WB1_W-1:0] wb1_dout;
+                    logic [CM_WB2_W-1:0] wb2_dout;
+                    logic [CM_TGT_W-1:0] tgt_dout[LANES];
+                    logic [ROB_IDX_BITS-1:0] raddr_p;
+                    assign raddr_p = retirement_index[p][ROB_IDX_BITS-1:0];
+
+                    sdp_ram #(.WIDTH(CM_WB0_W), .ADDR_BITS(ROB_IDX_BITS), .STYLE("block")) u_cm_wb0 (
+                        .clk, .write_enable(wb_we[0]), .write_address(wb_slot_idx[0][ROB_IDX_BITS-1:0]),
+                        .write_data(cm_wb0_din), .read_enable(commit_bram_en), .read_address(raddr_p), .read_data(wb0_dout));
+                    sdp_ram #(.WIDTH(CM_WB1_W), .ADDR_BITS(ROB_IDX_BITS), .STYLE("block")) u_cm_wb1 (
+                        .clk, .write_enable(wb_we[1]), .write_address(wb_slot_idx[1][ROB_IDX_BITS-1:0]),
+                        .write_data(cm_wb1_din), .read_enable(commit_bram_en), .read_address(raddr_p), .read_data(wb1_dout));
+                    if (WB_LANES == 3) begin : cm_wb2_en
+                        sdp_ram #(.WIDTH(CM_WB2_W), .ADDR_BITS(ROB_IDX_BITS), .STYLE("block")) u_cm_wb2 (
+                            .clk, .write_enable(wb_we[2]), .write_address(wb_slot_idx[2][ROB_IDX_BITS-1:0]),
+                            .write_data(cm_wb2_din), .read_enable(commit_bram_en), .read_address(raddr_p), .read_data(wb2_dout));
+                    end else begin : cm_wb2_off
+                        assign wb2_dout = '0;
+                    end
+                    for (genvar lane = 0; lane < LANES; lane++) begin : cm_tgt_lane
+                        sdp_ram #(.WIDTH(CM_TGT_W), .ADDR_BITS(ROB_IDX_BITS), .STYLE("block")) u_cm_tgt (
+                            .clk, .write_enable(reset_n && install_valid[lane]),
+                            .write_address(inst_slot[lane][ROB_IDX_BITS-1:0]),
+                            .write_data(cm_tgt_din[lane]), .read_enable(commit_bram_en),
+                            .read_address(raddr_p), .read_data(tgt_dout[lane]));
+                    end
+
+                    // 92: register small per-port sideband alongside synchronous BRAM reads.
+                    // Pre-register `cm_is_std_q` / `cm_has_result_q` (`!is_zero_exec_uop`) so
+                    // Stage-93 commit payloads do not traverse a 5-level `is_zero_exec_uop` cone.
+                    logic                       cm_valid_q, cm_done_q, cm_is_std_q, cm_has_result_q;
+                    retire_t                    cm_meta_u_q;
+                    logic [WRITER_BITS-1:0]     cm_rwriter_q;
+                    logic [INSTALL_WRITER_BITS-1:0] cm_twriter_q;
+                    logic [7:0]                 cm_fault_q;
+                    logic [16:0]                cm_stdfp_q;
+                    always_ff @(posedge clk) begin : cm_port_sideband
+                        if (!reset_n) begin
+                            cm_valid_q      <= 1'b0;
+                            cm_done_q       <= 1'b0;
+                            cm_is_std_q     <= 1'b0;
+                            cm_has_result_q <= 1'b0;
+                            cm_meta_u_q     <= '0;
+                            cm_rwriter_q    <= '0;
+                            cm_twriter_q    <= '0;
+                            cm_fault_q      <= 8'd0;
+                            cm_stdfp_q      <= 17'd0;
+                        end else if (commit_bram_en) begin
+                            cm_valid_q      <= status_q[raddr_p].valid;
+                            cm_done_q       <= status_q[raddr_p].done;
+                            cm_is_std_q     <= (meta_q[raddr_p].u.kind == U_STD);
+                            cm_has_result_q <= (meta_q[raddr_p].u.kind != U_STD) &&
+                                               (meta_q[raddr_p].u.kind != U_STA) &&
+                                               !is_zero_exec_uop(meta_q[raddr_p].u.kind, meta_q[raddr_p].u.op);
+                            cm_meta_u_q     <= meta_q[raddr_p].u;
+                            cm_rwriter_q    <= result_writer[raddr_p];
+                            cm_twriter_q    <= retirement_writer[raddr_p];
+                            cm_fault_q      <= read_fault_code(raddr_p);
+                            cm_stdfp_q      <= std_fp_bank[raddr_p];
+                        end
+                    end
+
+                    // 92: unpack each WB BRAM word statically (avoids width/latch warnings).
+                    data_result_t         wb0_d_s, wb1_d_s, wb2_d_s;
+                    fp_hi22_t             wb0_fp_s, wb1_fp_s, wb2_fp_s;
+                    commit_flags_result_t wb0_cf_s, wb1_cf_s, wb2_cf_s;
+                    assign {wb0_d_s, wb0_fp_s, wb0_cf_s} = wb0_dout;
+                    if (WB_LANE1_33BIT) begin : gen_unpack_wb1_33
+                        data_result33_t      wb1_d33;
+                        commit_flags_lane1_t wb1_cf1;
+                        logic [31:0]         wb1_cf1_unp;
+                        assign {wb1_d33, wb1_cf1} = wb1_dout;
+                        assign wb1_cf1_unp = unpack_execution_flags(wb1_cf1.exec_flags);
+                        assign wb1_d_s     = '{data: {31'd0, wb1_d33.data}, count_packet: '0, device: 1'b0};
+                        assign wb1_fp_s    = fp_hi22_t'('0);
+                        assign wb1_cf_s    = '{
+                            flags:       wb1_cf1_unp[23:0],
+                            flag_mask:   wb1_cf1.flag_mask,
+                            local_flags: wb1_cf1.local_flags,
+                            irq_shadow:  1'b0,
+                            suppressed:  wb1_cf1.suppressed
+                        };
+                    end else begin : gen_unpack_wb1_full
+                        assign {wb1_d_s, wb1_fp_s, wb1_cf_s} = wb1_dout;
+                    end
+                    if (WB_LANES == 3) begin : gen_unpack_wb2
+                        commit_flags_lane2_t wb2_cf2;
+                        assign {wb2_d_s, wb2_fp_s, wb2_cf2} = wb2_dout;
+                        assign wb2_cf_s = '{
+                            flags:       {8'd0, wb2_cf2.flags_b15, 8'd0, wb2_cf2.flags_lo7},
+                            flag_mask:   6'd0,
+                            local_flags: wb2_cf2.local_flags,
+                            irq_shadow:  1'b0,
+                            suppressed:  wb2_cf2.suppressed
+                        };
+                    end else begin : gen_unpack_wb2_off
+                        assign wb2_d_s  = '0;
+                        assign wb2_fp_s = '0;
+                        assign wb2_cf_s = '0;
+                    end
+
+                    // 92: select unpacked BRAM bank into commit_entry[p] using registered
+                    // `cm_is_std_q` / `cm_has_result_q` (avoids 5-level `is_zero_exec_uop` after FF).
+                    always_comb begin : unpack_cm_bram
+                        data_result_t         d_s;
+                        fp_hi22_t             fp_s;
+                        commit_flags_result_t cf_s;
+                        retirement_target_t   t_s;
+                        uop_tag_t             m_s;
+                        logic [CM_TGT_W-1:0]  tw;
+                        rob_entry_t           e_s;
+                        tw  = tgt_dout[cm_twriter_q];
+                        m_s = tw[CM_TGT_W-1 -: 16];
+                        t_s = retirement_target_t'(tw[$bits(retirement_target_t)-1:0]);
+                        if (WB_LANES == 3 && cm_rwriter_q == WRITER_BITS'(2)) begin
+                            d_s  = wb2_d_s;
+                            fp_s = wb2_fp_s;
+                            cf_s = wb2_cf_s;
+                        end else if (cm_rwriter_q == WRITER_BITS'(1)) begin
+                            d_s  = wb1_d_s;
+                            fp_s = wb1_fp_s;
+                            cf_s = wb1_cf_s;
+                        end else begin
+                            d_s  = wb0_d_s;
+                            fp_s = wb0_fp_s;
+                            cf_s = wb0_cf_s;
+                        end
+                        e_s          = '0;
+                        e_s.valid    = cm_valid_q;
+                        e_s.done     = cm_done_q;
+                        e_s.tag      = cm_valid_q ? t_s.tag : 16'd0;
+                        e_s.macrotag = cm_valid_q ? m_s : 16'd0;
+                        e_s.u        = cm_meta_u_q;
+                        if (cm_valid_q) begin
+                            e_s.u.dest = t_s.dest;
+                            e_s.u.lane = t_s.lane;
+                            e_s.u.op   = cm_meta_u_q.op;
+                            e_s.u.uip  = t_s.uip;
+                            e_s.u.fp   = t_s.fp;
+                        end
+                        e_s.fault = cm_fault_q;
+                        if (cm_is_std_q) begin
+                            e_s.flags      = {16'd0, cm_stdfp_q[15:0]};
+                            e_s.suppressed = cm_stdfp_q[16];
+                        end else if (cm_has_result_q) begin
+                            e_s.data         = d_s.data;
+                            e_s.fp_hi        = fp_s;
+                            e_s.flags        = {8'd0, cf_s.flags};
+                            e_s.flag_mask    = cf_s.flag_mask;
+                            e_s.local_flags  = cf_s.local_flags;
+                            e_s.count_packet = d_s.count_packet;
+                            e_s.device       = d_s.device;
+                            e_s.irq_shadow   = cf_s.irq_shadow;
+                            e_s.suppressed   = cf_s.suppressed;
+                        end
+                        cm_bram_entry[p] = e_s;
+                    end
+                end else begin : unused_cm_port
+                    assign cm_bram_entry[p] = '0;
+                end
+            end
+            assign commit_entry0 = cm_bram_entry[0];
+            assign commit_entry1 = cm_bram_entry[1];
+            assign commit_entry2 = cm_bram_entry[2];
+        end
+    endgenerate
     // Shared circular-interval prefix mask for `head` (40 constant 6-bit compares = 40 LUT6s),
     // reused by release invalidation and memory/STA older-row observations without 80x rob_sub_wrap.
     logic [NR-1:0] ge_head_vec;

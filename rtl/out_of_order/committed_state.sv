@@ -113,34 +113,36 @@ module committed_state
             logic [1:0] cp_sz_i;
             r37_open_i  = (pl[i].data[15:2] == 14'h0003) && pl[i].data[20];
             data_b20_i  = pl[i].data[20];
-            r37_magic_i = (pl[i].data[31:0] inside {32'h8000_0005, 32'h8004_0004, 32'ha000_0004, 32'hb000_0004});
+            // All four MOV_CONTROL_REG37 open-magic words have bit 31 set (0x8000_0005 /
+            // 0x8004_0004 / 0xa000_0004 / 0xb000_0004), while the close word 0x0000_00ff has bit 31 = 0.
+            r37_magic_i = pl[i].data[31];
             cp_v_i      = pl[i].count_packet.valid;
             cp_sz_i     = pl[i].count_packet.size;
             l_reg37_wr[i]      = lane_en[i] && (pl[i].u.dest == REG_37);
             l_reg37_open[i]    = r37_open_i;
             l_bit_r37_clr20[i] = lane_en[i] && (pl[i].u.kind == U_BIT) &&
                 (pl[i].u.dest == REG_37) && !data_b20_i;
-            l_post_e7[i]       = lane_en[i] && (pl[i].u.kind == U_SYSTEM) &&
-                (pl[i].u.op == SYSTEM_SIGEVENT) && cp_v_i && (cp_sz_i == 2'd1);
+            // U_SYSTEM (SYSTEM_SIGEVENT) is exclusive_retire so it can only occupy lane 0
+            // (`same_macro1`/`same_macro2` require `!exclusive0 && !exclusive1 && !exclusive2`).
+            l_post_e7[i]       = (i == 0) && (pl[0].u.kind == U_SYSTEM) &&
+                (pl[0].u.op == SYSTEM_SIGEVENT) && cp_v_i && (cp_sz_i == 2'd1);
             l_atomic[i]        = lane_en[i] && (pl[i].u.kind == U_STA) &&
-                (pl[i].u.op == MEM_ATOMIC) && pl[i].u.lane.high8;
-            l_clears_r37[i]    = lane_en[i] && (
-                (pl[i].u.kind == U_MOV && pl[i].u.op == MOV_CONTROL_REG37 && r37_magic_i) ||
-                (pl[i].u.kind == U_SYSTEM && pl[i].u.op == SYSTEM_SIGEVENT &&
-                 cp_v_i && !(cp_sz_i inside {2'd1, 2'd2})));
+                (pl[i].u.op == MEM_ATOMIC) && pl[i].u.sys_atomic;
+            // Because U_SYSTEM is exclusive_retire, `same_macro1`/`same_macro2` are false whenever
+            // lane 0/1 carries SIGEVENT; omit unreachable SIGEVENT/count_packet from `l_clears_r37`.
+            l_clears_r37[i]    = lane_en[i] &&
+                (pl[i].u.kind == U_MOV && pl[i].u.op == MOV_CONTROL_REG37 && r37_magic_i);
         end
-        // Mirror protocol_d.reg37_value resets on REG37 open and non-size-1/2 SIGEVENT.
+        // Mirror protocol_d.reg37_value resets on REG37 open (SIGEVENT is exclusive on lane 0).
         open0 = (protocol_q.reg37_value[15:2] == 14'h0003) && protocol_q.reg37_value[20];
         open1 = l_reg37_wr[0] ? l_reg37_open[0] : (l_clears_r37[0] ? 1'b0 : open0);
         open2 = l_reg37_wr[1] ? l_reg37_open[1] : (l_clears_r37[1] ? 1'b0 : open1);
         l_task_hit = l_bit_r37_clr20 & {open2, open1, open0};
         task_commit_hit  = |l_task_hit;
         task_commit_tag  = l_task_hit[2] ? payload2.tag : l_task_hit[1] ? payload1.tag : payload0.tag;
-        post_e7_hit      = |l_post_e7;
-        post_e7_tag      = l_post_e7[2] ? payload2.tag : l_post_e7[1] ? payload1.tag : payload0.tag;
-        post_e7_eip_d    = l_post_e7[2] ? payload2.data[31:0] :
-                           l_post_e7[1] ? payload1.data[31:0] :
-                           l_post_e7[0] ? payload0.data[31:0] : 32'd0;
+        post_e7_hit      = l_post_e7[0];
+        post_e7_tag      = payload0.tag;
+        post_e7_eip_d    = l_post_e7[0] ? payload0.data[31:0] : 32'd0;
         atomic_store_hit = |l_atomic;
         atomic_store_tag = l_atomic[2] ? payload2.tag : l_atomic[1] ? payload1.tag : payload0.tag;
     end
@@ -216,7 +218,7 @@ module committed_state
                     protocol_d.event_frame_stores = protocol_d.event_frame_stores == 2'd3 ?
                         2'd3 : (protocol_d.event_frame_stores + 2'd1);
 `endif
-                end else if (u.kind == U_STA && u.op == MEM_ATOMIC && u.lane.high8) begin
+                end else if (u.kind == U_STA && u.op == MEM_ATOMIC && u.sys_atomic) begin
                     // Handled in fast_checkpoint_hits.
                 end else if (u.kind == U_SYSTEM && u.op == SYSTEM_SIGEVENT && p.count_packet.valid) begin
                     if (p.count_packet.size == 2'd2) begin

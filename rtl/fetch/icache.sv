@@ -21,11 +21,15 @@ module icache
     output logic         req_ready,
     input  logic [31:0]  req_addr,      // Physical address of that same lookup.
     input  logic [31:0]  req_id,
+    input  logic         req_bypass,
+    input  logic         cr0_cd,
     output logic         resp_valid,
     input  logic         resp_ready,
     output logic [31:0]  resp_id,
     output logic [127:0] resp_data,
     output ild_byte_pre_t [15:0] resp_pre,
+    output icache_mark_line_t    resp_marks,
+    input  icache_mark_wb_t      mark_wb,
 
     input  logic         invalidate_all,
     input  logic         invalidate_valid,
@@ -38,6 +42,7 @@ module icache
     output logic         mem_write,
     output logic         mem_line,
     output logic         mem_io,
+    output logic         mem_bypass,
     input  logic         mem_resp_valid,
     input  logic [127:0] mem_resp_data,
     output logic [31:0]  hits,
@@ -122,10 +127,17 @@ module icache
                 if (!req_valid) lookup_pending_q <= 1'b0;
             end else begin
                 if (req_valid && req_ready) begin
-                    lookup_pending_q             <= 1'b0;
-                    recent_valid_q[recent_ptr_q] <= 1'b1;
-                    recent_line_q[recent_ptr_q]  <= req_addr[31:4];
-                    recent_ptr_q                 <= recent_ptr_q + 3'd1;
+                    logic recent_exists;
+                    recent_exists = 1'b0;
+                    for (int k = 0; k < 8; k++)
+                        if (recent_valid_q[k] && recent_line_q[k] == req_addr[31:4])
+                            recent_exists = 1'b1;
+                    lookup_pending_q <= 1'b0;
+                    if (!recent_exists) begin
+                        recent_valid_q[recent_ptr_q] <= 1'b1;
+                        recent_line_q[recent_ptr_q]  <= req_addr[31:4];
+                        recent_ptr_q                 <= recent_ptr_q + 3'd1;
+                    end
                 end
                 if (flush_recent) begin
                     recent_valid_q <= 8'd0;
@@ -195,9 +207,12 @@ module icache
         .req_ready(storage_req_ready),
         .req_addr,
         .req_id,
-`ifndef Z86_L1_ICACHE
+`ifdef Z86_L1_ICACHE
+        .req_bypass,
+        .cr0_cd,
+`else
         .req_write(1'b0),
-        .req_bypass(1'b0),
+        .req_bypass(req_bypass),
         .req_io(1'b0),
         .req_data(32'd0),
         .req_be(4'hf),
@@ -208,6 +223,8 @@ module icache
         .resp_data,
 `ifdef Z86_L1_ICACHE
         .resp_pre,
+        .resp_marks,
+        .mark_wb,
 `endif
         .invalidate_all,
         .invalidate_valid,
@@ -220,7 +237,9 @@ module icache
         .mem_write,
         .mem_line,
         .mem_io,
-`ifndef Z86_L1_ICACHE
+`ifdef Z86_L1_ICACHE
+        .mem_bypass,
+`else
         .mem_posted(1'b0),                  // the I-cache never writes
 `endif
         .mem_resp_valid,
@@ -234,9 +253,13 @@ module icache
 `endif
     );
 `ifndef Z86_L1_ICACHE
-    assign resp_pre = ild_predecode_line(resp_data);
-    assign ev_hit   = 1'b0;
-    assign ev_miss  = 1'b0;
+    logic unused_cr0_cd;
+    assign unused_cr0_cd = cr0_cd;
+    assign mem_bypass = req_bypass;
+    assign resp_pre   = ild_predecode_line(resp_data);
+    assign resp_marks = '0;
+    assign ev_hit     = 1'b0;
+    assign ev_miss    = 1'b0;
 `endif
 `undef Z86_L1_ICACHE
 endmodule

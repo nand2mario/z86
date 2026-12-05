@@ -123,7 +123,8 @@ endmodule
 module microsequencer
     import z86_microcode_image_pkg::*;
 #(
-    parameter string IMAGE_DIR = `Z86_MICROCODE_DIR
+    parameter string IMAGE_DIR = `Z86_MICROCODE_DIR,
+    parameter bit SPEC_MICROBRANCH = 1'b0
 ) (
     input  logic              clk,
     input  logic              reset_n,
@@ -133,6 +134,10 @@ module microsequencer
     input  logic [2:0]        in_route,
     input  logic [15:0]       in_row,
     input  logic [15:0]       in_context,
+    input  logic              in_streaming = 1'b0,
+    input  logic              micro_redirect_valid = 1'b0,
+    input  logic [15:0]       micro_redirect_row = 16'd0,
+    input  logic              spec_microbr_pending = 1'b0,
     output logic              out_valid,
     input  logic              out_ready,
     output logic              out_error,
@@ -144,6 +149,10 @@ module microsequencer
     output logic [15:0]       out_context,
     output logic              out_continue,
     output logic [15:0]       out_target,
+    output logic              out_spec_microbr,
+    output logic              out_spec_pred_taken,
+    output logic              out_enter_eom_hold,
+    output logic              out_eom_hold_release,
 
     // Saved stop owner only: resumption never depends on current-row preview.
     output logic              stop_valid,
@@ -160,7 +169,7 @@ module microsequencer
     input  logic              resume_valid,
     output logic              resume_ready,
     input  logic [15:0]       resume_context,
-    input  logic [31:0]       resume_token,
+    input  logic              resume_token_match,
     input  logic [15:0]       resume_row,
     input  logic              resume_msrom,
     input  logic              loop_ready = 1'b0,
@@ -171,8 +180,8 @@ module microsequencer
     output logic              loop_load_fast
 );
 
-    logic active_q, waiting_q;
-    logic [15:0] context_q;
+    logic active_q, waiting_q, streaming_q, spec_br_seen_q, eom_hold_q, micro_redir_pend_q;
+    logic [15:0] context_q, micro_redir_row_q;
     logic [31:0] token_counter_q;
     logic [2:0] action_q, stop_route_q;
     logic [15:0] target_q, fallthrough_q, row_uip_q;
@@ -209,37 +218,54 @@ module microsequencer
     assign out_continue = !route_mismatch && read_continue;
     assign out_target = out_continue ? row_target : 16'd0;
 
-    // 16: decode local MS loop command directly from registered BRAM predecode
-    // (`cuop_predecode_t.loop_cmd = [2:1]`) so MISJMP/MISDECLP advance on `read_fire`
-    // with zero waiting_q bubble, and WRMSLOOPCTRFBR (`loop_cmd == 1`) launches
-    // asynchronously without stopping MS (US5404473 Fig. 5).
+    // 16: decode local MS loop command and static speculative microbranch hint
+    // (`US5729728` Figs. 2-3: `0x31x` = U_JCC_T predict taken, `0x35x` = U_JCC_N predict not-taken)
+    // directly from registered BRAM row outputs (`out_predecode` / `out_words`).
     logic [1:0] row_term_lane;
     logic       local_loop_take_target;
+    cuop_t      row_term_cuop;
+    logic       row_is_jcc_t, row_is_jcc_n, row_spec_microbr, row_spec_pred_taken;
+    logic       enter_eom_hold, eom_hold_release;
     assign row_term_lane          = out_mask[3] ? 2'd3 : out_mask[2] ? 2'd2 : out_mask[1] ? 2'd1 : 2'd0;
+    assign row_term_cuop          = cuop_t'(out_words[row_term_lane]);
+    assign row_is_jcc_t           = (row_term_cuop.opcode[11:4] == 8'h31);
+    assign row_is_jcc_n           = (row_term_cuop.opcode[11:4] == 8'h35);
+    assign row_spec_microbr       = SPEC_MICROBRANCH && streaming_q && read_valid && !read_error &&
+        (read_route == ROUTE_MSROM) && (read_action == ACTION_BRANCH) &&
+        (row_is_jcc_t || row_is_jcc_n) && !micro_redirect_valid;
+    assign row_spec_pred_taken    = row_is_jcc_t;
     assign row_loop_cmd           = out_predecode[row_term_lane][2:1];
-    assign local_loop_fast        = (row_loop_cmd inside {2'd2, 2'd3}) && loop_ready;
-    assign loop_load_fast         = (row_loop_cmd == 2'd1) && !loop_load_pending;
+    assign local_loop_fast        = (row_loop_cmd inside {2'd2, 2'd3}) && loop_ready && !spec_microbr_pending;
+    assign loop_load_fast         = (row_loop_cmd == 2'd1) && !loop_load_pending && !spec_microbr_pending;
     assign local_loop_take_target = (row_loop_cmd == 2'd2) && loop_exit;
+    assign enter_eom_hold         = SPEC_MICROBRANCH && streaming_q && spec_br_seen_q && spec_microbr_pending;
+    assign eom_hold_release       = eom_hold_q && !spec_microbr_pending && !micro_redirect_valid;
+    assign out_spec_microbr       = row_spec_microbr;
+    assign out_spec_pred_taken    = row_spec_pred_taken;
+    assign out_enter_eom_hold     = enter_eom_hold;
+    assign out_eom_hold_release   = eom_hold_release;
 
-    assign read_fire = read_valid && read_ready && reset_n && !clear;
+    assign read_fire = read_valid && read_ready && reset_n && !clear && !micro_redirect_valid;
     assign row_finishes = read_valid && !read_error && !read_continue && read_action == ACTION_END;
     assign row_advances = read_valid && !read_error &&
         (read_continue || read_action == ACTION_NEXT || read_action == ACTION_GOTO ||
-         (read_action == ACTION_LOOP && (local_loop_fast || loop_load_fast)));
+         (read_action == ACTION_LOOP && (local_loop_fast || loop_load_fast)) ||
+         row_spec_microbr);
     assign read_finishes = read_fire && row_finishes;
     assign read_advances = read_fire && row_advances;
     assign read_stops = read_fire && !read_finishes && !read_advances;
     assign row_stops = read_valid && !row_finishes && !row_advances;
-    assign resume_matches = waiting_q && resume_context == context_q && resume_token == token_q;
+    assign resume_matches = waiting_q && resume_context == context_q && resume_token_match;
 
     // A stale reply is drained even while another flow runs. Only the exact
     // outstanding stop can redirect; matching replies obey table backpressure.
-    assign resume_ready = reset_n && !clear && (!resume_matches || lookup_ready);
+    assign resume_ready = reset_n && !clear && !micro_redirect_valid && (!resume_matches || lookup_ready);
     assign resume_fire = resume_valid && resume_ready && resume_matches;
-    assign in_ready = reset_n && !clear && lookup_ready && (!active_q || read_finishes);
+    assign in_ready = reset_n && !clear && !micro_redirect_valid && !micro_redir_pend_q && !eom_hold_q &&
+        lookup_ready && (!active_q || (read_finishes && !enter_eom_hold));
     assign accept_macro = in_valid && in_ready;
 
-    // Stage 15: choose the next request from predecoded row or saved resume.
+    // Stage 15: choose the next request from predecoded row, saved resume, or JEClear micro-redirect.
     always_comb begin
         lookup_valid = 0;
         lookup_route = 3'd3;
@@ -249,17 +275,23 @@ module microsequencer
         // resume matching, or recovery. Acceptance still uses read_fire /
         // resume_valid && resume_matches. Otherwise a backend clear or
         // retirement propagates through this mux and the entire ROM.
-        if (row_advances) begin
+        if (micro_redir_pend_q) begin
+            lookup_valid = reset_n && !clear && !micro_redirect_valid;
+            lookup_route = ROUTE_MSROM;
+            lookup_row   = micro_redir_row_q;
+        end else if (row_advances) begin
             lookup_valid = read_fire;
             if (read_continue || read_action == ACTION_GOTO ||
-                (read_action == ACTION_LOOP && local_loop_take_target))
+                (read_action == ACTION_LOOP && local_loop_take_target) ||
+                (row_spec_microbr && row_spec_pred_taken))
                 lookup_row = read_target;
         end else if (waiting_q) begin
-            lookup_valid = resume_valid && resume_matches;
+            lookup_valid = resume_valid && resume_matches && !micro_redirect_valid;
             lookup_route = resume_msrom ? 3'd3 : stop_route_q;
             lookup_row = resume_row;
-        end else if (!active_q || row_finishes) begin
-            lookup_valid = in_valid && (!active_q || read_finishes);
+        end else if (!active_q || (row_finishes && !enter_eom_hold)) begin
+            lookup_valid = in_valid && !micro_redirect_valid && !eom_hold_q &&
+                (!active_q || (read_finishes && !enter_eom_hold));
             lookup_route = in_route;
             lookup_row = in_row;
             lookup_context = in_context;
@@ -283,7 +315,7 @@ module microsequencer
     image_lookup #(.IMAGE_DIR(IMAGE_DIR)) image_lookup (
         .clk(clk),
         .reset_n(reset_n),
-        .clear(clear),
+        .clear(clear || micro_redirect_valid),
         .in_valid(lookup_valid),
         .in_ready(lookup_ready),
         .in_route(lookup_route),
@@ -301,11 +333,17 @@ module microsequencer
         .out_fallthrough(read_fallthrough)
     );
 
-    // Stage 15 MS ownership: stage-16 acceptance advances or saves one stop.
+    // Stage 15 MS ownership: stage-16 acceptance advances, holds MAR on speculative EOM,
+    // redirects on JEClear microbranch misprediction, or saves one non-speculative stop.
     always_ff @(posedge clk) begin
         if (!reset_n) begin
             active_q <= 0;
             waiting_q <= 0;
+            streaming_q <= 0;
+            spec_br_seen_q <= 0;
+            eom_hold_q <= 0;
+            micro_redir_pend_q <= 0;
+            micro_redir_row_q <= 0;
             context_q <= 0;
             token_counter_q <= 0;
             token_q <= 0;
@@ -317,12 +355,42 @@ module microsequencer
         end else if (clear) begin
             active_q <= 0;
             waiting_q <= 0;
+            streaming_q <= 0;
+            spec_br_seen_q <= 0;
+            eom_hold_q <= 0;
+            micro_redir_pend_q <= 0;
             row_uip_q <= 0;
             // Do not recycle stop identities on redirect. Reset requires the
             // resolution producer to reset too; token wrap requires its drain.
+        end else if (micro_redirect_valid) begin
+            // US5729728 Fig. 4 JEClear: keep active macro/MAR context, kill wrong-path
+            // lookup/stop/eom_hold, and launch corrected MSROM fetch next cycle.
+            waiting_q <= 0;
+            eom_hold_q <= 0;
+            spec_br_seen_q <= 1;
+            micro_redir_pend_q <= 1;
+            micro_redir_row_q <= micro_redirect_row;
         end else begin
+            if (micro_redir_pend_q && lookup_valid && lookup_ready)
+                micro_redir_pend_q <= 0;
             if (lookup_valid && lookup_ready) row_uip_q <= lookup_row;
-            if (read_finishes) active_q <= 0;
+            if (eom_hold_release) begin
+                eom_hold_q <= 0;
+                active_q <= 0;
+                streaming_q <= 0;
+                spec_br_seen_q <= 0;
+            end
+            if (read_finishes) begin
+                if (enter_eom_hold) begin
+                    eom_hold_q <= 1;
+                end else begin
+                    active_q <= 0;
+                    streaming_q <= 0;
+                    spec_br_seen_q <= 0;
+                end
+            end
+            if (read_fire && row_spec_microbr)
+                spec_br_seen_q <= 1;
             if (read_stops) begin
                 waiting_q <= 1;
                 action_q <= read_error ? ACTION_FAULT : read_action;
@@ -337,6 +405,9 @@ module microsequencer
             if (resume_fire) waiting_q <= 0;
             if (accept_macro) begin
                 active_q <= 1;
+                streaming_q <= in_streaming;
+                spec_br_seen_q <= 0;
+                eom_hold_q <= 0;
                 context_q <= in_context;
             end
 

@@ -18,7 +18,6 @@
 @inst fldcw_mem op=D9/5 modrm=mem [XLAT4, FRAME_DYNAMIC]
     TMP0 := LOAD.DSZ16(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
     MOVETOCREG(CR_FP_CW, TMP0)
-    MOVE.DSZ8(ZERO_VAL)
 
 @inst fnstcw_mem op=D9/7 modrm=mem [XLAT4, FRAME_DYNAMIC]
     TMP0 := MOVEFROMCREG(CR_FP_CW)
@@ -409,8 +408,8 @@
     FSTD.MANT64(ST0, TMP1, FP_POP_SRC1, FP_STACK_POP)
     FSTA.DSZ64(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ, SEG_OVR)
 
-@inst fld_m80 op=DB/5 modrm=mem [ENTRY, MICROCODE] -> ms_fld_m80
-@inst fstp_m80 op=DB/7 modrm=mem [ENTRY, MICROCODE] -> ms_fstp_m80
+@inst fld_m80 op=DB/5 modrm=mem [ENTRY] -> ms_fld_m80
+@inst fstp_m80 op=DB/7 modrm=mem [ENTRY] -> ms_fstp_m80
 @inst fbld_m80 op=DF/4 modrm=mem [XLAT4, MICROCODE]
     TMPB := LEA.DSZ32(@REG_mem, @REG_mem, M_DISP, OA_SCALE_ASZ)
 [MS] -> ms_fbld_tail
@@ -676,7 +675,7 @@ ms_env_store_probe:
 
     ; Branch on Protected Mode (0) vs Real/VM86 (1)
     TMP0 := PSELECT_PM(ZERO, #1)
-    U_JCC_T.NZ(TMP0, ms_env_store_rm)
+    U_JCC_N.NZ(TMP0, ms_env_store_rm)
 
     ; Protected Mode slots 3..6: FIP, (FOP<<16)|FCS, FDP, 0xFFFF0000|FDS
     TMP0 := INTEXTRACT.HI32(FP_IP_STATE, ZERO)
@@ -871,7 +870,7 @@ ms_env_load_cw_sw:
 
     ; Branch on Protected Mode (0) vs Real/VM86 (1)
     TMPD := PSELECT_PM(ZERO, #1)
-    U_JCC_T.NZ(TMPD, ms_env_load_rm)
+    U_JCC_N.NZ(TMPD, ms_env_load_rm)
 
     ; Protected Mode pointers
     FP_IP_STATE := WUCONCAT.DSZ32(TMP3, ZERO)
@@ -1764,10 +1763,38 @@ ms_trig_common:
     TMP3 := MOVEFROMCREG(CR_FP_VALID_PHYS)
     TMP4 := SHR.DSZ32(TMP3, TMP2)
     TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_trig_is_uf)
+    U_JCC_N.Z(TMP4, ms_trig_is_uf)
 
     TMP0 := FMOV(ZERO, ST0)
     TMP1 := FPORDATATYPE(TMP0, TMP0)
+    ; Single fast-path check for any special class (NaN 0x01 | Zero 0x04 | Unnorm 0x08 | Inf 0x10 | Denorm 0x20)
+    TMP4 := AND.DSZ32(TMP1, #0x3D)
+    U_JCC_N.NZ(TMP4, ms_trig_special)
+
+ms_trig_check_range:
+    ; Check |x| >= 2^63 -> set C2=1, leave ST0 untouched
+    TMP4 := FPEXTRACT_EXP17(TMP0, ZERO)
+    TMP5 := SUB.DSZ32(TMP4, CROM(FP_EXP_2POW63))
+    U_JCC_N.AE(TMP5, ms_trig_out_of_range)
+
+    ; For FSINCOS/FPTAN (TMPC >= 2), check ST7 empty before mutating ST0
+    TMP5 := SUB.DSZ32(TMPC, #2)
+    U_JCC_T.B(TMP5, ms_trig_reduce_check)
+    TMP5 := SUB.DSZ32(TMP2, #1)
+    TMP5 := AND.DSZ32(TMP5, #7)
+    TMP6 := SHR.DSZ32(TMP3, TMP5)
+    TMP6 := AND.DSZ32(TMP6, #1)
+    U_JCC_N.NZ(TMP6, ms_trig_is_of)
+
+ms_trig_reduce_check:
+    ; Tiny normal |x| < 2^-33 -> r = x, q = 0 directly (skip range reduction)
+    TMP5 := SUB.DSZ32(TMP4, CROM(FP_EXP_2POWM33))
+    U_JCC_T.AE(TMP5, ms_trig_cody_waite)
+    TMPD := MOVE.DSZ32(ZERO, ZERO)          ; q = 0
+    TMP2 := FMOV(ZERO, TMP0)                ; r = x
+    U_JMP_NT(ms_trig_eval_polys)
+
+ms_trig_special:
     ; Unnormal or Inf -> #IA
     TMP4 := AND.DSZ32(TMP1, #0x18)          ; Inf (0x10) | Unnorm (0x08)
     U_JCC_T.NZ(TMP4, ms_trig_ia)
@@ -1778,8 +1805,6 @@ ms_trig_common:
     TMP4 := AND.DSZ32(TMP1, #0x04)
     U_JCC_T.NZ(TMP4, ms_trig_zero)
     ; Denormal -> #DE; for tiny |x| < 2^-16382: sin(x)~x, cos(x)~1, tan(x)~x
-    TMP4 := AND.DSZ32(TMP1, #0x20)
-    U_JCC_T.Z(TMP4, ms_trig_check_range)
     FSW := OR.DSZ16(FSW, #0x02)             ; DE=1
     TMP5 := MOVEFROMCREG(CR_FP_CW)
     TMP5 := AND.DSZ32(TMP5, #0x02)
@@ -1799,29 +1824,6 @@ ms_trig_denorm_go:
     TMP5 := FREADROM(FPROM(FP_ONE))         ; cos_core ~ 1.0
     U_JMP_NT(ms_trig_reconstruct)
 
-ms_trig_check_range:
-    ; Check |x| >= 2^63 -> set C2=1, leave ST0 untouched
-    TMP4 := FPEXTRACT_EXP17(TMP0, ZERO)
-    TMP5 := SUB.DSZ32(TMP4, CROM(FP_EXP_2POW63))
-    U_JCC_T.AE(TMP5, ms_trig_out_of_range)
-
-    ; For FSINCOS/FPTAN, check ST7 empty before mutating ST0
-    TMP5 := SUB.DSZ32(TMPC, #2)
-    U_JCC_T.B(TMP5, ms_trig_reduce_check)
-    TMP5 := SUB.DSZ32(TMP2, #1)
-    TMP5 := AND.DSZ32(TMP5, #7)
-    TMP6 := SHR.DSZ32(TMP3, TMP5)
-    TMP6 := AND.DSZ32(TMP6, #1)
-    U_JCC_T.NZ(TMP6, ms_trig_is_of)
-
-ms_trig_reduce_check:
-    ; Tiny normal |x| < 2^-33 -> r = x, q = 0 directly (skip range reduction)
-    TMP5 := SUB.DSZ32(TMP4, CROM(FP_EXP_2POWM33))
-    U_JCC_T.AE(TMP5, ms_trig_cody_waite)
-    TMPD := MOVE.DSZ32(ZERO, ZERO)          ; q = 0
-    TMP2 := FMOV(ZERO, TMP0)                ; r = x
-    U_JMP_NT(ms_trig_eval_polys)
-
 ms_trig_cody_waite:
     ; n = round_rne(x * 2/pi) independent of FCW.RC via FADD.RNE64 with copysign(2^63, n_f)
     TMP1 := FREADROM(FPROM(FP_TWO_OVER_PI))
@@ -1829,15 +1831,15 @@ ms_trig_cody_waite:
     TMP2 := FREADROM(FPROM(FP_TWO_POW_63))
     TMP2 := WUMERGE.SIGN(TMP1, TMP2)        ; magic = copysign(2^63, n_f)
     TMP3 := FADD.RNE64(TMP1, TMP2)          ; magic + round_rne(n_f)
-    ; Low 2 bits of |n| sit in TMP3.data[4:3]
+    ; Branchless q = (sign(n_f) ? -(|n|&3) : (|n|&3)) & 3 from TMP3.data[4:3]
     TMPD := SHR.DSZ32(TMP3, #3)
     TMPD := AND.DSZ32(TMPD, #3)             ; q_mag = |n| & 3
     TMP4 := FPEXTRACT_SIGN(TMP1, ZERO)
     TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_trig_q_ok)
-    TMPD := SUB.DSZ32(ZERO, TMPD)
-    TMPD := AND.DSZ32(TMPD, #3)             ; q = (-q_mag) & 3
-ms_trig_q_ok:
+    TMP4 := SUB.DSZ32(ZERO, TMP4)           ; -1 if negative, 0 if positive
+    TMPD := XOR.DSZ32(TMPD, TMP4)
+    TMPD := SUB.DSZ32(TMPD, TMP4)
+    TMPD := AND.DSZ32(TMPD, #3)             ; q in 0..3
     TMP3 := FSUB.RNE64(TMP3, TMP2)          ; nf = exact FP integer n
     ; 3-part Cody-Waite: r = ((x - nf*pi2_hi) - nf*pi2_mid) - nf*pi2_lo
     TMP4 := FREADROM(FPROM(FP_PI2_HI))
@@ -1853,65 +1855,146 @@ ms_trig_q_ok:
 ms_trig_eval_polys:
     ; TMP2 = r, TMPD = quadrant q (0..3), TMPC = op (0=SIN, 1=COS, 2=SINCOS, 3=TAN)
     TMP3 := FMUL.TRUNC67(TMP2, TMP2)        ; r2 = r * r
+    TMP8 := FMUL.TRUNC67(TMP3, TMP3)        ; r4 = r2 * r2
+    ; Fast single-poly path for FSIN (0) and FCOS (1): eff_q = (q + TMPC) & 3
+    ; eff_q[0]=0 -> sin_core only; eff_q[0]=1 -> cos_core only; eff_q[1] -> negate!
+    TMP5 := SUB.DSZ32(TMPC, #2)
+    U_JCC_N.AE(TMP5, ms_trig_eval_both)
+    TMPD := ADD.DSZ32(TMPD, TMPC)
+    TMPD := AND.DSZ32(TMPD, #3)
+    TMP5 := AND.DSZ32(TMPD, #1)
+    U_JCC_N.NZ(TMP5, ms_trig_single_cos)
 
-    ; Evaluate sin_core(r) -> TMP4 (needed unless FSIN with odd q or FCOS with even q)
+    ; Single-poly 2-way Horner sin_core(r) in r4 (4.5-step critical path)
     TMP6 := FREADROM(FPROM(FP_SIN_C19))
-    TMP7 := FREADROM(FPROM(FP_SIN_C17))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FREADROM(FPROM(FP_SIN_C17))
     TMP7 := FREADROM(FPROM(FP_SIN_C15))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMPA := FREADROM(FPROM(FP_SIN_C13))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_SIN_C13))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_SIN_C11))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMPA := FREADROM(FPROM(FP_SIN_C9))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_SIN_C9))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_SIN_C7))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMPA := FREADROM(FPROM(FP_SIN_C5))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_SIN_C5))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_SIN_C3))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP3)        ; r2 * Po
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)        ; Pe
+    TMP7 := FMUL.TRUNC67(TMP2, TMP3)        ; r^3
+    TMP6 := FADD.TRUNC67(TMP6, TMP9)        ; Pe + r2 * Po
+    TMP6 := FMUL.TRUNC67(TMP7, TMP6)
+    TMP4 := FADD.TRUNC67(TMP2, TMP6)        ; sin_core(r)
+    .goto ms_trig_single_finish
+
+ms_trig_single_cos:
+    ; Single-poly 2-way Horner cos_core(r) in r4 (4.5-step critical path)
+    TMP6 := FREADROM(FPROM(FP_COS_C18))
+    TMP9 := FREADROM(FPROM(FP_COS_C16))
+    TMP7 := FREADROM(FPROM(FP_COS_C14))
+    TMPA := FREADROM(FPROM(FP_COS_C12))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
+    TMP7 := FREADROM(FPROM(FP_COS_C10))
+    TMPA := FREADROM(FPROM(FP_COS_C8))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
+    TMP7 := FREADROM(FPROM(FP_COS_C6))
+    TMPA := FREADROM(FPROM(FP_COS_C4))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
+    TMP7 := FREADROM(FPROM(FP_COS_C2))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP3)        ; r2 * Po
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)        ; Pe
+    TMP7 := FREADROM(FPROM(FP_ONE))
+    TMP6 := FADD.TRUNC67(TMP6, TMP9)        ; Pe + r2 * Po
+    TMP6 := FMUL.TRUNC67(TMP3, TMP6)
+    TMP4 := FADD.TRUNC67(TMP7, TMP6)        ; cos_core(r)
+
+ms_trig_single_finish:
+    ; Branchless sign flip from eff_q[1] via FXORS with (+/-0.0)
+    TMP5 := SHR.DSZ32(TMPD, #1)
+    TMP5 := AND.DSZ32(TMP5, #1)
+    TMP8 := FREADROM(FPROM(FP_ZERO))
+    TMP8 := WUINSERT.SIGN(TMP8, TMP5)
+    TMP4 := FXORS(TMP4, TMP8)
+    SINK := WUINSERT.FLAGS(ZERO, ZERO, FP_CLR_C2)
+    [EOM] ST0 := FPNORM.RC64(ZERO, TMP4, FP_PE_C1)
+
+ms_trig_eval_both:
+    ; FSINCOS (2) and FPTAN (3): interleaved 2-way Horner for sin_core (TMP4) and cos_core (TMP5)
+    TMP6 := FREADROM(FPROM(FP_SIN_C19))
+    TMP9 := FREADROM(FPROM(FP_SIN_C17))
+    TMP7 := FREADROM(FPROM(FP_SIN_C15))
+    TMPA := FREADROM(FPROM(FP_SIN_C13))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
+    TMP7 := FREADROM(FPROM(FP_SIN_C11))
+    TMPA := FREADROM(FPROM(FP_SIN_C9))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
+    TMP7 := FREADROM(FPROM(FP_SIN_C7))
+    TMPA := FREADROM(FPROM(FP_SIN_C5))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
+    TMP7 := FREADROM(FPROM(FP_SIN_C3))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP3)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP7 := FMUL.TRUNC67(TMP2, TMP3)        ; r^3
+    TMP6 := FADD.TRUNC67(TMP6, TMP9)
     TMP6 := FMUL.TRUNC67(TMP7, TMP6)
     TMP4 := FADD.TRUNC67(TMP2, TMP6)        ; TMP4 = sin_core(r)
 
-    ; Evaluate cos_core(r) -> TMP5
     TMP6 := FREADROM(FPROM(FP_COS_C18))
-    TMP7 := FREADROM(FPROM(FP_COS_C16))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FREADROM(FPROM(FP_COS_C16))
     TMP7 := FREADROM(FPROM(FP_COS_C14))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMPA := FREADROM(FPROM(FP_COS_C12))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_COS_C12))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_COS_C10))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMPA := FREADROM(FPROM(FP_COS_C8))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_COS_C8))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_COS_C6))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMPA := FREADROM(FPROM(FP_COS_C4))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_COS_C4))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_COS_C2))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP3)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP6 := FMUL.TRUNC67(TMP3, TMP6)
     TMP7 := FREADROM(FPROM(FP_ONE))
+    TMP6 := FADD.TRUNC67(TMP6, TMP9)
+    TMP6 := FMUL.TRUNC67(TMP3, TMP6)
     TMP5 := FADD.TRUNC67(TMP7, TMP6)        ; TMP5 = cos_core(r)
 
 ms_trig_reconstruct:
@@ -1945,11 +2028,11 @@ ms_trig_q2:
 ms_trig_quad_ready:
     ; Now TMP4 = sin(x), TMP5 = cos(x)
     SINK := WUINSERT.FLAGS(ZERO, ZERO, FP_CLR_C2) ; clear C2=0
-    U_JCC_T.Z(TMPC, ms_trig_ret_sin)
+    U_JCC_N.Z(TMPC, ms_trig_ret_sin)
     TMP6 := SUB.DSZ32(TMPC, #1)
-    U_JCC_T.Z(TMP6, ms_trig_ret_cos)
+    U_JCC_N.Z(TMP6, ms_trig_ret_cos)
     TMP6 := SUB.DSZ32(TMPC, #2)
-    U_JCC_T.Z(TMP6, ms_trig_ret_sincos)
+    U_JCC_N.Z(TMP6, ms_trig_ret_sincos)
     ; FPTAN: tan(x) = sin(x) / cos(x), push +1.0
     TMP4 := FDIV.TRUNC67(TMP4, TMP5)
     ST0 := FPNORM.RC64(ZERO, TMP4, FP_PE_C1)
@@ -2041,10 +2124,40 @@ ms_f2xm1_tail:
     TMP3 := MOVEFROMCREG(CR_FP_VALID_PHYS)
     TMP4 := SHR.DSZ32(TMP3, TMP2)
     TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_f2xm1_is)
+    U_JCC_N.Z(TMP4, ms_f2xm1_is)
 
     TMP0 := FMOV(ZERO, ST0)
     TMP1 := FPORDATATYPE(TMP0, TMP0)
+    ; Single fast-path check for any special class (NaN/Zero/Unnorm/Inf/Denorm)
+    TMP4 := AND.DSZ32(TMP1, #0x3D)
+    U_JCC_N.NZ(TMP4, ms_f2xm1_special)
+
+ms_f2xm1_normal:
+    ; Fast-path |x| <= 0.5 directly (skips +/-1.0 endpoint checks for interior inputs!)
+    TMP2 := FXORS(TMP0, TMP0)               ; |x|
+    TMP3 := FREADROM(FPROM(FP_HALF))
+    TMP4 := FCOMPARE.X87(TMP2, TMP3)
+    TMP4 := FPEXTRACT_FLAGS(TMP4, ZERO)
+    TMP5 := AND.DSZ32(TMP4, #9)             ; C0 (<) | C3 (==)
+    U_JCC_T.NZ(TMP5, ms_f2xm1_direct)
+    ; |x| > 0.5: check exact endpoints x == +1.0 -> +1.0, x == -1.0 -> -0.5
+    TMP4 := FREADROM(FPROM(FP_ONE))
+    TMP5 := FCOMPARE.X87(TMP2, TMP4)
+    TMP5 := FPEXTRACT_FLAGS(TMP5, ZERO)
+    TMP5 := AND.DSZ32(TMP5, #8)             ; |x| == 1.0?
+    U_JCC_T.NZ(TMP5, ms_f2xm1_unit)
+    TMPC := MOVE.DSZ32(ZERO, #1)            ; doubled = 1
+    TMP2 := FMUL.TRUNC67(TMP0, TMP3)        ; u = x * 0.5
+    U_JMP_NT(ms_f2xm1_horner)
+
+ms_f2xm1_unit:
+    TMP4 := FPEXTRACT_SIGN(TMP0, ZERO)
+    TMP4 := AND.DSZ32(TMP4, #1)
+    U_JCC_T.Z(TMP4, ms_f2xm1_exit)          ; +1.0 -> +1.0
+    TMP2 := FREADROM(FPROM(FP_NEG_HALF))    ; -1.0 -> -0.5
+    [EOM] ST0 := FMOV(ZERO, TMP2)
+
+ms_f2xm1_special:
     TMP4 := AND.DSZ32(TMP1, #0x08)          ; Unnorm -> #IA
     U_JCC_T.NZ(TMP4, ms_f2xm1_ia)
     TMP4 := AND.DSZ32(TMP1, #0x01)          ; NaN
@@ -2053,8 +2166,7 @@ ms_f2xm1_tail:
     U_JCC_T.NZ(TMP4, ms_f2xm1_exit)
     TMP4 := AND.DSZ32(TMP1, #0x10)          ; +/-Inf
     U_JCC_T.NZ(TMP4, ms_f2xm1_inf)
-    TMP4 := AND.DSZ32(TMP1, #0x20)          ; Denormal
-    U_JCC_T.Z(TMP4, ms_f2xm1_normal)
+    ; Denormal
     FSW := OR.DSZ16(FSW, #0x02)             ; DE=1
     TMP5 := MOVEFROMCREG(CR_FP_CW)
     TMP5 := AND.DSZ32(TMP5, #0x02)
@@ -2062,91 +2174,67 @@ ms_f2xm1_tail:
     TMP2 := FREADROM(FPROM(FP_LN2_67))
     [EOM] ST0 := FMUL.RC64(TMP0, TMP2, FP_PE_C1)
 
-ms_f2xm1_normal:
-    ; Fast-path exact endpoints x == +1.0 -> +1.0, x == -1.0 -> -0.5
-    TMP2 := FREADROM(FPROM(FP_ONE))
-    TMP3 := FCOMPARE.X87(TMP0, TMP2)
-    TMP3 := FPEXTRACT_FLAGS(TMP3, ZERO)
-    TMP4 := AND.DSZ32(TMP3, #8)             ; C3 == 1 -> equal to +1.0
-    U_JCC_T.NZ(TMP4, ms_f2xm1_exit)
-    TMP2 := FREADROM(FPROM(FP_NEG_ONE))
-    TMP3 := FCOMPARE.X87(TMP0, TMP2)
-    TMP3 := FPEXTRACT_FLAGS(TMP3, ZERO)
-    TMP4 := AND.DSZ32(TMP3, #8)             ; C3 == 1 -> equal to -1.0
-    U_JCC_T.Z(TMP4, ms_f2xm1_poly_prep)
-    TMP2 := FREADROM(FPROM(FP_NEG_HALF))
-    [EOM] ST0 := FMOV(ZERO, TMP2)
-
-ms_f2xm1_poly_prep:
-    ; If |x| <= 0.5 evaluate directly; else halve u = x/2 and finish with (2 + y) * y
-    TMP2 := FXORS(TMP0, TMP0)               ; |x|
-    TMP3 := FREADROM(FPROM(FP_HALF))
-    TMP4 := FCOMPARE.X87(TMP2, TMP3)
-    TMP4 := FPEXTRACT_FLAGS(TMP4, ZERO)
-    TMP5 := AND.DSZ32(TMP4, #9)             ; C0 (<) | C3 (==)
-    U_JCC_T.NZ(TMP5, ms_f2xm1_direct)
-    TMPC := MOVE.DSZ32(ZERO, #1)            ; doubled = 1
-    TMP2 := FMUL.TRUNC67(TMP0, TMP3)        ; u = x * 0.5
-    U_JMP_NT(ms_f2xm1_horner)
-
 ms_f2xm1_direct:
     TMPC := MOVE.DSZ32(ZERO, ZERO)          ; doubled = 0
     TMP2 := FMOV(ZERO, TMP0)                ; u = x
 
 ms_f2xm1_horner:
-    ; Degree-18 Chebyshev polynomial for 2^u - 1 on [-0.5, 0.5]
-    TMP4 := FREADROM(FPROM(FP_EXP2M1_C18))
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C17))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C16))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    ; Interleaved 2-way Horner in u2 for degree-18 Chebyshev 2^u - 1 on [-0.5, 0.5]
+    ; Pe(u2) = C17..C1 (odd C indices), Po(u2) = C18..C2 (even C indices)
+    ; y = u * (Pe(u2) + u * Po(u2))
+    TMP3 := FMUL.TRUNC67(TMP2, TMP2)        ; u2
+    TMP4 := FREADROM(FPROM(FP_EXP2M1_C17))
+    TMP6 := FREADROM(FPROM(FP_EXP2M1_C18))
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C15))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C16))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C14))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C13))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C14))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C12))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C11))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C12))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C10))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C9))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C10))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C8))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C7))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C8))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C6))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C5))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C6))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C4))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C3))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C4))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
     TMP4 := FADD.TRUNC67(TMP4, TMP5)
-    TMP5 := FREADROM(FPROM(FP_EXP2M1_C2))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)
     TMP5 := FREADROM(FPROM(FP_EXP2M1_C1))
-    TMP4 := FMUL.TRUNC67(TMP4, TMP2)
-    TMP4 := FADD.TRUNC67(TMP4, TMP5)
+    TMP7 := FREADROM(FPROM(FP_EXP2M1_C2))
+    TMP4 := FMUL.TRUNC67(TMP4, TMP3)
+    TMP6 := FMUL.TRUNC67(TMP6, TMP3)
+    TMP4 := FADD.TRUNC67(TMP4, TMP5)        ; Pe
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)        ; Po
+    TMP6 := FMUL.TRUNC67(TMP6, TMP2)        ; u * Po
+    TMP4 := FADD.TRUNC67(TMP4, TMP6)        ; Pe + u * Po
     TMP4 := FMUL.TRUNC67(TMP4, TMP2)        ; y = 2^u - 1
 
     U_JCC_T.Z(TMPC, ms_f2xm1_pack)
@@ -2194,23 +2282,39 @@ ms_fyl2xp1_tail:
     TMPC := MOVE.DSZ32(ZERO, #1)            ; 1 = FYL2XP1
 
 ms_fyl2_common:
-    ; Check ST0 and ST1 occupancy
+    ; Check both ST0 and ST1 occupancy in 1 U_JCC_N
     TMP2 := FMERGE(FCC, FSW)
     TMP2 := SHR.DSZ32(TMP2, #11)
     TMP2 := AND.DSZ32(TMP2, #7)
     TMP3 := MOVEFROMCREG(CR_FP_VALID_PHYS)
     TMP4 := SHR.DSZ32(TMP3, TMP2)
-    TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_fyl2_is)
     TMP5 := ADD.DSZ32(TMP2, #1)
     TMP5 := AND.DSZ32(TMP5, #7)
-    TMP4 := SHR.DSZ32(TMP3, TMP5)
+    TMP6 := SHR.DSZ32(TMP3, TMP5)
+    TMP4 := AND.DSZ32(TMP4, TMP6)
     TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_fyl2_is)
+    U_JCC_N.Z(TMP4, ms_fyl2_is)
 
     TMP2 := FPORDATATYPE(TMP0, TMP0)        ; class(x)
     TMP3 := FPORDATATYPE(TMP1, TMP1)        ; class(y)
     TMP4 := OR.DSZ32(TMP2, TMP3)
+    ; Single fast-path check for any special class (NaN/Zero/Unnorm/Inf/Denorm)
+    TMP5 := AND.DSZ32(TMP4, #0x3D)
+    U_JCC_N.NZ(TMP5, ms_fyl2_special)
+
+    U_JCC_N.NZ(TMPC, ms_fyl2xp1_fast)
+    ; FYL2X finite normal x: only check x < 0 -> #IA
+    TMP5 := FPEXTRACT_SIGN(TMP0, ZERO)
+    TMP5 := AND.DSZ32(TMP5, #1)
+    U_JCC_N.NZ(TMP5, ms_fyl2_ia)
+    .goto ms_fyl2x_check_y
+
+ms_fyl2xp1_fast:
+    TMP2 := FMOV(ZERO, TMP0)                ; u = x
+    TMP3 := FREADROM(FPROM(FP_ZERO))        ; e = 0.0
+    .goto ms_fyl2_eval_log2
+
+ms_fyl2_special:
     ; Unnorm or NaN -> FADD.RC64 NaN/IA rules + pop
     TMP5 := AND.DSZ32(TMP4, #0x09)
     U_JCC_T.NZ(TMP5, ms_fyl2_nan_ia)
@@ -2281,53 +2385,55 @@ ms_fyl2xp1_go:
     TMP3 := FREADROM(FPROM(FP_ZERO))        ; e = 0.0
 
 ms_fyl2_eval_log2:
-    ; Shared log2(1 + u) via z = u / (2 + u), z2 = z*z, odd series C27..C1
+    ; Shared log2(1 + u) via z = u / (2 + u), interleaved 2-way Horner in z4 (C27..C1)
     ; Inputs: TMP2 = u, TMP3 = float(e), TMP1 = y
     TMP4 := FREADROM(FPROM(FP_TWO))
     TMP4 := FADD.TRUNC67(TMP4, TMP2)        ; 2 + u
     TMP4 := FDIV.TRUNC67(TMP2, TMP4)        ; z = u / (2 + u)
     TMP5 := FMUL.TRUNC67(TMP4, TMP4)        ; z2 = z * z
+    TMP8 := FMUL.TRUNC67(TMP5, TMP5)        ; z4 = z2 * z2
 
-    TMP6 := FREADROM(FPROM(FP_LOG2Z_C27))
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C25))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C23))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    ; Pe(z4) = C25, C21, C17, C13, C9, C5, C1 (TMP6); Po(z4) = C27, C23, C19, C15, C11, C7, C3 (TMP9)
+    TMP6 := FREADROM(FPROM(FP_LOG2Z_C25))
+    TMP9 := FREADROM(FPROM(FP_LOG2Z_C27))
     TMP7 := FREADROM(FPROM(FP_LOG2Z_C21))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
+    TMPA := FREADROM(FPROM(FP_LOG2Z_C23))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C19))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_LOG2Z_C17))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
+    TMPA := FREADROM(FPROM(FP_LOG2Z_C19))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C15))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_LOG2Z_C13))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
+    TMPA := FREADROM(FPROM(FP_LOG2Z_C15))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C11))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_LOG2Z_C9))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
+    TMPA := FREADROM(FPROM(FP_LOG2Z_C11))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C7))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_LOG2Z_C5))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
+    TMPA := FREADROM(FPROM(FP_LOG2Z_C7))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
     TMP6 := FADD.TRUNC67(TMP6, TMP7)
-    TMP7 := FREADROM(FPROM(FP_LOG2Z_C3))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)
     TMP7 := FREADROM(FPROM(FP_LOG2Z_C1))
-    TMP6 := FMUL.TRUNC67(TMP6, TMP5)
-    TMP6 := FADD.TRUNC67(TMP6, TMP7)
+    TMPA := FREADROM(FPROM(FP_LOG2Z_C3))
+    TMP6 := FMUL.TRUNC67(TMP6, TMP8)
+    TMP9 := FMUL.TRUNC67(TMP9, TMP8)
+    TMP6 := FADD.TRUNC67(TMP6, TMP7)        ; Pe
+    TMP9 := FADD.TRUNC67(TMP9, TMPA)        ; Po
+    TMP9 := FMUL.TRUNC67(TMP9, TMP5)        ; z2 * Po
+    TMP6 := FADD.TRUNC67(TMP6, TMP9)        ; Pe + z2 * Po
     TMP6 := FMUL.TRUNC67(TMP4, TMP6)        ; log2(1 + u)
     TMP6 := FADD.TRUNC67(TMP3, TMP6)        ; e + log2(1 + u)
 
@@ -2388,19 +2494,18 @@ ms_fyl2_exit:
 ; Entered with TMP0 = ST0 (x), TMP1 = ST1 (y)
 ; =============================================================================
 ms_fpatan_tail:
-    ; Check ST0 and ST1 occupancy
+    ; Check both ST0 and ST1 occupancy in 1 U_JCC_N
     TMP2 := FMERGE(FCC, FSW)
     TMP2 := SHR.DSZ32(TMP2, #11)
     TMP2 := AND.DSZ32(TMP2, #7)
     TMP3 := MOVEFROMCREG(CR_FP_VALID_PHYS)
     TMP4 := SHR.DSZ32(TMP3, TMP2)
-    TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_fpatan_is)
     TMP5 := ADD.DSZ32(TMP2, #1)
     TMP5 := AND.DSZ32(TMP5, #7)
-    TMP4 := SHR.DSZ32(TMP3, TMP5)
+    TMP6 := SHR.DSZ32(TMP3, TMP5)
+    TMP4 := AND.DSZ32(TMP4, TMP6)
     TMP4 := AND.DSZ32(TMP4, #1)
-    U_JCC_T.Z(TMP4, ms_fpatan_is)
+    U_JCC_N.Z(TMP4, ms_fpatan_is)
 
     TMP8 := FPEXTRACT_SIGN(TMP0, ZERO)      ; sx
     TMP8 := AND.DSZ32(TMP8, #1)
@@ -2408,6 +2513,12 @@ ms_fpatan_tail:
     TMP2 := FPORDATATYPE(TMP0, TMP0)        ; class(x)
     TMP3 := FPORDATATYPE(TMP1, TMP1)        ; class(y)
     TMP4 := OR.DSZ32(TMP2, TMP3)
+    ; Single fast-path check for any special class (NaN/Zero/Unnorm/Inf/Denorm)
+    TMP5 := AND.DSZ32(TMP4, #0x3D)
+    U_JCC_N.NZ(TMP5, ms_fpatan_special)
+    .goto ms_fpatan_finite
+
+ms_fpatan_special:
     ; Unnorm or NaN -> FADD.RC64 NaN/IA rules + pop
     TMP5 := AND.DSZ32(TMP4, #0x09)
     U_JCC_T.NZ(TMP5, ms_fpatan_nan_ia)
@@ -2428,8 +2539,6 @@ ms_fpatan_tail:
     U_JCC_T.NZ(TMP5, ms_fpatan_ret_0_or_pi)
 
     ; Denormal check on finite nonzero x or y
-    TMP5 := AND.DSZ32(TMP4, #0x20)
-    U_JCC_T.Z(TMP5, ms_fpatan_finite)
     FSW := OR.DSZ16(FSW, #0x02)             ; DE=1
     TMP6 := MOVEFROMCREG(CR_FP_CW)
     TMP6 := AND.DSZ32(TMP6, #0x02)
@@ -2479,53 +2588,55 @@ ms_fpatan_reg1:
     TMPC := MOVE.DSZ32(ZERO, ZERO)          ; neg = 0
 
 ms_fpatan_horner:
-    ; Degree-29 odd Chebyshev polynomial: atan(z) = z + z^3 * P(z^2), C29..C3
+    ; Interleaved 2-way Horner in z4 for degree-29 odd Chebyshev atan(z) = z + z^3 * P(z^2)
+    ; Pe(z4) = C27..C3 (TMP5); Po(z4) = C29..C5 (TMP7); preserves TMP2, TMP3, TMP8, TMP9, TMPC
     TMP4 := FMUL.TRUNC67(TMP2, TMP2)        ; z2
-    TMP5 := FREADROM(FPROM(FP_ATAN_C29))
-    TMP6 := FREADROM(FPROM(FP_ATAN_C27))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
-    TMP6 := FREADROM(FPROM(FP_ATAN_C25))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMPA := FMUL.TRUNC67(TMP4, TMP4)        ; z4
+    TMP5 := FREADROM(FPROM(FP_ATAN_C27))
+    TMP7 := FREADROM(FPROM(FP_ATAN_C29))
     TMP6 := FREADROM(FPROM(FP_ATAN_C23))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
+    TMPB := FREADROM(FPROM(FP_ATAN_C25))
+    TMP5 := FMUL.TRUNC67(TMP5, TMPA)
+    TMP7 := FMUL.TRUNC67(TMP7, TMPA)
     TMP5 := FADD.TRUNC67(TMP5, TMP6)
-    TMP6 := FREADROM(FPROM(FP_ATAN_C21))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMP7 := FADD.TRUNC67(TMP7, TMPB)
     TMP6 := FREADROM(FPROM(FP_ATAN_C19))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
+    TMPB := FREADROM(FPROM(FP_ATAN_C21))
+    TMP5 := FMUL.TRUNC67(TMP5, TMPA)
+    TMP7 := FMUL.TRUNC67(TMP7, TMPA)
     TMP5 := FADD.TRUNC67(TMP5, TMP6)
-    TMP6 := FREADROM(FPROM(FP_ATAN_C17))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMP7 := FADD.TRUNC67(TMP7, TMPB)
     TMP6 := FREADROM(FPROM(FP_ATAN_C15))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
+    TMPB := FREADROM(FPROM(FP_ATAN_C17))
+    TMP5 := FMUL.TRUNC67(TMP5, TMPA)
+    TMP7 := FMUL.TRUNC67(TMP7, TMPA)
     TMP5 := FADD.TRUNC67(TMP5, TMP6)
-    TMP6 := FREADROM(FPROM(FP_ATAN_C13))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMP7 := FADD.TRUNC67(TMP7, TMPB)
     TMP6 := FREADROM(FPROM(FP_ATAN_C11))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
+    TMPB := FREADROM(FPROM(FP_ATAN_C13))
+    TMP5 := FMUL.TRUNC67(TMP5, TMPA)
+    TMP7 := FMUL.TRUNC67(TMP7, TMPA)
     TMP5 := FADD.TRUNC67(TMP5, TMP6)
-    TMP6 := FREADROM(FPROM(FP_ATAN_C9))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMP7 := FADD.TRUNC67(TMP7, TMPB)
     TMP6 := FREADROM(FPROM(FP_ATAN_C7))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
+    TMPB := FREADROM(FPROM(FP_ATAN_C9))
+    TMP5 := FMUL.TRUNC67(TMP5, TMPA)
+    TMP7 := FMUL.TRUNC67(TMP7, TMPA)
     TMP5 := FADD.TRUNC67(TMP5, TMP6)
-    TMP6 := FREADROM(FPROM(FP_ATAN_C5))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMP7 := FADD.TRUNC67(TMP7, TMPB)
     TMP6 := FREADROM(FPROM(FP_ATAN_C3))
-    TMP5 := FMUL.TRUNC67(TMP5, TMP4)
-    TMP5 := FADD.TRUNC67(TMP5, TMP6)
+    TMPB := FREADROM(FPROM(FP_ATAN_C5))
+    TMP5 := FMUL.TRUNC67(TMP5, TMPA)
+    TMP7 := FMUL.TRUNC67(TMP7, TMPA)
+    TMP5 := FADD.TRUNC67(TMP5, TMP6)        ; Pe
+    TMP7 := FADD.TRUNC67(TMP7, TMPB)        ; Po
+    TMP7 := FMUL.TRUNC67(TMP7, TMP4)        ; z2 * Po
     TMP6 := FMUL.TRUNC67(TMP2, TMP4)        ; z^3
+    TMP5 := FADD.TRUNC67(TMP5, TMP7)        ; Pe + z2 * Po
     TMP5 := FMUL.TRUNC67(TMP6, TMP5)
     TMP5 := FADD.TRUNC67(TMP2, TMP5)        ; poly = atan(z)
 
-    U_JCC_T.NZ(TMPC, ms_fpatan_sub_base)
+    U_JCC_N.NZ(TMPC, ms_fpatan_sub_base)
     TMP5 := FADD.TRUNC67(TMP3, TMP5)        ; a = base + poly
     U_JMP_NT(ms_fpatan_quad)
 ms_fpatan_sub_base:

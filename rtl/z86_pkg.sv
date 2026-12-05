@@ -34,6 +34,22 @@ package z86_pkg;
     // and mid-size FPGAs). Default (no define or -DZ86_PROFILE_FULL) is the
     // 3-wide P6 core targeting ZCU104 and larger FPGAs.
     // =========================================================================
+`ifdef Z86_PROFILE_KV260
+    initial $error("Retired macro Z86_PROFILE_KV260: use Z86_PROFILE_LITE instead");
+`endif
+`ifdef Z86_PROFILE_MINI
+    initial $error("Retired macro Z86_PROFILE_MINI: use Z86_PROFILE_LITE instead");
+`endif
+`ifdef SYNTHESIS
+`define Z86_HW_PATH 1
+`elsif Z86_SYNTH_EQUIV
+`define Z86_HW_PATH 1
+`endif
+`ifdef Z86_HW_PATH
+    localparam bit Z86_HW_PATH_EN = 1'b1;
+`else
+    localparam bit Z86_HW_PATH_EN = 1'b0;
+`endif
 `ifdef Z86_PROFILE_LITE
     // Tuned LITE profile (1-decode/2-issue OOO for <= 80% XCK26 LUTs & high Fmax):
     // 1-wide decode/rename/retire with 2K BTB + 8K Gshare, full IA-32 + 80-bit x87
@@ -63,6 +79,8 @@ package z86_pkg;
     localparam bit L2_INSTALL_BRAM     = 1'b1;
     localparam bit SERIAL_CTX_BRAM     = 1'b1;
     localparam bit L1D_VIPT_FAST_HIT_EN = 1'b0;
+    localparam bit L1I_MARK_CACHE_EN   = 1'b0;
+    localparam bit ROB_COMMIT_BRAM     = 1'b0;
     localparam int TLB_WAYS            = 2;
     localparam int TLB_4M_SLOTS        = 4;
     localparam int DCU_FBS             = 2;
@@ -97,10 +115,14 @@ package z86_pkg;
     localparam bit RS_STD_EU_BYPASS    = 1'b1;
     localparam bit RS_AGU_LD_BYPASS    = 1'b1;
     localparam bit STORE_SINGLE_ROTATOR = 1'b0;
-    localparam bit L1D_TAG_BRAM        = 1'b0;
+    localparam bit L1D_TAG_BRAM        = 1'b1;
     localparam bit L2_INSTALL_BRAM     = 1'b1;
     localparam bit SERIAL_CTX_BRAM     = 1'b1;
     localparam bit L1D_VIPT_FAST_HIT_EN = 1'b1;
+    localparam bit L1I_MARK_CACHE_EN   = 1'b1;
+    // Keep ROB_COMMIT_BRAM=0 on FULL: +24 RAMB36E2s in result_buffer only saved ~400 net
+    // LUTs (offset by retirement_data muxes) while triggering Level-6 BRAM-column congestion.
+    localparam bit ROB_COMMIT_BRAM     = 1'b0;
     localparam int TLB_WAYS            = 4;
     localparam int TLB_4M_SLOTS        = 8;
     localparam int DCU_FBS             = 4;
@@ -373,6 +395,7 @@ package z86_pkg;
         logic       idq_full;
         logic       branch_decoded;
         logic       bac_clear;
+        logic       btb_miss;
         // Rename / Alloc / Execution / MOB hazards.
         logic       alstall_rob;
         logic       alstall_rs;
@@ -510,6 +533,11 @@ package z86_pkg;
         CREG_FP_OPCODE_1CA = 9'h1ca, CREG_FP_DP_CMD_1CB = 9'h1cb, CREG_1CD = 9'h1cd;
     localparam logic [8:0] CREG_1CE = 9'h1ce, CREG_1CF = 9'h1cf, CREG_1D2 = 9'h1d2;
     localparam logic [8:0] CREG_FP_CONTROL_WORD = 9'h1d8, CREG_DEBUGCTL = 9'h1d9, CREG_ICECTL = 9'h1df, CREG_BKUPTMPDR6 = 9'h1e0;
+    // SIGEVENT special immediate codes shared with microcode/tools/isa.py.
+    localparam logic [8:0] SIGEVENT_TASK_EIP_92    = 9'h05c,
+                           SIGEVENT_SYNC_98        = 9'h062,
+                           SIGEVENT_ITLB_FLUSH_204 = 9'h0cc,
+                           SIGEVENT_COMPLETE_231   = 9'h0e7;
     // ADD's DF-dependent immediate alias; DF is sampled from committed EFLAGS.
     localparam logic [4:0] ALU_ADD_DF = 8, ALU_SUB_NZ = 9;
     // P6 Opcode[4:0], shared with the encoded BT/BTS/BTR/BTC/BSF/BSR words.
@@ -865,7 +893,7 @@ package z86_pkg;
         extraction_t lane;
         flag_mask_t mask;
         logic [4:0] op;
-        logic eom, flow_fl3;
+        logic eom, flow_fl3, sys_atomic;
         logic [15:0] uip;
         fp_retire_t fp;
     } retire_t;
@@ -992,7 +1020,7 @@ package z86_pkg;
             (u.kind == U_ALU && !(u.op inside {ALU_SUB_NZ, ALU_AAA, ALU_AAS, ALU_DAA, ALU_DAS})) ||
             (u.kind == U_MOV && !(u.op inside {MOV_CONTROL_REG37, MOV_EVENT_RETURN_IP,
                                                MOV_FLAG_EXTRACT, MOV_FLAG_EXTRACT_PREWRITE})) ||
-            (u.kind inside {U_SHIFT, U_SEXT, U_SET, U_FLAG_MERGE}) ||
+            (u.kind inside {U_SHIFT, U_DOUBLE_SHIFT, U_SEXT, U_SET, U_FLAG_MERGE}) ||
             (u.kind == U_SELECT && !u.op[4]) ||
             (u.kind == U_EA && (u.op inside {EA_OFFSET, EA_STRIDE})) ||
             (u.kind == U_FP && (u.op inside {FP_OP_MOV, FP_OP_MERGE, FP_OP_XORS,
@@ -1055,7 +1083,9 @@ package z86_pkg;
         e.flags_read = u.flags_read;
         e.flags_local = u.flags_local;
         e.required_flags = u.required_flags;
-        e.high8 = u.high8;
+        e.high8 = (u.kind == U_SYSTEM && u.op == SYSTEM_WRITE_CREG &&
+                   u.b.imm && u.b.selector == LITERAL_PAYLOAD &&
+                   (u.immediate[8:0] inside {CREG_CPL, CREG_1CF})) ? 1'b1 : u.high8;
         e.counted = u.address_counted;
         e.alloc_line = u.alloc_line;
         e.cache_maint = u.cache_maint;
@@ -1086,7 +1116,7 @@ package z86_pkg;
         // commits its Store Buffer entry on STA retirement; user STA.LOCK waits for [EOM].
         if (u.kind == U_STA && u.op == MEM_ATOMIC &&
             (decode_uop_lseg(u.seg) inside {LSEG_GDTR, LSEG_LDTR, LSEG_3}))
-            r.lane.high8 = 1'b1;
+            r.sys_atomic = 1'b1;
         r.mask = u.mask;
         r.op = u.op;
         r.flow_fl3 = u.flow_fl3;
@@ -1366,6 +1396,184 @@ package z86_pkg;
         logic [31:0] id;
         logic [63:0] data;
     } dcu_resp_t;
+
+    // Stage-41/42 core <-> DCU sideband: VIPT probe, speculative wakeup,
+    // parallel senior-store fast write port, and held-request bank hazard state.
+    typedef struct packed {
+        logic        vipt_probe_valid;
+        logic [6:0]  vipt_probe_set;
+        logic        vipt_probe_bank;
+        logic [3:0]  req_lb_idx;
+        logic        vipt_wake_hint;
+        logic [31:0] vipt_wake_addr;
+        logic [31:0] vipt_wake_id;
+        logic        st_req_valid;
+        logic [31:0] st_req_addr;
+        logic [63:0] st_req_data;
+        logic [7:0]  st_req_be;
+        logic        st_req_wide;
+        logic        st_req_rev_dword;
+        logic        held_valid;
+        logic        held_write;
+        logic [31:0] held_addr;
+    } dcu_sideband_req_t;
+
+    typedef struct packed {
+        logic            st_req_ready;
+        logic            hit_wake_valid;
+        logic            hit_wake_vipt;
+        logic [31:0]     hit_wake_id;
+        logic [3:0]      hit_wake_idx;
+        logic            vipt_fast_hit;
+        logic [31:0]     vipt_fast_data32;
+        logic [3:0]      resp_slot_fast;
+        logic [3:0][3:0] resp_slot_rep;
+    } dcu_sideband_resp_t;
+
+    // Stage-21 RAT/ALLOC -> ROB allocation and macro-context bundle.
+    typedef struct packed {
+        logic                               restart;
+        uop_tag_t                           next_tag;
+        logic [RENAME_LANES-1:0]            insert_valid;
+        uop_tag_t [RENAME_LANES-1:0]        emitting_tag;
+        uop_tag_t [RENAME_LANES-1:0]        macro_tag;
+        retire_t  [RENAME_LANES-1:0]        metadata;
+        logic [RENAME_LANES-1:0]            decode_accept;
+        logic [RENAME_LANES-1:0][5:0]       macro_slot;
+        macro_descriptor_t [RENAME_LANES-1:0] macro_reservation;
+        logic [RENAME_LANES-1:0][31:0]      macro_prediction;
+        logic [RENAME_LANES-1:0][4:0]       macro_close_count;
+        logic [RENAME_LANES-1:0]            last;
+    } rob_alloc_req_t;
+
+    // Stage-93 ROB -> RAT/MOB/core retirement prefix & commit-publication bundle.
+    typedef struct packed {
+        logic                               release_valid;
+        logic [4:0]                         release_count;
+        uop_tag_t                           release_tag;
+        uop_tag_t                           release_macro;
+        uop_tag_t                           publish_end_tag;
+        logic                               rrf_publish;
+        logic [RETIRE_LANES-1:0]            rat_retire;
+        logic [RETIRE_LANES-1:0]            rat_retire_flags;
+        logic [RETIRE_LANES-1:0]            rat_retire_flags_raw;
+        uop_tag_t [RETIRE_LANES-1:0]        rat_retire_tag;
+        logic [RETIRE_LANES-1:0]            rrf_write;
+        logic [RETIRE_LANES-1:0][5:0]       rrf_destination;
+        logic                               serial_release;
+        logic                               flags_state_release;
+        logic                               muldiv_release;
+        logic                               checkpoint_publish;
+        logic                               checkpoint_publish_raw;
+        uop_tag_t                           checkpoint_publish_tag;
+        logic                               atomic_store_publish;
+        uop_tag_t                           atomic_store_tag;
+        logic                               sb_commit_range_raw;
+        logic                               sb_commit_checkpoint_raw;
+        logic                               segment_discard;
+    } rob_retire_bus_t;
+
+    // Debug register, watchpoint, and STA fault-error sideband bundles.
+    // (`memory_wp_tag`/`sta_wp_tag` remain separate AGU-tag inputs so `d0/d1_nonspec`
+    // has zero false struct-level feedback from MOB consume enables.)
+    typedef struct packed {
+        logic [31:0] dr0, dr1, dr2, dr3, dr7;
+        logic        debugctl_btf, altdr6_bt_armed;
+        logic        memory_wp_we;
+        logic [3:0]  memory_wp_hits;
+        logic        sta_wp_we;
+        logic [3:0]  sta_wp_hits;
+        logic        sta_err_we;
+        uop_tag_t    sta_err_tag;
+        logic [15:0] sta_err_code;
+        logic [31:0] sta_err_cr2;
+    } rob_debug_in_t;
+
+    typedef struct packed {
+        logic        d0_nonspec, d1_nonspec;
+        logic        exec_idle;
+        logic        any_fault;
+        uop_tag_t    oldest_fault_tag;
+        logic        hw_db_we;
+        logic [15:0] hw_db_conditions;
+        logic        hw_cr2_we;
+        logic [31:0] hw_cr2_data;
+        logic        native_event_seed;
+    } rob_debug_out_t;
+
+    // Self-modifying-code clear & Stage-93->11 redirect staging bundles.
+    typedef struct packed {
+        logic senior_wait;
+        logic senior_hit;
+        logic drain_ready;
+        logic block_pair;
+        logic stream_clear;
+        logic recovery_release;
+    } rob_smc_in_t;
+
+    typedef struct packed {
+        logic        flush;
+        logic        busy;
+        logic [1:0]  state;
+        logic        stop_fetch;
+        logic        frontend_redirect_hold;
+        logic        replay_serialize_q;
+        logic        ifu_backend_redirect;
+        logic [31:0] ifu_backend_redirect_pc;
+        logic        backend_retain_fetch;
+        logic        flush_recent;
+    } rob_smc_out_t;
+
+    // x87 fRAT/RfRAT retirement bridge, CRBUS/segment FP writes, and committed FP state.
+    typedef struct packed {
+        logic [7:0][2:0]              rfrat;
+        logic [7:0]                   arch_occ;
+        logic [RETIRE_LANES-1:0][2:0] retire_rrf_slot;
+        logic [15:0]                  arch_cs_selector;
+        logic                         fcw_we;
+        logic [15:0]                  fcw_wdata;
+        logic                         c1ca_we;
+        logic [10:0]                  c1ca_wdata;
+        logic                         c1cb_we;
+        logic [31:0]                  c1cb_wdata;
+        logic                         c130_we;
+        logic [31:0]                  c130_wdata;
+        logic                         c134_we;
+        logic [31:0]                  c134_wdata;
+        logic                         seg_fcs_we;
+        logic                         seg_fds_we;
+        logic                         seg_fp_dbase_we;
+        logic [15:0]                  seg_fp_sel_data;
+        logic [31:0]                  seg_fp_dbase_data;
+        logic                         dp_ld_we;
+        uop_tag_t                     dp_ld_tag;
+        logic [31:0]                  dp_ld_offset;
+        logic [31:0]                  dp_ld_linear;
+        logic [15:0]                  dp_ld_sel;
+        logic                         dp_sta_we;
+        uop_tag_t                     dp_sta_tag;
+        logic [31:0]                  dp_sta_offset;
+        logic [31:0]                  dp_sta_linear;
+        logic [15:0]                  dp_sta_sel;
+    } rob_fp_in_t;
+
+    typedef struct packed {
+        fp_retire_t [RETIRE_LANES-1:0] rat_retire_fp;
+        logic [RETIRE_LANES-1:0]       rat_retire_suppressed;
+        logic [RETIRE_LANES-1:0]       rat_retire_fp_dest_valid;
+        logic [RETIRE_LANES-1:0][2:0]  rat_retire_fp_dest_phys;
+        logic [RETIRE_LANES-1:0][3:0]  rat_retire_fcc_mask;
+        logic [RETIRE_LANES-1:0][2:0]  rat_retire_fsw_top;
+        logic                          publish_out;
+        logic                          discard_out;
+        logic [15:0]                   fcw, fsw, ftw, fcs, fds;
+        logic [10:0]                   fop;
+        logic [31:0]                   fip, fdp, fdp_linear, cfg_130, data_base;
+        logic                          dp_invalid, ferr_n;
+        logic [15:0]                   arch_fcw, arch_fsw, arch_ftw, arch_fcs, arch_fds;
+        logic [10:0]                   arch_fop;
+        logic [31:0]                   arch_fip, arch_fdp;
+    } rob_fp_out_t;
 
     typedef struct packed {
         logic                   valid;

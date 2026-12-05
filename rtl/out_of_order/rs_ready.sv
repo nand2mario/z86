@@ -23,12 +23,23 @@ module rs_ready
     input  logic                      clk,
     input  logic                      reset_n,
     input  logic                      init_valid,
+    input  logic                      clear = 1'b0,
     input  logic                      faulted,
     input  logic                      halted,
     input  logic                      recovery_active,
     input  uop_tag_t                  recovery_cutoff,
     input  logic                      flags_state_busy,
     input  uop_tag_t                  flags_state_tag,
+    input  logic                      pe_mode = 1'b0,
+    input  logic                      serial_active = 1'b0,
+    input  uop_tag_t                  serial_start_tag = '0,
+    input  logic                      wb_p0_valid = 1'b0,
+    input  uop_tag_t                  wb_p0_tag = '0,
+    input  logic                      mem_slot_busy = 1'b0,
+    input  logic                      seg_busy = 1'b0,
+    input  logic                      spec_microbr_inflight = 1'b0,
+    input  logic                      cache_maint_busy = 1'b0,
+    output logic                      has_spec_microbr,
     input  uop_tag_t                  oldest_tag,
     input  logic                      md_ready,
     input  logic                      md_reserved,
@@ -54,6 +65,7 @@ module rs_ready
     output logic [ENTRIES-1:0]        rs_schedule_ready,
     output logic [ENTRIES-1:0]        rs_schedule_ready_early,
     input  logic [ENTRIES-1:0]        rs_release,
+    input  logic                      p0_capture,
     input  logic [ENTRIES-1:0]        rs_live,
     input  logic [DISPATCH_PORTS-1:0] dispatch_valid,
     input  logic [$clog2(ENTRIES)-1:0] dispatch_index[DISPATCH_PORTS],
@@ -68,9 +80,21 @@ module rs_ready
     output logic [ENTRIES-1:0]        rs_age_poll[DISPATCH_PORTS],
     output logic [ENTRIES-1:0]        rs_eligible[DISPATCH_PORTS]
 );
+    localparam int CMP_TAG_BITS   = (NR <= 16) ? 5 : (NR <= 32) ? 6 : 7;
+    localparam int TRACK_TAG_BITS = NARROW_TAG_COMPARE ? CMP_TAG_BITS : 16;
     logic [ENTRIES-1:0] rs_int_available, rs_schedule_ready_wb_early;
-    logic [ENTRIES-1:0] was_valid_q, new_row, is_seg_q, is_creg_q, is_barrier_q;
+    logic [ENTRIES-1:0] was_valid_q, new_row, is_all_order_q, is_seg_q;
+    logic [ENTRIES-1:0] is_barrier_q, is_spec_barrier_q, is_sflags_q, is_spec_microbr_q;
+    logic [ENTRIES-1:0] any_spec_microbr_vec;
     logic [ENTRIES-1:0] older_pair_q[ENTRIES];
+    logic               barrier_inflight_q, spec_barrier_inflight_q, sflags_retire_inflight_q;
+    logic               serial_at_head_q;
+    logic [TRACK_TAG_BITS-1:0] barrier_tag_q, spec_barrier_tag_q, sflags_retire_tag_q, serial_start_tag_q;
+    for (genvar r = 0; r < ENTRIES; r++) begin : detect_spec_microbr
+        assign any_spec_microbr_vec[r] = rs_entries[r].valid &&
+            (rs_entries[r].u.kind == U_MICROBRANCH) && rs_entries[r].u.counted;
+    end
+    assign has_spec_microbr = |any_spec_microbr_vec;
 
     // 31H: operand readiness from initialized rows and CAM lines. A selected
     // token is registered on the same edge as WB value capture, so its
@@ -105,26 +129,115 @@ module rs_ready
     end
     always_ff @(posedge clk) begin : age_matrix_update
         if (!reset_n || init_valid) begin
-            was_valid_q  <= '0;
-            is_seg_q     <= '0;
-            is_creg_q    <= '0;
-            is_barrier_q <= '0;
+            was_valid_q              <= '0;
+            is_all_order_q           <= '0;
+            is_seg_q                 <= '0;
+            is_barrier_q             <= '0;
+            is_spec_barrier_q        <= '0;
+            is_sflags_q              <= '0;
+            is_spec_microbr_q        <= '0;
+            barrier_inflight_q       <= 1'b0;
+            barrier_tag_q            <= '0;
+            spec_barrier_inflight_q  <= 1'b0;
+            spec_barrier_tag_q       <= '0;
+            sflags_retire_inflight_q <= 1'b0;
+            sflags_retire_tag_q      <= '0;
+            serial_at_head_q         <= 1'b0;
+            serial_start_tag_q       <= '0;
             for (int a = 0; a < ENTRIES; a++) older_pair_q[a] <= '0;
         end else begin
+            if (!serial_active) begin
+                serial_at_head_q <= 1'b0;
+            end else if (serial_start_tag[TRACK_TAG_BITS-1:0] != serial_start_tag_q) begin
+                serial_at_head_q <= (oldest_tag != 16'd0) &&
+                    (oldest_tag[TRACK_TAG_BITS-1:0] == serial_start_tag[TRACK_TAG_BITS-1:0]);
+            end else if (!serial_at_head_q && oldest_tag != 16'd0 &&
+                         (oldest_tag[TRACK_TAG_BITS-1:0] == serial_start_tag[TRACK_TAG_BITS-1:0])) begin
+                serial_at_head_q <= 1'b1;
+            end
+            serial_start_tag_q <= serial_active ? serial_start_tag[TRACK_TAG_BITS-1:0] : '0;
+            if (clear) begin
+                barrier_inflight_q       <= 1'b0;
+                spec_barrier_inflight_q  <= 1'b0;
+                sflags_retire_inflight_q <= 1'b0;
+            end else begin
+                if (barrier_inflight_q && (oldest_tag[TRACK_TAG_BITS-1:0] != barrier_tag_q)) begin
+                    barrier_inflight_q <= 1'b0;
+                end
+                if (spec_barrier_inflight_q && wb_p0_valid &&
+                    (wb_p0_tag[TRACK_TAG_BITS-1:0] == spec_barrier_tag_q)) begin
+                    spec_barrier_inflight_q <= 1'b0;
+                end
+                if (sflags_retire_inflight_q) begin
+                    logic [CMP_TAG_BITS-1:0] diff_sf;
+                    diff_sf = oldest_tag[CMP_TAG_BITS-1:0] - sflags_retire_tag_q[CMP_TAG_BITS-1:0];
+                    if (oldest_tag == 16'd0 ||
+                        (NARROW_TAG_COMPARE ? (!diff_sf[CMP_TAG_BITS-1] && diff_sf != '0)
+                                            : (oldest_tag[TRACK_TAG_BITS-1:0] > sflags_retire_tag_q))) begin
+                        sflags_retire_inflight_q <= 1'b0;
+                    end
+                end
+            end
+            if (!clear && p0_capture && rs_entries[dispatch_index[PORT_P0]].valid) begin
+                logic [$clog2(ENTRIES)-1:0] p0_idx;
+                p0_idx = dispatch_index[PORT_P0];
+                if (is_barrier_q[p0_idx]) begin
+                    barrier_inflight_q <= 1'b1;
+                    barrier_tag_q      <= rs_entries[p0_idx].tag[TRACK_TAG_BITS-1:0];
+                end
+                if (is_spec_barrier_q[p0_idx]) begin
+                    spec_barrier_inflight_q <= 1'b1;
+                    spec_barrier_tag_q      <= rs_entries[p0_idx].tag[TRACK_TAG_BITS-1:0];
+                end
+                if (is_sflags_q[p0_idx]) begin
+                    sflags_retire_inflight_q <= 1'b1;
+                    sflags_retire_tag_q      <= rs_entries[p0_idx].tag[TRACK_TAG_BITS-1:0];
+                end
+            end
             for (int r = 0; r < ENTRIES; r++) begin
                 was_valid_q[r] <= rs_entries[r].valid && !rs_release[r];
-                if (rs_entries[r].valid) begin
-                    is_seg_q[r] <= is_agu_segment_op(rs_entries[r].u.kind, rs_entries[r].u.op);
-                    is_creg_q[r] <= rs_entries[r].u.kind == U_SYSTEM &&
+`ifndef SYNTHESIS
+                if (!clear && rs_entries[r].valid && rs_release[r] &&
+                        (is_barrier_q[r] || is_spec_barrier_q[r] || is_sflags_q[r])) begin
+                    assert (p0_capture && dispatch_index[PORT_P0] == $clog2(ENTRIES)'(r))
+                        else $fatal(1, "Port-0 barrier/sflags uop released on non-P0 port");
+                end
+`endif
+                if (new_row[r]) begin
+                    logic row_is_sflags, row_is_spec_creg, row_is_agu_seg;
+                    logic row_is_mem, row_is_creg, row_is_bar, row_is_sbar, row_is_mbr;
+                    row_is_sflags = (rs_entries[r].u.kind == U_FLAGS) &&
+                        (rs_entries[r].u.op inside {
+                            FLAGS_MOV_SYS, FLAGS_OR_SYS, FLAGS_AND_SYS,
+                            FLAGS_BTS_SYS, FLAGS_BTR_SYS, FLAGS_CMOV_SYS});
+                    row_is_spec_creg = pe_mode &&
+                        (rs_entries[r].u.kind == U_SYSTEM) &&
+                        (rs_entries[r].u.op == SYSTEM_WRITE_CREG) &&
+                        rs_entries[r].u.high8;
+                    row_is_agu_seg = is_agu_segment_op(rs_entries[r].u.kind, rs_entries[r].u.op);
+                    row_is_mem = (rs_entries[r].u.kind inside {U_LD, U_STA, U_IO, U_CHECK_ADDR}) ||
+                        (rs_entries[r].u.kind == U_SELECT && rs_entries[r].u.op[4]);
+                    row_is_creg = rs_entries[r].u.kind == U_SYSTEM &&
                         (rs_entries[r].u.op inside {
                             SYSTEM_READ_CREG, SYSTEM_WRITE_CREG, SYSTEM_COMMAND_CREG,
                             SYSTEM_CHECK_INST_BP, SYSTEM_LOADMAR});
-                    is_barrier_q[r] <= rs_entries[r].u.reg37_write ||
-                        (rs_entries[r].u.kind == U_FLAGS &&
+                    row_is_sbar = rs_entries[r].u.reg37_write || row_is_sflags || row_is_spec_creg;
+                    row_is_bar  =
+                        (rs_entries[r].u.kind == U_SYSTEM &&
+                         ((rs_entries[r].u.op == SYSTEM_WRITE_CREG && !row_is_spec_creg) ||
+                          (rs_entries[r].u.op == SYSTEM_COMMAND_CREG))) ||
+                        (rs_entries[r].u.kind == U_FP &&
                          (rs_entries[r].u.op inside {
-                             FLAGS_MOV_SYS, FLAGS_OR_SYS, FLAGS_AND_SYS,
-                             FLAGS_BTS_SYS, FLAGS_BTR_SYS, FLAGS_CMOV_SYS})) ||
-                        (rs_entries[r].u.kind == U_SYSTEM && rs_entries[r].u.op == SYSTEM_WRITE_CREG);
+                             FP_OP_FSW_WRITE, FP_OP_FSW_AND, FP_OP_TOP_RESET,
+                             FP_OP_FIP_WRITE, FP_OP_FCC_CLEAR}));
+                    row_is_mbr = (rs_entries[r].u.kind == U_MICROBRANCH) && rs_entries[r].u.counted;
+                    is_seg_q[r]          <= row_is_agu_seg;
+                    is_sflags_q[r]       <= row_is_sflags;
+                    is_spec_barrier_q[r] <= row_is_sbar;
+                    is_barrier_q[r]      <= row_is_bar;
+                    is_spec_microbr_q[r] <= row_is_mbr;
+                    is_all_order_q[r]    <= row_is_mem || row_is_agu_seg || row_is_creg ||
+                                            row_is_bar || row_is_sbar || row_is_mbr;
                 end
             end
             for (int a = 0; a < ENTRIES; a++) begin
@@ -152,22 +265,28 @@ module rs_ready
     // Fig. 7.14 / §7.4.1.1 / US5689674: five RS interfaces (P0 IEU0/MUL/SHIFT,
     // P1 IEU1/JEU, P2 LDA, P3 STA, P4 STD), bound at 21L via rs_entries[].port1.
     // 31H: EU/MEM arbitration input and interface binding per row.
-    localparam int CMP_TAG_BITS = (NR <= 16) ? 5 : (NR <= 32) ? 6 : 7;
+    wire barrier_active = (barrier_inflight_q &&
+        (oldest_tag[TRACK_TAG_BITS-1:0] == barrier_tag_q)) ||
+        spec_barrier_inflight_q;
     always_comb begin : rs_resources
-        logic [ENTRIES-1:0] live_seg_vec, live_creg_vec, live_barrier_vec;
+        logic [ENTRIES-1:0] live_all_order_vec, live_seg_vec, live_barrier_vec, live_microbr_vec;
+        logic older_all_order_pending;
         logic older_seg_pending;
-        logic older_creg_pending;
         logic older_barrier_pending;
+        logic older_microbr_pending, microbr_blocks_sidefx;
         logic [CMP_TAG_BITS-1:0] paired_store_next_narrow;
         paired_store_next_narrow = paired_store_tag[CMP_TAG_BITS-1:0] + CMP_TAG_BITS'(1);
         for (int k = 0; k < ENTRIES; k++) begin
-            live_seg_vec[k]     = rs_entries[k].valid && was_valid_q[k] && is_seg_q[k];
-            live_creg_vec[k]    = rs_entries[k].valid && was_valid_q[k] && is_creg_q[k];
-            live_barrier_vec[k] = rs_entries[k].valid && was_valid_q[k] && is_barrier_q[k];
+            live_all_order_vec[k] = rs_entries[k].valid && was_valid_q[k] && is_all_order_q[k];
+            live_seg_vec[k]       = rs_entries[k].valid && was_valid_q[k] && is_seg_q[k];
+            live_barrier_vec[k]   = rs_entries[k].valid && was_valid_q[k] && (is_barrier_q[k] || is_spec_barrier_q[k]);
+            live_microbr_vec[k]   = rs_entries[k].valid && was_valid_q[k] && is_spec_microbr_q[k];
         end
+        older_all_order_pending = 1'b0;
         older_seg_pending = 1'b0;
-        older_creg_pending = 1'b0;
         older_barrier_pending = 1'b0;
+        older_microbr_pending = 1'b0;
+        microbr_blocks_sidefx = 1'b0;
         rs_int_available = '0;
         rs_int0_available = '0;
         rs_int1_available = '0;
@@ -177,8 +296,14 @@ module rs_ready
         for (int p = 0; p < DISPATCH_PORTS; p++) rs_age_poll[p] = '0;
         for (int j = 0; j < ENTRIES; j++) begin
             logic [CMP_TAG_BITS-1:0] diff_cutoff, diff_flags;
-            logic a_nz, row_within_cutoff, row_is_oldest, row_a_is_oldest, row_older_flags, row_is_paired_next;
-`ifdef SYNTHESIS
+            logic a_nz, row_within_cutoff, row_is_oldest, row_a_is_oldest, row_older_flags, row_is_paired_next, seg_needs_order, ld_desc_sel_sidefx;
+            logic spec_barrier_ready, sflags_read_ready, sys_spec_creg;
+            seg_needs_order = 1'b0;
+            ld_desc_sel_sidefx = 1'b0;
+            spec_barrier_ready = 1'b0;
+            sflags_read_ready = 1'b0;
+            sys_spec_creg = 1'b0;
+`ifdef Z86_HW_PATH
             a_nz = NARROW_TAG_COMPARE ? rs_entries[j].a.tag[CMP_TAG_BITS] : (|rs_entries[j].a.tag);
 `else
             a_nz = |rs_entries[j].a.tag;
@@ -193,9 +318,21 @@ module rs_ready
             row_older_flags    = NARROW_TAG_COMPARE ? diff_flags[CMP_TAG_BITS-1] : (rs_entries[j].tag < flags_state_tag);
             row_is_paired_next = NARROW_TAG_COMPARE ? (rs_entries[j].tag[CMP_TAG_BITS-1:0] == paired_store_next_narrow) :
                                                       (paired_store_tag + uop_tag_t'(1) == rs_entries[j].tag);
-            older_seg_pending     = |(live_seg_vec     & older_pair_q[j]);
-            older_creg_pending    = |(live_creg_vec    & older_pair_q[j]);
-            older_barrier_pending = |(live_barrier_vec & older_pair_q[j]);
+            older_all_order_pending = |(live_all_order_vec & older_pair_q[j]);
+            older_seg_pending       = |(live_seg_vec       & older_pair_q[j]);
+            older_barrier_pending   = |(live_barrier_vec   & older_pair_q[j]);
+            older_microbr_pending   = |(live_microbr_vec   & older_pair_q[j]);
+            microbr_blocks_sidefx   = older_microbr_pending || spec_microbr_inflight;
+            spec_barrier_ready      = serial_at_head_q ?
+                                      (!older_all_order_pending && !mem_slot_busy && !seg_busy &&
+                                       !barrier_active && !spec_microbr_inflight) :
+                                      row_is_oldest;
+            // is_sflags_q is a subset of is_spec_barrier_q -> live_barrier_vec, so
+            // !older_barrier_pending already covers all older in-RS system-flag writes.
+            sflags_read_ready       = serial_at_head_q ?
+                                      (!sflags_retire_inflight_q &&
+                                       !older_barrier_pending && !barrier_active) :
+                                      ((!flags_state_busy || row_older_flags) && !older_barrier_pending && !barrier_active);
             if (rs_entries[j].valid) begin
                 case (rs_entries[j].u.kind)
                     U_LD, U_IO, U_CHECK_ADDR: rs_age_poll[PORT_P2][j] = 1;
@@ -210,13 +347,24 @@ module rs_ready
                     if (rs_entries[j].u.kind == U_STD) begin
                         rs_std_available[j] = 1;
                     end else if (rs_entries[j].u.kind == U_STA) begin
-                        rs_sta_available[j] = !older_barrier_pending && !older_seg_pending;
+                        rs_sta_available[j] = !older_barrier_pending && !barrier_active &&
+                            !older_seg_pending && !seg_busy && !microbr_blocks_sidefx;
                     end else if (rs_entries[j].u.kind == U_LD ||
                         rs_entries[j].u.kind == U_IO || rs_entries[j].u.kind == U_CHECK_ADDR ||
                         is_agu_segment_op(rs_entries[j].u.kind, rs_entries[j].u.op)) begin
-                        rs_mem_available[j] = !older_barrier_pending && !older_seg_pending &&
-                            (rs_entries[j].u.kind != U_IO ||
-                             !(rs_entries[j].u.op inside {IO_WRITE_PAIRED, IO_READ_PAIRED}) ||
+                        seg_needs_order = is_agu_segment_op(rs_entries[j].u.kind, rs_entries[j].u.op) &&
+                            (rs_entries[j].u.op != SEG_READ_FIELD) &&
+                            !(rs_entries[j].u.op == SEG_BUILD &&
+                              rs_entries[j].u.address.displacement[SEG_COMMAND_VALID_BIT] &&
+                              (rs_entries[j].u.address.displacement[8:4] inside {5'h0f, 5'h10, 5'h11, 5'h12, 5'h13}));
+                        ld_desc_sel_sidefx = (rs_entries[j].u.kind == U_LD) &&
+                            (rs_entries[j].u.size == 2'd3) &&
+                            (decode_uop_lseg(rs_entries[j].u.seg) inside {LSEG_GDTR, LSEG_LDTR, LSEG_IDTR});
+                        rs_mem_available[j] = !older_barrier_pending && !barrier_active && !older_seg_pending && !seg_busy &&
+                            (!seg_needs_order || spec_barrier_ready) &&
+                            (!(is_seg_q[j] || rs_entries[j].u.kind == U_IO || ld_desc_sel_sidefx) || !microbr_blocks_sidefx) &&
+                            (!(rs_entries[j].u.kind == U_IO &&
+                               (rs_entries[j].u.op inside {IO_WRITE_PAIRED, IO_READ_PAIRED})) ||
                              (paired_store_ready && row_is_paired_next));
                     end
                     else begin
@@ -227,57 +375,67 @@ module rs_ready
                                   dispatch_index[PORT_P0] != $clog2(ENTRIES)'(j) &&
                                   (rs_entries[dispatch_index[PORT_P0]].u.kind == U_DIV));
                             U_FP: rs_int_available[j] =
-                                (rs_entries[j].u.op != FP_OP_MERGE) ||
-                                !rs_entries[j].u.address.displacement[3] ||
-                                row_is_oldest ||
-                                row_a_is_oldest;
+                                !older_barrier_pending && !barrier_active &&
+                                (!(rs_entries[j].u.op inside {
+                                    FP_OP_CHECK, FP_OP_FSW_WRITE, FP_OP_FSW_AND,
+                                    FP_OP_TOP_RESET, FP_OP_FIP_WRITE, FP_OP_FCC_CLEAR}) || row_is_oldest) &&
+                                ((rs_entries[j].u.op != FP_OP_MERGE) ||
+                                 !rs_entries[j].u.address.displacement[3] ||
+                                 row_is_oldest ||
+                                 row_a_is_oldest);
                             U_FP_PIPE: rs_int_available[j] =
-                                !(rs_entries[j].u.op inside {FP_PIPE_DIV, FP_PIPE_SQRT, FP_PIPE_REM}) ||
-                                (fp_div_ready && !p0_slot_fp_div_busy &&
-                                 !(dispatch_valid[PORT_P0] &&
-                                   dispatch_index[PORT_P0] != $clog2(ENTRIES)'(j) &&
-                                   rs_entries[dispatch_index[PORT_P0]].u.kind == U_FP_PIPE &&
-                                   (rs_entries[dispatch_index[PORT_P0]].u.op inside {
-                                       FP_PIPE_DIV, FP_PIPE_SQRT, FP_PIPE_REM})));
+                                !older_barrier_pending && !barrier_active &&
+                                (!(rs_entries[j].u.op inside {FP_PIPE_DIV, FP_PIPE_SQRT, FP_PIPE_REM}) ||
+                                 (fp_div_ready && !p0_slot_fp_div_busy &&
+                                  !(dispatch_valid[PORT_P0] &&
+                                    dispatch_index[PORT_P0] != $clog2(ENTRIES)'(j) &&
+                                    (rs_entries[dispatch_index[PORT_P0]].u.kind == U_FP_PIPE) &&
+                                    (rs_entries[dispatch_index[PORT_P0]].u.op inside {FP_PIPE_DIV, FP_PIPE_SQRT, FP_PIPE_REM}))));
                             U_ALU: rs_int_available[j] =
-                                (!rs_entries[j].u.reg37_write || row_is_oldest) &&
+                                (!rs_entries[j].u.reg37_write || spec_barrier_ready) &&
                                 ((rs_entries[j].u.flags_local && rs_entries[j].u.flags_read) ?
                                  row_is_oldest : 1'b1) &&
-                                (rs_entries[j].u.op != ALU_ADD_DF || !flags_state_busy || row_older_flags);
+                                (rs_entries[j].u.op != ALU_ADD_DF || sflags_read_ready);
                             U_BIT: rs_int_available[j] =
-                                (!rs_entries[j].u.reg37_write || row_is_oldest) &&
+                                (!rs_entries[j].u.reg37_write || spec_barrier_ready) &&
                                 (!((rs_entries[j].u.high8 && rs_entries[j].u.flags_read) || rs_entries[j].u.counted) ||
                                  row_is_oldest);
                             U_EA: rs_int_available[j] =
-                                (!rs_entries[j].u.reg37_write || row_is_oldest) &&
+                                (!rs_entries[j].u.reg37_write || spec_barrier_ready) &&
                                 (rs_entries[j].u.op != EA_REG37_FINAL || row_is_oldest) &&
-                                (rs_entries[j].u.op != EA_STRIDE ||
-                                 !flags_state_busy || row_older_flags);
+                                (rs_entries[j].u.op != EA_STRIDE || sflags_read_ready);
                             U_MOV: rs_int_available[j] =
-                                (!rs_entries[j].u.reg37_write || row_is_oldest) &&
+                                (!rs_entries[j].u.reg37_write || spec_barrier_ready) &&
                                 (rs_entries[j].u.op != MOV_FLAG_EXTRACT ||
-                                 ((!flags_state_busy || row_older_flags) &&
-                                  row_is_oldest)) &&
-                                (!(rs_entries[j].u.op inside {MOV_CONTROL_REG37, MOV_EVENT_RETURN_IP}) ||
-                                 row_is_oldest);
+                                 (sflags_read_ready && (serial_at_head_q || row_is_oldest))) &&
+                                (!(rs_entries[j].u.op inside {MOV_CONTROL_REG37, MOV_EVENT_RETURN_IP}) || row_is_oldest);
                             U_SELECT: rs_int_available[j] =
-                                (!rs_entries[j].u.reg37_write || row_is_oldest) &&
-                                (!rs_entries[j].u.op[4] || !older_barrier_pending);
+                                (!rs_entries[j].u.reg37_write || spec_barrier_ready) &&
+                                (!rs_entries[j].u.op[4] || (!older_barrier_pending && !barrier_active));
                             U_FLAGS: rs_int_available[j] =
-                                !(rs_entries[j].u.op inside {
-                                    FLAGS_SNAPSHOT, FLAGS_MOV_SYS, FLAGS_OR_SYS, FLAGS_AND_SYS,
-                                    FLAGS_BTS_SYS, FLAGS_BTR_SYS, FLAGS_CMOV_SYS}) ||
-                                row_is_oldest;
+                                (rs_entries[j].u.op == FLAGS_SNAPSHOT) ? row_is_oldest :
+                                (is_sflags_q[j] ?
+                                 (serial_at_head_q ? (sflags_read_ready && spec_barrier_ready) : row_is_oldest) : 1'b1);
                             U_SYSTEM: begin
-                                rs_int_available[j] = (!(rs_entries[j].u.op inside {
-                                        SYSTEM_READ_CREG, SYSTEM_WRITE_CREG, SYSTEM_COMMAND_CREG,
-                                        SYSTEM_CHECK_INST_BP, SYSTEM_LOADMAR}) || !older_creg_pending) &&
-                                    (!(rs_entries[j].u.op inside {
-                                           SYSTEM_WRITE_CREG, SYSTEM_COMMAND_CREG, SYSTEM_CHECK_INST_BP} ||
-                                       (rs_entries[j].u.op == SYSTEM_SIGEVENT && !rs_entries[j].u.counted)) ||
-                                     row_is_oldest);
+                                sys_spec_creg = pe_mode && (rs_entries[j].u.op == SYSTEM_WRITE_CREG) && rs_entries[j].u.high8;
+                                rs_int_available[j] =
+                                    (!(rs_entries[j].u.op inside {SYSTEM_READ_CREG, SYSTEM_LOADMAR}) ||
+                                     (!older_barrier_pending && !barrier_active && !microbr_blocks_sidefx)) &&
+                                    ((rs_entries[j].u.op != SYSTEM_MS_COUNT) || !microbr_blocks_sidefx) &&
+                                    ((rs_entries[j].u.op != SYSTEM_FE_SYNC) ||
+                                     ((serial_at_head_q ? (!older_barrier_pending && !barrier_active) : row_is_oldest) &&
+                                      !microbr_blocks_sidefx && !cache_maint_busy)) &&
+                                    ((rs_entries[j].u.op != SYSTEM_SET_NEXT_IP) ||
+                                     (((pe_mode && serial_at_head_q) ?
+                                       (!older_seg_pending && !seg_busy && !older_barrier_pending && !barrier_active) :
+                                       row_is_oldest) && !microbr_blocks_sidefx)) &&
+                                    (!((rs_entries[j].u.op == SYSTEM_WRITE_CREG && !sys_spec_creg) ||
+                                       (rs_entries[j].u.op inside {SYSTEM_COMMAND_CREG, SYSTEM_CHECK_INST_BP}) ||
+                                       (rs_entries[j].u.op == SYSTEM_SIGEVENT && !rs_entries[j].u.counted)) || row_is_oldest) &&
+                                    (!sys_spec_creg || spec_barrier_ready);
                             end
-                            default: rs_int_available[j] = !rs_entries[j].u.reg37_write || row_is_oldest;
+                            U_SEG: rs_int_available[j] = !microbr_blocks_sidefx && (!rs_entries[j].u.reg37_write || spec_barrier_ready);
+                            default: rs_int_available[j] = !rs_entries[j].u.reg37_write || spec_barrier_ready;
                         endcase
                         rs_int0_available[j] = rs_int_available[j] && (SINGLE_ALU || !rs_entries[j].port1);
                         rs_int1_available[j] = !SINGLE_ALU && rs_int_available[j] && rs_entries[j].port1;
@@ -302,7 +460,7 @@ module rs_ready
                     assert ((rs_entries[j].tag[CMP_TAG_BITS-1:0] == oldest_tag[CMP_TAG_BITS-1:0]) ==
                             (rs_entries[j].tag == oldest_tag))
                         else $fatal(1, "RS narrow oldest_tag compare diverged from 16-bit");
-                    if (rs_entries[j].u.kind == U_FP && rs_entries[j].u.op == FP_OP_MERGE)
+                    if (!Z86_HW_PATH_EN && rs_entries[j].u.kind == U_FP && rs_entries[j].u.op == FP_OP_MERGE)
                         assert (((|rs_entries[j].a.tag) &&
                                  rs_entries[j].a.tag[CMP_TAG_BITS-1:0] == oldest_tag[CMP_TAG_BITS-1:0]) ==
                                 (rs_entries[j].a.tag == oldest_tag))
@@ -328,22 +486,6 @@ module rs_ready
                             ref_seg_older = 1'b1;
                     assert ((|(rs_resources.live_seg_vec & older_pair_q[j])) == ref_seg_older)
                         else $fatal(1, "RS registered seg age matrix diverged from tag order");
-                end
-                if (rs_entries[j].u.kind == U_SYSTEM &&
-                    (rs_entries[j].u.op inside {
-                        SYSTEM_READ_CREG, SYSTEM_WRITE_CREG, SYSTEM_COMMAND_CREG,
-                        SYSTEM_CHECK_INST_BP, SYSTEM_LOADMAR})) begin
-                    logic ref_creg_older;
-                    ref_creg_older = 1'b0;
-                    for (int k = 0; k < ENTRIES; k++)
-                        if (rs_entries[k].valid && rs_entries[k].u.kind == U_SYSTEM &&
-                            (rs_entries[k].u.op inside {
-                                SYSTEM_READ_CREG, SYSTEM_WRITE_CREG, SYSTEM_COMMAND_CREG,
-                                SYSTEM_CHECK_INST_BP, SYSTEM_LOADMAR}) &&
-                            rs_entries[k].tag < rs_entries[j].tag)
-                            ref_creg_older = 1'b1;
-                    assert ((|(rs_resources.live_creg_vec & older_pair_q[j])) == ref_creg_older)
-                        else $fatal(1, "RS registered creg age matrix diverged from tag order");
                 end
             end
         end
@@ -384,7 +526,8 @@ module rs_ready
     end
     // Simulation checks: ROB credit and the mul/div macro reservation.
     logic unused_md_sim;
-    assign unused_md_sim = md_reserved;
+    assign unused_md_sim = md_reserved ^ (&rs_live);
+`ifndef SYNTHESIS
     always_ff @(posedge clk) if (reset_n && !init_valid) begin
             for (int x = 0; x < ENTRIES; x++)
             if (rs_entries[x].valid) begin
@@ -392,4 +535,5 @@ module rs_ready
                 else $fatal(1, "RS lacks ROB credit");
             end
     end
+`endif
 endmodule

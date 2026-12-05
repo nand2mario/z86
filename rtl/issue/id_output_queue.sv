@@ -11,7 +11,8 @@ module id_output_queue
     import z86_uop_pkg::*;
 #(
     parameter int LANES = 1,
-    parameter int DECODE_WIDTH = 3
+    parameter int DECODE_WIDTH = 3,
+    parameter int DEPTH = 16
 ) (
     input  logic clk,
     input  logic reset_n,
@@ -57,10 +58,11 @@ module id_output_queue
     output macro_info_t      info[LANES],
     output logic [LANES-1:0] first,
     output logic [LANES-1:0] last,
-    output logic [3:0]       used
+    output logic [$clog2(DEPTH):0] used
 );
     /* verilator no_inline_module */
-    localparam int DEPTH = 8;
+    localparam int PTR_BITS  = $clog2(DEPTH);
+    localparam int USED_BITS = PTR_BITS + 1;
     // US5673427 Fig. 12 / US5581717 Fig. 5: separate the logical Auop control
     // queue from the Shadow Immediate Queue (SIMM), recombining Auop + SIMM
     // into Duop at stage-21 head readout. All register/literal selectors fit
@@ -218,7 +220,8 @@ module id_output_queue
         feedback_push = 0;
         for (int lane = 0; lane < 4; lane++)
             feedback_push |= input_mask[lane] && !input_bad_mask[lane] &&
-                z86_pkg::has_ms_feedback(input_uops[lane].kind, input_uops[lane].op);
+                z86_pkg::has_ms_feedback(input_uops[lane].kind, input_uops[lane].op) &&
+                !(input_uops[lane].kind == U_MICROBRANCH && input_uops[lane].address_counted);
     end
 `endif
     // Split static macro_info by Stage-21 timing role:
@@ -306,22 +309,23 @@ module id_output_queue
     logic [DEPTH-1:0] header_pending, header_complete, header_complete_present;
     logic [3:0] header_tag[DEPTH];
     logic [LANES-1:0] head_ready;
-    (* max_fanout = 32 *) logic [2:0] head_q;
-    logic [2:0] tail_q, next_tail;
+    (* max_fanout = 32 *) logic [PTR_BITS-1:0] head_q;
+    logic [PTR_BITS-1:0] tail_q, next_tail;
     logic [2:0] incoming;
     logic push;
     logic [LANES-1:0] pop;
-    logic [2:0] departing, next_head, head_index[LANES];
+    logic [2:0] departing;
+    logic [PTR_BITS-1:0] next_head, head_index[LANES];
     logic [DEPTH-1:0] bank_valid;
     logic [2:0] bank_source[DEPTH];
-    logic [2:0] position[6];
+    logic [PTR_BITS-1:0] position[6];
     logic [1:0] lane_hdr_sel[6];
     logic [5:0] lane_has_feedback;
     logic [2:0] fault_count_in;
     logic       hdr_we[3];
-    logic [2:0] hdr_waddr[3];
+    logic [PTR_BITS-1:0] hdr_waddr[3];
     logic       bac_comp_we;
-    logic [2:0] bac_comp_idx;
+    logic [PTR_BITS-1:0] bac_comp_idx;
     header_hot_t  in_hdr_hot[3];
     header_cold_t in_hdr_cold[3];
     header_bac_t  in_hdr_bac[3];
@@ -358,7 +362,8 @@ module id_output_queue
 
     for (genvar fl = 0; fl < 6; fl++) begin : gen_lane_feedback
         assign lane_has_feedback[fl] = (fl < 4) &&
-            z86_pkg::has_ms_feedback(input_uops[fl].kind, input_uops[fl].op);
+            z86_pkg::has_ms_feedback(input_uops[fl].kind, input_uops[fl].op) &&
+            !(input_uops[fl].kind == U_MICROBRANCH && input_uops[fl].address_counted);
         // 16L: fold `input_bad_mask` into stored `in_rat` (eliminates late Stage-21 `sel_bad`
         // mux across `rat`/`fp_rat`). Note simple decoders D1/D2 (`fl >= 4`) can emit 1-uop
         // x87 instructions (FLD ST(i), FXCH, FADD/FMUL reg), so keep `decode_fp_rat_uop` on all lanes.
@@ -374,13 +379,13 @@ module id_output_queue
         bank_valid  = '0;
         bank_source = '{default: 3'd0};
         hdr_we      = '{default: 1'b0};
-        hdr_waddr   = '{default: 3'd0};
+        hdr_waddr   = '{default: '0};
         for (int lane = 0; lane < 6; lane++)
             starts[lane] = input_mask[lane] && input_flow[lane][0];
         for (int lane = 0; lane < 6; lane++) begin
             logic [5:0] lower_mask;
             lower_mask = 6'((1 << lane) - 1);
-            position[lane] = tail_q + 3'($countones(input_mask & lower_mask));
+            position[lane] = tail_q + PTR_BITS'($countones(input_mask & lower_mask));
             if (input_pair2 && starts[lane] && $countones(starts & lower_mask) == 2)
                 lane_hdr_sel[lane] = 2'd2;
             else if (input_pair && starts[lane] && $countones(starts & lower_mask) == 1)
@@ -394,17 +399,17 @@ module id_output_queue
         end
         for (int bank = 0; bank < DEPTH; bank++) begin
             for (int lane = 0; lane < 6; lane++) begin
-                if (input_mask[lane] && position[lane] == 3'(bank)) begin
+                if (input_mask[lane] && position[lane] == PTR_BITS'(bank)) begin
                     bank_valid[bank] = 1'b1;
                     bank_source[bank] |= 3'(lane);
                 end
             end
         end
         bac_comp_we  = |header_complete;
-        bac_comp_idx = 3'd0;
+        bac_comp_idx = '0;
         for (int bank = 0; bank < DEPTH; bank++)
-            if (header_complete[bank]) bac_comp_idx |= 3'(bank);
-        next_tail = tail_q + incoming;
+            if (header_complete[bank]) bac_comp_idx |= PTR_BITS'(bank);
+        next_tail = tail_q + PTR_BITS'(incoming);
     end
 
     // 16L write / 21H read: IN_LANES (4..6) single-write-port per-lane Auop/SIMM LUTRAM banks.
@@ -538,20 +543,19 @@ module id_output_queue
             assign head_bac_bank[3][h] = header_bac_t'(res_ram[head_index[h]]);
         end
     end
-    // Use pre-edge credits. With DEPTH=8, a 4-uop D0 row pushes every cycle
-    // alongside 3-wide dequeue without alternating-cycle bubbles. Keep late
-    // `clear` off `input_ready` (synchronous `clear` already resets the queue
-    // and full_decoder gates `image_transfer` / `row_valid` with `!clear`).
+    // Use pre-edge credits. With DEPTH=16 (same RAM32M LUTRAM footprint as DEPTH=8),
+    // steady 4-uop RMW pushes alongside 3-wide dequeue absorb 10+ consecutive RMWs
+    // without alternating-cycle bubbles. Keep late `clear` off `input_ready`.
     assign input_ready = reset_n && input_slots != 0 &&
-        used + {1'b0, input_slots} <= 4'd8;
+        used + USED_BITS'(input_slots) <= USED_BITS'(DEPTH);
     assign push = input_valid && input_ready;
     assign pop = valid & consume;
     assign departing = 3'($countones(pop));
-    assign next_head = head_q + departing;
+    assign next_head = head_q + PTR_BITS'(departing);
     for (genvar lane = 0; lane < LANES; lane++) begin : heads
         logic sel_bad;
-        logic [2:0] hi;
-        assign head_index[lane] = head_q + 3'(lane);
+        logic [PTR_BITS-1:0] hi;
+        assign head_index[lane] = head_q + PTR_BITS'(lane);
         assign hi = head_index[lane];
         assign sel_bad = row_bad_q[hi];
         // 21H: use pure registered bac_result_present (no late rat_clear/stream_clear
@@ -690,7 +694,7 @@ module id_output_queue
                 bank_live[bank]           <= 1'b0;
             end else begin
                 for (int lane = 0; lane < LANES; lane++)
-                    if (pop[lane] && head_index[lane] == 3'(bank)) bank_live[bank] <= 1'b0;
+                    if (pop[lane] && head_index[lane] == PTR_BITS'(bank)) bank_live[bank] <= 1'b0;
                 if (header_complete[bank]) begin
                     header_pending[bank] <= 1'b0;
                     bac_writer_q[bank]   <= 2'd3;
@@ -766,11 +770,11 @@ module id_output_queue
             end
             if (push) tail_q <= next_tail;
             if (|pop) head_q <= next_head;
-            used <= used + (push ? {1'b0, incoming} : 4'd0) - {1'b0, departing};
+            used <= used + (push ? USED_BITS'(incoming) : USED_BITS'(0)) - USED_BITS'(departing);
             assert ((consume & ~valid) == '0 && ((consume + 1'b1) & consume) == '0)
             else $fatal(1, "Stream dequeue without a resident operation: used=%0d consume=%b valid=%b push=%b incoming=%0d",
                 used, consume, valid, push, incoming);
-            assert (used <= 4'd8)
+            assert (used <= USED_BITS'(DEPTH))
             else $fatal(1, "Stream queue occupancy overflow");
             assert ($countones(bank_live) == int'(used))
                 else $fatal(1, "Queue bank ownership disagrees with occupancy");

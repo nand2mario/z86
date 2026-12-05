@@ -87,6 +87,7 @@ module agu
     output logic                      segment_prepared,
     output logic                      segment_owned,
     output logic                      segment_idle_owned,
+    output logic                      segment_busy,
     output uop_tag_t                  segment_prepared_tag,
     output uop_tag_t                  segment_prepared_macro,
     output logic                      segment_code_changed,
@@ -129,19 +130,28 @@ module agu
     output logic [1:0]                committed_cpl,
     output logic [1:0]                active_cpl
 );
-    segment_state_t p2_seg, p3_seg, committed_cs_rec, active_cs_rec;
+    segment_state_t p2_seg, p2_seg_eff, p3_seg, committed_cs_rec, active_cs_rec, active_ldtr_rec;
     logic committed_ss_b_bit;
     logic ldtr_usable, align_check;
     logic desc_lookup_sel_we;
     logic [15:0] desc_lookup_sel_in;
     logic [3:0] p2_lseg, p3_lseg;
 
+    logic p2_desc_ti_auto;
+    assign p2_desc_ti_auto =
+        (execution_input[PORT_P2].u.kind == U_LD) &&
+        (execution_input[PORT_P2].u.size == 2'd3) &&
+        (decode_uop_lseg(execution_input[PORT_P2].u.seg) == LSEG_GDTR) &&
+        (execution_input[PORT_P2].u.address.displacement == 32'd4);
+    // 32H/33: index lseg_ram purely from registered u.seg so LUTRAM lookup runs in
+    // parallel with rs_buffer/wb_data_banks, then 2:1 mux shadowed active_ldtr on TI=1.
     assign p2_lseg = decode_uop_lseg(execution_input[PORT_P2].u.seg);
+    assign p2_seg_eff = (p2_desc_ti_auto && execution_input[PORT_P2].a[2]) ? active_ldtr_rec : p2_seg;
     assign p3_lseg = SHARED_AGU ? 4'd0 : decode_uop_lseg(execution_input[PORT_P3].u.seg);
     assign align_check = pe_mode && cr0_am && eflags_ac &&
         ((committed_vm86 && vm86_mode) || active_cpl == 2'd3);
 
-    // US5517651 Fig. 6: retain the 16-bit selector of IA04.002 descriptor-table reads in SEG.2.
+    // US5517651 Fig. 6: retain the 16-bit selector of IA04.002 / DESC_READ_TI descriptor-table reads in SEG.2.
     // Pre-decode selector-load match off `execution_capture[PORT_P2]` and register by 1 cycle
     // so `address_ready -> execution_capture[PORT_P2]` never drives `segment_unit/desc_lookup_sel_q/CE`
     // (still lands >=2 cycles before any fault retirement or dependent SEG_BUILD reads it).
@@ -152,7 +162,7 @@ module agu
         !(recovery_active && execution_input[PORT_P2].tag > recovery_cutoff) &&
         execution_input[PORT_P2].u.kind == U_LD && execution_input[PORT_P2].u.size == 2'd3 &&
         (p2_lseg inside {LSEG_GDTR, LSEG_LDTR, LSEG_IDTR}) &&
-        execution_input[PORT_P2].u.address.displacement == 32'd2;
+        (execution_input[PORT_P2].u.address.displacement inside {32'd2, 32'd4});
     // 33: register descriptor-table selector capture pulse alongside address_generation.
     always_ff @(posedge clk) begin : desc_lookup_sel_stage
         if (!reset_n || init_valid || rat_clear || faulted || halted) begin
@@ -190,10 +200,10 @@ module agu
         .input_valid    (execution_capture[PORT_P2]),
         .input_ready    (address_ready),
         .input_payload  (execution_input[PORT_P2]),
-        .segment_selector(p2_seg.selector),
-        .segment_base   (p2_seg.base),
-        .segment_limit  (p2_seg.limit),
-        .segment_access (p2_seg.access),
+        .segment_selector(p2_seg_eff.selector),
+        .segment_base   (p2_seg_eff.base),
+        .segment_limit  (p2_seg_eff.limit),
+        .segment_access (p2_seg_eff.access),
         .ldtr_usable    (ldtr_usable),
         .align_check    (align_check),
         .df,
@@ -414,6 +424,7 @@ module agu
         .committed_cs       (committed_cs_rec),
         .committed_ss_b     (committed_ss_b_bit),
         .active_cs          (active_cs_rec),
+        .active_ldtr        (active_ldtr_rec),
         .active_ldtr_usable (ldtr_usable),
         .prepared           (segment_prepared),
         .owned              (segment_owned),
@@ -442,6 +453,7 @@ module agu
         .seg_fp_dbase_we,
         .seg_fp_sel_data,
         .seg_fp_dbase_data,
+        .busy               (segment_busy),
         .drained            (segment_drained)
     );
 endmodule

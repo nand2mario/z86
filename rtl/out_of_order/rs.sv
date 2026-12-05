@@ -67,10 +67,24 @@ module rs
     input uop_tag_t md_wake_tag = '0,
     input logic eu_bypass3_valid = 1'b0,
     input writeback_t eu_bypass3_payload = '0,
+    input logic load_spec_wake_valid = 1'b0,
+    input uop_tag_t load_spec_wake_tag = '0,
+    input logic eu_bypass4_valid = 1'b0,
+    input uop_tag_t eu_bypass4_tag = '0,
+    input logic [31:0] eu_bypass4_data = 32'd0,
 
     // Stage-31 resource state and simulation membership checks.
     input logic flags_state_busy,
     input uop_tag_t flags_state_tag,
+    input logic pe_mode = 1'b0,
+    input logic serial_active = 1'b0,
+    input uop_tag_t serial_start_tag = '0,
+    input logic wb_p0_valid = 1'b0,
+    input uop_tag_t wb_p0_tag = '0,
+    input logic seg_busy = 1'b0,
+    input logic spec_microbr_inflight = 1'b0,
+    input logic cache_maint_busy = 1'b0,
+    output logic has_spec_microbr,
     input uop_tag_t rob_oldest_tag,
     input logic md_ready,
     input logic md_reserved,
@@ -83,6 +97,7 @@ module rs
     output uop_tag_t dispatch_tag[DISPATCH_PORTS],
     output logic [5:0] dispatch_macro_slot_p1,
     output logic [5:0] next_dispatch_macro_slot_p1,
+    output logic       dispatch_br_valid,
     input uop_tag_t dispatch_macro[DISPATCH_PORTS],
     input logic [DISPATCH_PORTS-1:0] dispatch_live,
     input logic [31:0] macro_dispatch_nextip,
@@ -147,8 +162,8 @@ module rs
     logic [NS-1:0] early_match_a, early_match_b, early_match_f;
     logic [NS-1:0] wb_early_match_a, wb_early_match_b, wb_early_match_f;
     logic [NS-1:0] ld_early_match_a, ld_early_match_b, ld_early_match_f;
-    logic [6:0] early_sources_valid;
-    writeback_t early_sources_payload[7];
+    logic [7:0] early_sources_valid;
+    writeback_t early_sources_payload[8];
     logic [4:0] p0_resident_count, p1_resident_count;
     logic signed [5:0] port_load_diff;
     logic [2:0] dual_port_assign_p1;
@@ -213,6 +228,9 @@ module rs
         early_sources_valid[6]   = md_wake_valid;
         early_sources_payload[6] = '0;
         early_sources_payload[6].tag = md_wake_tag;
+        early_sources_valid[7]   = L1D_VIPT_FAST_HIT_EN && load_spec_wake_valid;
+        early_sources_payload[7] = '0;
+        early_sources_payload[7].tag = load_spec_wake_tag;
     end
 
     // 21/22 install, 31 selection and 32 release share the resident row identity.
@@ -227,7 +245,8 @@ module rs
     rs_buffer #(.LANES(RENAME_LANES), .LANE_BITS(2),
                 .PREVIEW_PORTS(3), .PORT1_32BIT(1'b1), .WB_LANE1_32BIT(WB_LANES == 3),
                 .USE_REG_AGU_BYPASS(WB_LANES >= 2), .AGU_LD_BYPASS(RS_AGU_LD_BYPASS),
-                .SHARED_AGU(SHARED_AGU)) buffer (
+                .SHARED_AGU(SHARED_AGU),
+                .CIRCULAR_ALLOC(1'b0)) buffer (
         .clk,
         .reset_n              (reset_n && !init_valid),
         .clear                (rat_clear),
@@ -264,6 +283,9 @@ module rs
         .eu_bypass2_int_data,
         .eu_bypass3_valid,
         .eu_bypass3_payload,
+        .eu_bypass4_valid,
+        .eu_bypass4_tag,
+        .eu_bypass4_data,
         .preview_index        (rs_preview_indices),
         .dispatch_read_index  (dispatch_index),
         .dispatch_control_lane(dispatch_control_lane),
@@ -284,7 +306,7 @@ module rs
 
     // Fig. 14 CAM logic 1420 and bypass logic 1450: WB tag and early/bypass
     // wakeup identities ("Internal Pdst") against every stored PSrc.
-    rs_cam #(.EARLY_SOURCES(7), .WB_EARLY_SOURCES(3), .EARLY_FAULT_FREE(1'b1), .NARROW_TAG_CAM(1'b1)) cam (
+    rs_cam #(.EARLY_SOURCES(8), .WB_EARLY_SOURCES(3), .EARLY_FAULT_FREE(1'b1), .NARROW_TAG_CAM(1'b1)) cam (
         .resident       (rs_entries),
         .wb_valid       (wb_valid),
         .wb_payload     (wb_payload),
@@ -312,12 +334,25 @@ module rs
         .clk,
         .reset_n,
         .init_valid,
+        .clear (rat_clear),
         .faulted,
         .halted,
         .recovery_active,
         .recovery_cutoff,
         .flags_state_busy,
         .flags_state_tag,
+        .pe_mode,
+        .serial_active,
+        .serial_start_tag,
+        .wb_p0_valid,
+        .wb_p0_tag,
+        .mem_slot_busy ((execution_valid[PORT_P2] && !execution_kill[PORT_P2]) ||
+                        (!SHARED_AGU && execution_valid[PORT_P3] && !execution_kill[PORT_P3])),
+        .seg_busy (seg_busy || (execution_valid[PORT_P2] && !execution_kill[PORT_P2] &&
+                                is_agu_segment_op(execution_payload[PORT_P2].u.kind, execution_payload[PORT_P2].u.op))),
+        .spec_microbr_inflight,
+        .cache_maint_busy,
+        .has_spec_microbr,
         .oldest_tag (rob_oldest_tag),
         .md_ready,
         .md_reserved,
@@ -346,6 +381,7 @@ module rs
         .rs_schedule_ready,
         .rs_schedule_ready_early,
         .rs_release,
+        .p0_capture     (execution_capture[PORT_P0]),
         .rs_live (issue_live),
         .dispatch_valid,
         .dispatch_index,
@@ -374,7 +410,10 @@ module rs
     rs_scheduler #(
         .ENTRIES          (NS),
         .PORTS            (DISPATCH_PORTS),
-        .PORT_ACTIVE_MASK ({1'b1, !SHARED_AGU, 1'b1, !SINGLE_ALU, 1'b1})
+        .GROUP_SIZE       (2),
+        .PORT_ACTIVE_MASK ({1'b1, !SHARED_AGU, 1'b1, !SINGLE_ALU, 1'b1}),
+        .MAX_AGE          (7),
+        .RR_TIEBREAK      (1'b0)
     ) scheduler (
         .clk,
         .reset_n,
@@ -466,6 +505,7 @@ module rs
     // 31L -> 32H: pre-register branch-port (P1, or P0 when SINGLE_ALU=1) macro_table slot
     // alongside dispatch_index and export next-cycle Stage-31L slot for macro_table sync BRAM reads.
     localparam int BR_PORT = SINGLE_ALU ? PORT_P0 : PORT_P1;
+    assign dispatch_br_valid = dispatch_valid[BR_PORT];
     assign next_dispatch_macro_slot_p1 = (!reset_n || init_valid) ? 6'd0 :
         ((rs_selected_valid[BR_PORT] && dispatch_ready[BR_PORT]) ?
             rs_macro_slot[rs_selected[BR_PORT]] : dispatch_macro_slot_p1);
@@ -519,19 +559,19 @@ module rs
             idx = dispatch_index[p];
             if (execution_capture[p]) begin
                 if (agu_ld_bypass_a_q[k])
-                    assert (eu_bypass2_int_valid && eu_bypass2_int_tag == rs_entries[idx].a.tag)
+                    assert (eu_bypass2_int_valid && buffer.src_tag_eq(rs_entries[idx].a.tag, eu_bypass2_int_tag))
                         else $fatal(1, "Pre-registered AGU A load-bypass missed live load payload");
                 else
                     assert (agu_wb_sel_a_q[k] == (rs_entries[idx].a.ready ? '0 : wb_match_a[idx]))
                         else $fatal(1, "Pre-registered AGU A bypass select diverged from WB CAM");
                 if (agu_ld_bypass_b_q[k])
-                    assert (eu_bypass2_int_valid && eu_bypass2_int_tag == rs_entries[idx].b.tag)
+                    assert (eu_bypass2_int_valid && buffer.src_tag_eq(rs_entries[idx].b.tag, eu_bypass2_int_tag))
                         else $fatal(1, "Pre-registered AGU B load-bypass missed live load payload");
                 else
                     assert (agu_wb_sel_b_q[k] == (rs_entries[idx].b.ready ? '0 : wb_match_b[idx]))
                         else $fatal(1, "Pre-registered AGU B bypass select diverged from WB CAM");
                 if (agu_ld_bypass_f_q[k])
-                    assert (eu_bypass2_int_valid && eu_bypass2_int_tag == rs_entries[idx].f.tag)
+                    assert (eu_bypass2_int_valid && buffer.src_tag_eq(rs_entries[idx].f.tag, eu_bypass2_int_tag))
                         else $fatal(1, "Pre-registered AGU F load-bypass missed live load payload");
                 else
                     assert (agu_wb_sel_f_q[k] == (rs_entries[idx].f.ready ? 1'b0 : (|wb_match_f[idx])))

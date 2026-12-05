@@ -343,6 +343,7 @@ CREGS: dict[str, int] = {
     "CR_BIOS_SIGN_LO": 0x116,
     "CR_BIOS_SIGN_HI": 0x117,
     "CR_FP_DP": 0x134,
+    "CR_CACHE_CMD": 0x150,
     "CR_TLB_FLUSH": 0x154,
     "CR_MTRRCAP": 0x178,
     "CR_MCG_CAP": 0x179,
@@ -367,6 +368,14 @@ CREGS: dict[str, int] = {
     "CR_FP_CW": 0x1D8,
     "FP_CONTROL_WORD": 0x1D8,
     "CR_DEBUGCTL": 0x1D9,
+}
+
+# SIGEVENT special immediate codes (9-bit, synced with rtl/z86_pkg.sv)
+SIGEVENTS: dict[str, int] = {
+    "SIGEVENT_TASK_EIP_92": 0x05C,
+    "SIGEVENT_SYNC_98": 0x062,
+    "SIGEVENT_ITLB_FLUSH_204": 0x0CC,
+    "SIGEVENT_COMPLETE_231": 0x0E7,
 }
 
 X87_CHECK_MODES: dict[str, int] = {

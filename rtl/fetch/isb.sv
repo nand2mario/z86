@@ -64,6 +64,7 @@ module isb
     input  logic [31:0] head_linear,
     input  logic [31:0] next_line,
     input  logic [31:0] next_linear,
+    input  logic [31:0] next2_block_pc,
     input  logic [31:0] next2_line,
     input  logic [31:0] redirect_head,
     input  logic [31:0] redirect_next,
@@ -112,7 +113,9 @@ module isb
     // stage-13 marks in (accepted only for matching line IDs).
     output fetch_state_t state_view,
     input  logic        mark_busy,          // A marking pass is in flight; the cursor is spoken for.
+    input  logic        ild_carry_active,   // Registered ILD scan/result/carry active (breaks capture loop).
     input  fetch_mark_result_t mark_result,
+    output logic        response_marks_hit, // Suppress same-edge ILD capture when cached marks install.
 
     // Instruction cache 420 stand-in: stage-11 VIPT lookup, stage-12
     // request, stage-13 response. Old-epoch fills drain without reviving
@@ -124,11 +127,13 @@ module isb
     input  logic         request_ready,
     output logic [31:0]  request_address,
     output logic [31:0]  request_id,        // Epoch/slot identity; pairs a fill with its owner.
+    output logic         request_bypass,
     input  logic         response_valid,
     output logic         response_ready,
     input  logic [31:0]  response_id,
     input  logic [127:0] response_data,
-    input  ild_byte_pre_t [15:0] response_pre = '0
+    input  ild_byte_pre_t [15:0] response_pre = '0,
+    input  icache_mark_line_t    response_marks
 );
     localparam int HALVES = FETCH_HALVES;
     localparam int LINES = FETCH_LINES;
@@ -146,11 +151,16 @@ module isb
     // 13: write-once / CE-only line bytes, predecode, BTB payload, and ILD marks,
     // decoupled from `state_d` / `redirect_state_d` / `init_valid` / `reset_n` sync-reset
     // muxes (kills the fo=262 `/R` pin bottleneck across ~1,530 ISB payload FFs).
+    (* extract_reset = "no" *) logic [31:0]                   line_base_q[LINES];
+    (* extract_reset = "no" *) logic [31:0]                   line_id_q[LINES];
     (* extract_reset = "no" *) logic [127:0]                  line_data_q[LINES];
     (* extract_reset = "no" *) ild_byte_pre_t [15:0]          line_pre_q[LINES];
     (* extract_reset = "no" *) btb_block_t                    line_pred_q[LINES];
     (* extract_reset = "no" *) instruction_byte_mark_t [15:0] line_marks_q[LINES];
     logic [LINES-1:0]                                         line_marks_any_q, line_marks_any_d;
+    logic                                                     evict_next2_q;
+    (* extract_reset = "no" *) logic [31:0]                   evict_next2_pc_q;
+    logic [1:0]                                               lru_order_q[HALVES], lru_order_d[HALVES];
     logic [LINES-1:0]                                         mark_write_line_c;
     logic [LINES-1:0]                                         redir_is_head_c, redir_is_next_c, redir_is_victim_c;
     logic                                                     redir_keep_marks_c, redir_keep_next_marks_c;
@@ -178,6 +188,8 @@ module isb
             cur_pred[line]       = line_pred_q[line];
             cur_pred[line].valid = state_q.lines[line].prediction.valid;
             cur_marks[line]      = line_marks_any_q[line] ? line_marks_q[line] : '0;
+            state.lines[line].base       = line_base_q[line];
+            state.lines[line].id         = line_id_q[line];
             state.lines[line].data       = line_data_q[line];
             state.lines[line].pre        = line_pre_q[line];
             state.lines[line].prediction = cur_pred[line];
@@ -204,6 +216,7 @@ module isb
         res.pf_error        = is_pf ? pf_err : 4'd0;
         res.marks           = '0;
         res.marks_from_zero = 1'b0;
+        res.marks_cached    = 1'b0;
         return res;
     endfunction
 
@@ -244,7 +257,7 @@ module isb
     // Keep `head_actually_taken` separate from `head_btb_inflight` so
     // `target_slot()` only reclaims `next_line` when a taken branch actually
     // ends inside `head_line` (never evicting `next_line` under a split branch).
-    logic head_actually_taken;
+    logic head_actually_taken, next_valid_btb_nt;
     assign target_line      = a20(state_q.target_raw_lin, a20_enable) & 32'hffff_fff0;
     assign target_next_line = a20(state_q.target_next_raw_lin, a20_enable) & 32'hffff_fff0;
     assign target_btb_inflight =
@@ -253,39 +266,48 @@ module isb
     assign target_next_btb_inflight =
         (btb_request_q.valid && btb_request_q.physical == target_next_line && btb_request_q.pc == state_q.target_next_raw_lin) ||
         (btb_result_owner_q.valid && btb_result_owner_q.physical == target_next_line && btb_result_owner_q.pc == state_q.target_next_raw_lin);
+    // 11/13: evaluate predicted-taken coverage for head, next, and target ISB lines.
     always_comb begin
         logic head_valid_any, head_pred_covers, all_halves_valid, head_btb_inflight;
+        btb_block_t h_slice;
         head_actually_taken = 0;
         head_predicted_taken = 0;
         next_predicted_taken = 0;
+        next_valid_btb_nt = 0;
         target_predicted_taken = 0;
         head_valid_any = 0;
         head_pred_covers = 0;
         all_halves_valid = 1;
+        head_btb_inflight = 0;
+        h_slice = '0;
         for (int half = 0; half < HALVES; half++) begin
             if (!state_q.lines[half].valid) all_halves_valid = 0;
-            if (state_q.lines[half].valid && state_q.lines[half].base == head_line) begin
+            if (state_q.lines[half].valid && line_base_q[half] == head_line) begin
                 head_valid_any = 1;
                 if (btb_result_covers(cur_pred[half], head_linear)) begin
+                    h_slice = btb_slice_for_pc(cur_pred[half], head_linear);
                     head_pred_covers = 1;
-                    if (cur_pred[half].taken) begin
+                    if (h_slice.taken) begin
                         head_actually_taken = 1;
                         head_predicted_taken = 1;
                     end
                 end
             end
-            if (state_q.lines[half].valid && state_q.lines[half].base == next_line &&
-                    btb_result_covers(cur_pred[half], next_linear) &&
-                    cur_pred[half].taken)
-                next_predicted_taken = 1;
-            if (state_q.lines[half].valid && state_q.lines[half].base == target_line &&
+            if (state_q.lines[half].valid && line_base_q[half] == next_line &&
+                    btb_result_covers(cur_pred[half], next_linear)) begin
+                if (btb_slice_for_pc(cur_pred[half], next_linear).taken)
+                    next_predicted_taken = 1;
+                else
+                    next_valid_btb_nt = 1;
+            end
+            if (state_q.lines[half].valid && line_base_q[half] == target_line &&
                     btb_result_covers(cur_pred[half], state_q.target_raw_lin) &&
-                    cur_pred[half].taken)
+                    btb_slice_for_pc(cur_pred[half], state_q.target_raw_lin).taken)
                 target_predicted_taken = 1;
         end
         head_btb_inflight = (btb_request_q.valid && btb_request_q.physical == head_line) ||
                             (btb_result_owner_q.valid && btb_result_owner_q.physical == head_line);
-        if (head_valid_any && !head_pred_covers && all_halves_valid && head_btb_inflight)
+        if ((HALVES <= 2) && head_valid_any && !head_pred_covers && all_halves_valid && head_btb_inflight)
             head_predicted_taken = 1;
     end
 
@@ -302,7 +324,7 @@ module isb
     always_comb begin : precompute_wanted
         for (int half = 0; half < HALVES; half++) begin
             logic [31:0] b;
-            b = state_q.lines[half].base;
+            b = line_base_q[half];
             line_is_head[half]        = (b == head_line);
             line_is_next[half]        = (b == next_line);
             line_is_next2[half]       = (HALVES >= 3) && (b == next2_line);
@@ -315,23 +337,64 @@ module isb
         end
     end
 
+    // Move slot `s` to MRU (`ord[HALVES-1]`), keeping `ord[0]` as the LRU victim.
+    function automatic void touch_isb_lru(
+        inout logic [1:0] ord[HALVES],
+        input logic [1:0] s
+    );
+        logic found;
+        found = 1'b0;
+        for (int i = 0; i < HALVES - 1; i++) begin
+            if (ord[i] == s) found = 1'b1;
+            if (found) ord[i] = ord[i + 1];
+        end
+        ord[HALVES - 1] = s;
+    endfunction
+
     // Non-evicting spare slot for speculative block+2 lookahead: never reclaims
-    // a resident speculative target line (only free or genuinely unwanted halves).
+    // a resident speculative target line (only free or genuinely unwanted halves,
+    // choosing the LRU valid victim so hot CALL/RET callee lines stay resident).
     function automatic int spare_half_clean();
         spare_half_clean = -1;
         for (int half = 0; half < HALVES; half++)
             if (!state_q.lines[half].valid && !state_q.lines[half].pending)
                 return half;
-        for (int half = 0; half < HALVES; half++)
-            if (!state_q.lines[half].pending && !line_wanted[half] && !line_is_next2[half])
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_wanted[half] && !line_is_next2[half])
                 return half;
-        for (int half = 0; half < HALVES; half++)
-            if (!state_q.lines[half].pending && !line_wanted[half])
+        end
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_wanted[half])
                 return half;
+        end
     endfunction
-    assign lookahead2_slot_available = spare_half_clean() >= 0;
+    // Speculative block+2 lookahead freely reclaims ordinary sequential behind-window
+    // halves (`!marks_self_only`), while protecting branch-retained victim halves
+    // (`marks_self_only`, e.g. resident CALL/RET callee lines) until `next_line` is
+    // resident with a resolved not-taken BTB slice.
+    function automatic int lookahead2_half();
+        lookahead2_half = -1;
+        for (int half = 0; half < HALVES; half++)
+            if (!state_q.lines[half].valid && !state_q.lines[half].pending)
+                return half;
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_wanted[half] &&
+                    !line_is_next2[half] && (!state_q.lines[half].marks_self_only || next_valid_btb_nt))
+                return half;
+        end
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_wanted[half] &&
+                    (!state_q.lines[half].marks_self_only || next_valid_btb_nt))
+                return half;
+        end
+    endfunction
+    assign lookahead2_slot_available = lookahead2_half() >= 0;
 
-    // US5630083: refill a free half, else the half entirely behind the window.
+    // US5630083: refill a free half, else the LRU half behind the window.
     // A pending half is never stolen, so an accepted request keeps its slot
     // until its response lands or a redirect drops it.
     function automatic int spare_half();
@@ -340,24 +403,28 @@ module isb
         // A split instruction may need both halves. Reclaim a speculative
         // target rather than deadlock; defer refetching it until ID's grab.
         if (!hold_sequential || (mark_retry_valid && mark_retry_pc == next_pc)) begin
-            for (int half = 0; half < HALVES; half++)
-                if (!state_q.lines[half].pending && !line_is_head[half] && !line_is_next[half])
+            for (int k = 0; k < HALVES; k++) begin
+                automatic int half = int'(lru_order_q[k]);
+                if (half < HALVES && !state_q.lines[half].pending && !line_is_head[half] && !line_is_next[half])
                     return half;
+            end
         end
     endfunction
 
-    // Where a speculative target may land: a spare half, else a non-pending
+    // Where a speculative target may land: a spare half, else the LRU non-pending
     // half this policy allows reclaiming. The request gate and the slot
     // assignment below must agree, or a target can win the next-IP mux with
     // nowhere to go and starve every lower-priority request behind it.
     function automatic int target_slot();
         target_slot = spare_half();
-        for (int half = 0; half < HALVES; half++)
-            if (target_slot < 0 && !state_q.lines[half].pending &&
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (target_slot < 0 && half < HALVES && !state_q.lines[half].pending &&
                     (hold_sequential || ((head_actually_taken ||
                      (stage13_taken && btb_result_owner_q.physical == head_line)) &&
                      !line_is_head[half])))
                 target_slot = half;
+        end
     endfunction
     assign target_slot_available = target_slot() >= 0;
 
@@ -370,21 +437,27 @@ module isb
         for (int half = 0; half < HALVES; half++)
             if (!state_q.lines[half].valid && !state_q.lines[half].pending)
                 return half;
-        for (int half = 0; half < HALVES; half++)
-            if (!state_q.lines[half].pending && !line_wanted[half] && !line_is_next2[half])
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_wanted[half] && !line_is_next2[half])
                 return half;
-        for (int half = 0; half < HALVES; half++)
-            if (!state_q.lines[half].pending && !line_wanted[half])
+        end
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_wanted[half])
                 return half;
-        for (int half = 0; half < HALVES; half++)
-            if (!state_q.lines[half].pending && !line_is_target[half] &&
+        end
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int half = int'(lru_order_q[k]);
+            if (half < HALVES && !state_q.lines[half].pending && !line_is_target[half] &&
                 (hold_sequential || (head_actually_taken && !line_is_head[half])))
                 return half;
+        end
     endfunction
     assign target_next_slot_available = target_next_slot() >= 0;
 
     logic [31:0] itlb_physical, stage12_phys_now, held_phys_addr_q;
-    logic        itlb_hit, itlb_miss, held_pf_complete, held_phys_valid_q;
+    logic        itlb_hit, itlb_miss, itlb_pcd, itlb_pwt, held_pf_complete, held_phys_valid_q, held_phys_pcd_q;
     logic [3:0]  held_pf_err;
 
     // Precompute redirect line retention and BTB-discovery kill bits from registered
@@ -406,16 +479,18 @@ module isb
         pred_alloc_event = predictor_train &&
             (!predictor_conditional || predictor_taken || predictor_mispredict);
         for (int line = 0; line < LINES; line++) begin
-            redir_match_head[line] = retain_blocks && (state_q.lines[line].base == redirect_head);
-            redir_match_next[line] = retain_blocks && (state_q.lines[line].base == redirect_next);
-            line_is_held_id[line]  = (state_q.lines[line].id == state_q.id);
-            line_is_resp_id[line]  = (state_q.lines[line].id == response_id);
+            redir_match_head[line] = retain_blocks && (line_base_q[line] == redirect_head);
+            redir_match_next[line] = retain_blocks && (line_base_q[line] == redirect_next);
+            line_is_held_id[line]  = (line_id_q[line] == state_q.id);
+            line_is_resp_id[line]  = (line_id_q[line] == response_id);
             line_pred_train_kill[line] = pred_alloc_event &&
                 (cur_pred[line].linear_base[31:4] == predictor_pc[31:4]) &&
+                (predictor_pc[3:0] >= cur_pred[line].lookup_offset) &&
                 !cur_pred[line].hit_marks[predictor_pc[3:0]];
         end
         btb_res_train_kill = pred_alloc_event &&
             (btb_result_q.linear_base[31:4] == predictor_pc[31:4]) &&
+            (predictor_pc[3:0] >= btb_result_q.lookup_offset) &&
             !btb_result_q.hit_marks[predictor_pc[3:0]];
         stage12_pf_train_kill = pred_alloc_event &&
             (stage12_linear_q[31:4] == predictor_pc[31:4]);
@@ -449,19 +524,20 @@ module isb
                 (!redir_head_resident || valid_after_resp)) begin
                 redir_head_resident    = 1'b1;
                 redir_head_slot        = line;
-                redir_head_resident_id = state_q.lines[line].id;
+                redir_head_resident_id = line_id_q[line];
             end
         end
         // Prefer an empty/non-victim slot that does not hold `redirect_next`;
-        // otherwise reclaim any victim slot (never evicting `redirect_next`).
+        // otherwise reclaim the LRU victim slot (never evicting `redirect_next`).
         for (int line = 0; line < LINES; line++) begin
             if (!alloc_found && !next_slot_mask[line] && !victim_mask[line]) begin
                 redir_alloc_slot = line;
                 alloc_found      = 1'b1;
             end
         end
-        for (int line = 0; line < LINES; line++) begin
-            if (!alloc_found && !next_slot_mask[line]) begin
+        for (int k = 0; k < HALVES; k++) begin
+            automatic int line = int'(lru_order_q[k]);
+            if (!alloc_found && line < LINES && !next_slot_mask[line]) begin
                 redir_alloc_slot = line;
                 alloc_found      = 1'b1;
             end
@@ -493,7 +569,7 @@ module isb
             // Pending requests keep their identities until completion.
             slot = target_slot();
         end else if (selected.lookahead2) begin
-            slot = spare_half_clean();
+            slot = lookahead2_half();
         end else slot = spare_half();
 
         if (selected.valid && reset_n && !init_valid && !stop_fetch &&
@@ -502,7 +578,7 @@ module isb
             if (resident_slot >= 0) begin
                 btb_request_d.valid = 1;
                 btb_request_d.id = redirect_valid ? redir_head_resident_id :
-                    state_q.lines[resident_slot].id;
+                    line_id_q[resident_slot];
             end else if (slot >= 0 && (!redirect_valid || redirect_state_d.epoch != 0)) begin
                 candidate_valid = 1;
                 candidate_slot = slot;
@@ -549,17 +625,22 @@ module isb
         .linear       (stage12_linear_q),
         .physical     (itlb_physical),
         .hit          (itlb_hit),
-        .miss         (itlb_miss)
+        .miss         (itlb_miss),
+        .pcd          (itlb_pcd),
+        .pwt          (itlb_pwt)
     );
+    wire unused_itlb_pwt = itlb_pwt;
     assign stage12_phys_now = a20(itlb_physical, stage12_a20_q) & 32'hfffffff0;
-    // 12: hold translated physical address stable once presented under I-cache backpressure.
+    // 12: hold translated physical address and PCD stable once presented under I-cache backpressure.
     always_ff @(posedge clk) begin
         if (!reset_n || init_valid || !state_q.held || (request_valid && request_ready)) begin
             held_phys_valid_q <= 1'b0;
             held_phys_addr_q  <= 32'd0;
+            held_phys_pcd_q   <= 1'b0;
         end else if (!held_phys_valid_q && itlb_hit) begin
             held_phys_valid_q <= 1'b1;
             held_phys_addr_q  <= stage12_phys_now;
+            held_phys_pcd_q   <= itlb_pcd;
         end
     end
     wire pmh_i_req_v = state_q.held && !held_phys_valid_q && reset_n && !init_valid &&
@@ -580,6 +661,7 @@ module isb
     assign request_valid = state_q.held && reset_n && !init_valid && (held_phys_valid_q || itlb_hit);
     assign request_address = held_phys_valid_q ? held_phys_addr_q : stage12_phys_now;
     assign request_id = state_q.id;
+    assign request_bypass = held_phys_valid_q ? held_phys_pcd_q : itlb_pcd;
     assign response_ready = 1;
 
     (* max_fanout = 32 *) logic [31:0] btb_lookup_pc_q;
@@ -607,8 +689,8 @@ module isb
         btb_owner_valid = 0;
         for (int line = 0; line < LINES; line++)
             if ((state_q.lines[line].valid || state_q.lines[line].pending) &&
-                    state_q.lines[line].base == btb_result_owner_q.physical &&
-                    state_q.lines[line].id == btb_result_owner_q.id)
+                    line_base_q[line] == btb_result_owner_q.physical &&
+                    line_id_q[line] == btb_result_owner_q.id)
                 btb_owner_valid = 1;
     end
     logic stage13_taken_raw;
@@ -657,7 +739,7 @@ module isb
             line_from_zero_res[line] = state_q.lines[line].marks_from_zero;
             if (mark_result_valid && !mark_target_stale && mark_result.has_block_marks &&
                     state_q.lines[line].valid && mark_result.block_sel[line] &&
-                    state_q.lines[line].id[5:0] == mark_result.block_id[5:0]) begin
+                    line_id_q[line][5:0] == mark_result.block_id[5:0]) begin
                 mark_write_line_c[line] = 1'b1;
                 fresh_marks = (state_q.lines[line].mark_epoch != res_epoch) ||
                               (mark_result.target && mark_result.restart);
@@ -675,16 +757,35 @@ module isb
     end
 
     // Preserve broader [old.lookup_offset .. new.lookup_offset-1] BTB coverage when a
-    // resident line is re-probed at a higher offset and no taken branch existed below it.
+    // resident line is re-probed at a higher offset: including merging an earlier single
+    // non-RET taken branch from `old_p` ahead of `new_p`'s later non-RET taken branches.
     function automatic btb_block_t merge_btb_result(input btb_block_t old_p, input btb_block_t new_p);
         merge_btb_result = new_p;
         if (old_p.valid && new_p.valid &&
                 old_p.linear_base == new_p.linear_base &&
                 old_p.lookup_offset < new_p.lookup_offset &&
-                (!old_p.taken || old_p.end_offset >= new_p.lookup_offset) &&
                 old_p.kind != 2'b01 && new_p.kind != 2'b01) begin
-            merge_btb_result.lookup_offset = old_p.lookup_offset;
-            merge_btb_result.hit_marks     = old_p.hit_marks | new_p.hit_marks;
+            if (!old_p.taken || old_p.end_offset >= new_p.lookup_offset) begin
+                merge_btb_result.lookup_offset = old_p.lookup_offset;
+                merge_btb_result.hit_marks     = old_p.hit_marks | new_p.hit_marks;
+            end else if ((DECODE_WIDTH > 1) && old_p.kind[1] && !old_p.taken2 && !old_p.has_more_taken && !new_p.taken3 &&
+                         (!new_p.taken || new_p.kind[1])) begin
+                merge_btb_result.lookup_offset  = old_p.lookup_offset;
+                merge_btb_result.hit_marks      = old_p.hit_marks | new_p.hit_marks;
+                merge_btb_result.taken          = 1'b1;
+                merge_btb_result.end_offset     = old_p.end_offset;
+                merge_btb_result.kind           = old_p.kind;
+                merge_btb_result.target         = old_p.target;
+                merge_btb_result.taken2         = new_p.taken;
+                merge_btb_result.end_offset2    = new_p.end_offset;
+                merge_btb_result.kind2          = new_p.kind;
+                merge_btb_result.target2        = new_p.target;
+                merge_btb_result.taken3         = new_p.taken2;
+                merge_btb_result.end_offset3    = new_p.end_offset2;
+                merge_btb_result.kind3          = new_p.kind2;
+                merge_btb_result.target3        = new_p.target2;
+                merge_btb_result.has_more_taken = new_p.has_more_taken;
+            end
         end
     endfunction
 
@@ -693,6 +794,7 @@ module isb
         btb_block_t tagged_btb_result;
         tagged_btb_result = btb_result_q;
         tagged_btb_result.rsb_spec_applied = spec_rsb_push || spec_rsb_pop;
+        tagged_btb_result.rsb_spec_offset  = btb_result_q.end_offset;
         state_view = state_q;
         state_view.pc = next_pc;
         // Stage 13 prediction can accompany registered bytes/ILD marks into
@@ -700,6 +802,8 @@ module isb
         // below; the bypass avoids an extra wait when a resident block is
         // re-probed from a new starting byte.
         for (int line = 0; line < LINES; line++) begin
+            state_view.lines[line].base            = line_base_q[line];
+            state_view.lines[line].id              = line_id_q[line];
             state_view.lines[line].data            = line_data_q[line];
             state_view.lines[line].pre             = line_pre_q[line];
             state_view.lines[line].prediction      = cur_pred[line];
@@ -710,10 +814,77 @@ module isb
         end
         if (btb_result_owner_q.valid && !predictor_clear)
             for (int line = 0; line < LINES; line++)
-                if (state_q.lines[line].id == btb_result_owner_q.id &&
-                        state_q.lines[line].base == btb_result_owner_q.physical &&
+                if (line_id_q[line] == btb_result_owner_q.id &&
+                        line_base_q[line] == btb_result_owner_q.physical &&
                         (state_q.lines[line].valid || state_q.lines[line].pending))
                     state_view.lines[line].prediction = merge_btb_result(cur_pred[line], tagged_btb_result);
+    end
+
+    // 13: evaluate L1I BRAM mark-cache hit on arriving response_valid (Stage 13, FULL profile).
+    // Installs cached marks directly into line_marks_q in the same cycle as line_data_q,
+    // skipping the 2-cycle ILD pass on repeated L1I hits (0 extra mux depth on IFBR).
+    instruction_byte_mark_t [15:0] resp_unpacked_marks;
+    logic [LINES-1:0]              resp_mark_line;
+    logic                          resp_hit_seq, resp_hit_tgt, resp_hit_refetch;
+    logic [4:0]                    resp_mark_adv;
+    always_comb begin : eval_response_marks
+        logic [31:0] mark_line_now;
+        logic [3:0]  mark_off_now, tgt_off_now, head_off_now;
+        logic        mc_mode_ok, head_ends_clean;
+        resp_unpacked_marks = '0;
+        for (int bi = 0; bi < 16; bi++) begin
+            resp_unpacked_marks[bi].start  = response_marks.start[bi];
+            resp_unpacked_marks[bi].opcode = response_marks.opcode[bi];
+            resp_unpacked_marks[bi].last   = response_marks.last[bi];
+        end
+        mark_line_now = a20(state_q.mark_raw_lin, a20_enable) & 32'hffff_fff0;
+        mark_off_now  = state_q.mark_raw_lin[3:0];
+        tgt_off_now   = state_q.target_raw_lin[3:0];
+        head_off_now  = head_linear[3:0];
+        head_ends_clean = 1'b0;
+        for (int l = 0; l < LINES; l++) begin
+            if (state_q.lines[l].valid && line_is_head[l] && line_marks_any_q[l] &&
+                    state_q.lines[l].mark_epoch == state_q.mark_epoch &&
+                    !state_q.lines[l].marks_self_only && cur_marks[l][15].last)
+                head_ends_clean = 1'b1;
+        end
+        mc_mode_ok    = L1I_MARK_CACHE_EN && (ILD_SCAN_BYTES == 16) &&
+            response_valid && !redirect_valid && response_marks.valid &&
+            (response_marks.code32 == code32) &&
+            (code32 || (state_q.mark_pc[15:4] != 12'hfff && state_q.target_pc[15:4] != 12'hfff));
+        resp_mark_line   = '0;
+        resp_hit_seq     = 1'b0;
+        resp_hit_tgt     = 1'b0;
+        resp_hit_refetch = 1'b0;
+        resp_mark_adv    = 5'd0;
+        if (mc_mode_ok) begin
+            for (int line = 0; line < LINES; line++) begin
+                if (state_q.lines[line].pending && line_is_resp_id[line]) begin
+                    if (!ild_carry_active && !line_is_next2[line] &&
+                            (line_base_q[line] == mark_line_now) &&
+                            response_marks.start[mark_off_now] &&
+                            ({1'b0, mark_off_now} < response_marks.marked_end)) begin
+                        resp_hit_seq         = 1'b1;
+                        resp_mark_line[line] = 1'b1;
+                        resp_mark_adv        = response_marks.marked_end - {1'b0, mark_off_now};
+                    end else if (state_q.target_valid && line_is_target[line] &&
+                            !stage13_taken && !(prefetch_valid && prefetch_pc != state_q.target_pc) &&
+                            response_marks.start[tgt_off_now] &&
+                            ({1'b0, tgt_off_now} < response_marks.marked_end)) begin
+                        resp_hit_tgt         = 1'b1;
+                        resp_mark_line[line] = 1'b1;
+                    end else if (!ild_carry_active &&
+                            ((line_is_head[line] && response_marks.start[head_off_now] &&
+                              ({1'b0, head_off_now} < response_marks.marked_end)) ||
+                             (line_is_next[line] && head_ends_clean && response_marks.start[0] &&
+                              response_marks.marked_end == 5'd16))) begin
+                        resp_hit_refetch     = 1'b1;
+                        resp_mark_line[line] = 1'b1;
+                    end
+                end
+            end
+        end
+        response_marks_hit = resp_hit_seq || resp_hit_tgt || resp_hit_refetch;
     end
 
     // 13: select fresh response control alongside the retained ISB half.
@@ -727,8 +898,20 @@ module isb
             for (int line = 0; line < LINES; line++)
                 if (state_q.lines[line].pending && line_is_resp_id[line]) begin
                     fill_view.lines[line] = install_filled_line(state_q.lines[line], 1'b0, 4'd0);
-                    fill_marks_any[line]  = 1'b0;
-                    fill_view.target_mark_attempted = 1'b0;
+                    if (resp_mark_line[line]) begin
+                        fill_marks_any[line]                 = 1'b1;
+                        fill_view.lines[line].marks_cached   = 1'b1;
+                        fill_view.lines[line].mark_epoch     = (resp_hit_seq || resp_hit_refetch) ? state_q.mark_epoch
+                                                                                                  : (state_q.mark_epoch + 2'd1);
+                        fill_view.lines[line].marks_from_zero = response_marks.start[0];
+                        fill_view.lines[line].marks_self_only = (response_marks.marked_end != 5'd16);
+                        fill_view.target_mark_attempted       = resp_hit_tgt ? (response_marks.marked_end == 5'd16) : 1'b0;
+                        if (resp_hit_tgt && (response_marks.marked_end != 5'd16))
+                            fill_view.target_next_rescan = 1'b1;
+                    end else begin
+                        fill_marks_any[line]            = 1'b0;
+                        fill_view.target_mark_attempted = 1'b0;
+                    end
                     if (line_is_target_next[line]) fill_view.target_next_rescan = 1'b1;
                 end
         if (held_pf_complete)
@@ -777,7 +960,7 @@ module isb
             if (mark_result_valid && !mark_target_stale && !redirect_valid) begin
                 for (int line = 0; line < LINES; line++) begin
                     block_current = mark_result.block_sel[line] &&
-                        state_q.lines[line].id[5:0] == mark_result.block_id[5:0];
+                        line_id_q[line][5:0] == mark_result.block_id[5:0];
                     if (state_q.lines[line].valid && block_current) begin
                         mark_current = 1;
                         if (mark_result.has_block_marks) begin
@@ -797,6 +980,9 @@ module isb
                     state_d.target_mark_attempted = 1;
                     if (mark_result.rescan) state_d.target_next_rescan = 0;
                 end
+            end else if (resp_hit_seq) begin
+                state_d.mark_pc = fetch_offset_mask(state_q.mark_pc + {27'd0, resp_mark_adv}, code32);
+                mark_advance    = {11'd0, resp_mark_adv};
             end
             // Mux target PC before a single `set_spec_target` call (`stage13_taken` wins over `prefetch_valid`).
             if (stage13_taken || (prefetch_valid && !redirect_valid))
@@ -813,8 +999,8 @@ module isb
             end
             if (btb_result_owner_q.valid && !redirect_valid && !predictor_clear) begin
                 for (int line = 0; line < LINES; line++)
-                    if (state_d.lines[line].id == btb_result_owner_q.id &&
-                            state_d.lines[line].base == btb_result_owner_q.physical &&
+                    if (line_id_q[line] == btb_result_owner_q.id &&
+                            line_base_q[line] == btb_result_owner_q.physical &&
                             (state_d.lines[line].valid || state_d.lines[line].pending)) begin
                         state_d.lines[line].prediction.valid = btb_res_train_kill ? 1'b0 : btb_result_q.valid;
                     end
@@ -829,9 +1015,12 @@ module isb
                 state_d.id = candidate_id;
                 state_d.lines[candidate_slot] = clear_line_ctrl(state_d.lines[candidate_slot]);
                 state_d.lines[candidate_slot].pending = 1'b1;
-                state_d.lines[candidate_slot].base    = candidate_address;
-                state_d.lines[candidate_slot].id      = candidate_id;
                 line_marks_any_d[candidate_slot]      = 1'b0;
+            end
+            // 13H: apply 1-cycle registered `next2_line` mark-cache eviction rewind so late
+            // `candidate_valid` (`pointer_logic -> nextip -> itlb`) never feeds `mark_pc -> mark_raw_lin`.
+            if (L1I_MARK_CACHE_EN && evict_next2_q) begin
+                state_d.mark_pc = evict_next2_pc_q;
             end
             if (response_valid) begin
                 state_d.outstanding = state_d.outstanding - 3'd1;
@@ -857,6 +1046,13 @@ module isb
                 end
             end
             if (state_d.epoch == 0 && state_d.outstanding == 0 && !state_d.held) state_d.epoch = 1;
+            // 13H: compute `mark_raw_lin` and `mark_next_raw_lin` in parallel with
+            // `redirect_state` so late `redirect_valid` drives only a 2:1 mux, not 4 CARRY8s.
+            mark_off_m                = fetch_offset_mask(state_d.mark_pc, code32);
+            state_d.mark_raw_lin      = cs_base + mark_off_m;
+            mark_lin_p16              = eff_cs_base_p16 + mark_off_m;
+            state_d.mark_next_raw_lin = fast_succ_linear(state_d.mark_pc, cs_base, eff_cs_base_p16,
+                                                         state_d.mark_raw_lin, mark_lin_p16, code32);
         end
         if (redirect_valid) begin
             state_d = redirect_state_d;
@@ -879,8 +1075,6 @@ module isb
                     if (line == redir_alloc_slot) begin
                         state_d.lines[line] = clear_line_ctrl(state_d.lines[line]);
                         state_d.lines[line].pending = 1;
-                        state_d.lines[line].base = candidate_address;
-                        state_d.lines[line].id = candidate_id;
                         line_marks_any_d[line] = 1'b0;
                     end
                 end
@@ -892,13 +1086,6 @@ module isb
                     state_d.lines[line] = clear_line_ctrl(state_d.lines[line]);
                     line_marks_any_d[line] = 1'b0;
                 end
-        // 13H: compute `mark_raw_lin` and `mark_next_raw_lin` via 2 parallel adders
-        // (`fast_succ_linear`) instead of 3 serial adders (`fetch_successor_block_pc` + `cs_base`).
-        mark_off_m                = fetch_offset_mask(state_d.mark_pc, code32);
-        state_d.mark_raw_lin      = cs_base + mark_off_m;
-        mark_lin_p16              = eff_cs_base_p16 + mark_off_m;
-        state_d.mark_next_raw_lin = fast_succ_linear(state_d.mark_pc, cs_base, eff_cs_base_p16,
-                                                     state_d.mark_raw_lin, mark_lin_p16, code32);
     end
 
     // ---- Correction: redirect state and the ISB register ---------------------
@@ -910,6 +1097,7 @@ module isb
         logic keep_marks, keep_next_marks, head_valid, head_self_only, head_has_last_from_redir;
         logic [1:0] retained_epoch, head_epoch;
         instruction_byte_mark_t [15:0] head_marks;
+        logic [31:0] redir_off_m, redir_lin_p16;
 
         redirect_state_d = state_q;
         for (int line = 0; line < LINES; line++)
@@ -945,8 +1133,11 @@ module isb
         end
 
         redirect_state_d.mark_pc = redirect_pc;
-        redirect_state_d.mark_raw_lin = 32'd0;
-        redirect_state_d.mark_next_raw_lin = 32'd0;
+        redir_off_m              = fetch_offset_mask(redirect_pc, code32);
+        redirect_state_d.mark_raw_lin = cs_base + redir_off_m;
+        redir_lin_p16                 = eff_cs_base_p16 + redir_off_m;
+        redirect_state_d.mark_next_raw_lin = fast_succ_linear(redirect_pc, cs_base, eff_cs_base_p16,
+                                                              redirect_state_d.mark_raw_lin, redir_lin_p16, code32);
         redirect_state_d.epoch = (state_q.epoch == EPOCH_LIMIT || state_q.epoch == 0) ? 0 : state_q.epoch + 1;
         redirect_state_d.target_valid = 0;
         redirect_state_d.target_epoch = state_q.target_epoch + 5'd1;
@@ -1038,9 +1229,13 @@ module isb
             redirect_state_d.epoch = 1;
     end
 
-    // 13: CE-only line bytes, predecode, BTB payload, and ILD marks capture (no sync reset/init).
+    // 13: CE-only line base/id, bytes, predecode, BTB payload, and ILD marks capture (no sync reset/init).
     always_ff @(posedge clk) begin : line_payload_regs
         for (int line = 0; line < LINES; line++) begin
+            if (candidate_valid && (redirect_valid ? (line == redir_alloc_slot) : (line == candidate_slot))) begin
+                line_base_q[line] <= candidate_address;
+                line_id_q[line]   <= candidate_id;
+            end
             if (response_valid && state_q.lines[line].pending && line_is_resp_id[line]) begin
                 line_data_q[line] <= response_data;
                 line_pre_q[line]  <= eff_response_pre;
@@ -1051,11 +1246,13 @@ module isb
             end
             if (mark_write_line_c[line]) begin
                 line_marks_q[line] <= line_marks_res[line];
+            end else if (resp_mark_line[line]) begin
+                line_marks_q[line] <= resp_unpacked_marks;
             end
             if (!redirect_valid) begin
                 if (btb_result_owner_q.valid && !predictor_clear &&
-                        fill_view.lines[line].id == btb_result_owner_q.id &&
-                        fill_view.lines[line].base == btb_result_owner_q.physical &&
+                        line_id_q[line] == btb_result_owner_q.id &&
+                        line_base_q[line] == btb_result_owner_q.physical &&
                         (fill_view.lines[line].valid || fill_view.lines[line].pending)) begin
                     btb_block_t old_p, merged_p;
                     old_p = line_pred_q[line];
@@ -1067,6 +1264,7 @@ module isb
                     end
                     merged_p = merge_btb_result(old_p, btb_result_q);
                     merged_p.rsb_spec_applied = spec_rsb_push || spec_rsb_pop;
+                    merged_p.rsb_spec_offset  = btb_result_q.end_offset;
                     line_pred_q[line] <= merged_p;
                 end else if (held_pf_complete && state_q.lines[line].pending && line_is_held_id[line]) begin
                     line_pred_q[line] <= '{valid: !stage12_pf_train_kill,
@@ -1083,6 +1281,32 @@ module isb
         end
     end
 
+    // 11/13: track 3-slot ISB recency order so cold old caller lines are evicted before
+    // hot callee (`RET`) or loop lines.
+    always_comb begin : update_isb_lru
+        lru_order_d = lru_order_q;
+        if (redirect_valid) begin
+            for (int line = 0; line < HALVES; line++)
+                if (redir_is_next_c[line]) touch_isb_lru(lru_order_d, 2'(line));
+            if (redir_head_resident && redir_head_slot >= 0 && redir_head_slot < HALVES)
+                touch_isb_lru(lru_order_d, 2'(redir_head_slot));
+            if (candidate_valid && redir_alloc_slot >= 0 && redir_alloc_slot < HALVES)
+                touch_isb_lru(lru_order_d, 2'(redir_alloc_slot));
+        end else begin
+            for (int half = 0; half < HALVES; half++)
+                if (state_q.lines[half].valid && line_is_next[half])
+                    touch_isb_lru(lru_order_d, 2'(half));
+            for (int half = 0; half < HALVES; half++)
+                if (state_q.lines[half].valid && line_is_target[half])
+                    touch_isb_lru(lru_order_d, 2'(half));
+            for (int half = 0; half < HALVES; half++)
+                if (state_q.lines[half].valid && line_is_head[half])
+                    touch_isb_lru(lru_order_d, 2'(half));
+            if (candidate_valid && candidate_slot >= 0 && candidate_slot < HALVES)
+                touch_isb_lru(lru_order_d, 2'(candidate_slot));
+        end
+    end
+
     // 13: register the next ISB state (or the redirect's); simulation checks
     // that every response has an owner and the halves stay distinct.
     always_ff @(posedge clk) begin
@@ -1094,6 +1318,8 @@ module isb
             state_q.mark_epoch <= 1;
             state_q.epoch <= 1;
             line_marks_any_q <= '0;
+            evict_next2_q    <= 1'b0;
+            for (int k = 0; k < HALVES; k++) lru_order_q[k] <= 2'(k);
         end else if (init_valid) begin
             logic [31:0] init_off_m, init_lin, init_lin_p16;
             init_off_m   = fetch_offset_mask(init_ip, code32);
@@ -1107,9 +1333,19 @@ module isb
             state_q.mark_epoch <= 1;
             state_q.epoch <= 1;
             line_marks_any_q <= '0;
+            evict_next2_q    <= 1'b0;
+            for (int k = 0; k < HALVES; k++) lru_order_q[k] <= 2'(k);
         end else begin
+            logic evict_next2_hit;
+            evict_next2_hit = L1I_MARK_CACHE_EN && !redirect_valid && candidate_valid &&
+                state_q.lines[candidate_slot].valid && line_is_next2[candidate_slot] &&
+                line_marks_any_q[candidate_slot] &&
+                state_q.lines[candidate_slot].mark_epoch == state_q.mark_epoch;
             state_q <= state_d;
             line_marks_any_q <= line_marks_any_d;
+            lru_order_q <= lru_order_d;
+            evict_next2_q <= evict_next2_hit;
+            if (evict_next2_hit) evict_next2_pc_q <= next2_block_pc;
         end
         if (reset_n && !init_valid) begin
 `ifndef SYNTHESIS
@@ -1117,27 +1353,31 @@ module isb
                 for (int line = 0; line < LINES; line++)
                     assert (!(fill_view.lines[line].valid && !state_q.lines[line].valid &&
                               mark_result.block_sel[line] &&
-                              state_q.lines[line].id[5:0] == mark_result.block_id[5:0]))
+                              line_id_q[line][5:0] == mark_result.block_id[5:0]))
                         else $fatal(1, "ISB mark_result matched a newly filled non-resident line");
             end
 `endif
             assert (!(response_valid && state_q.outstanding == 3'd0 && !(request_valid && request_ready)))
             else $fatal(1, "Unowned instruction response");
             for (int i = 0; i < HALVES; i++)
-                for (int j = i + 1; j < HALVES; j++)
+                for (int j = i + 1; j < HALVES; j++) begin
+                    logic [31:0] bi_d, bj_d;
+                    bi_d = (candidate_valid && (redirect_valid ? (i == redir_alloc_slot) : (i == candidate_slot))) ? candidate_address : line_base_q[i];
+                    bj_d = (candidate_valid && (redirect_valid ? (j == redir_alloc_slot) : (j == candidate_slot))) ? candidate_address : line_base_q[j];
                     assert (!(state_d.lines[i].valid || state_d.lines[i].pending) ||
                             !(state_d.lines[j].valid || state_d.lines[j].pending) ||
-                            state_d.lines[i].base != state_d.lines[j].base)
+                            bi_d != bj_d)
                     else $fatal(1, "Duplicate ISB halves block sequential refill");
+                end
             if (mark_result_valid && !mark_target_stale) begin
                 assert (mark_result.has_block_marks === (|mark_result.block_mask))
                     else $fatal(1, "ISB mark_result.has_block_marks mismatch");
                 for (int line = 0; line < LINES; line++)
                     if (mark_result.block_sel[line] && (state_q.lines[line].valid || fill_view.lines[line].valid))
-                        assert ((state_q.lines[line].id[5:0] == mark_result.block_id[5:0]) ===
-                                (state_q.lines[line].id == mark_result.block_id))
+                        assert ((line_id_q[line][5:0] == mark_result.block_id[5:0]) ===
+                                (line_id_q[line] == mark_result.block_id))
                             else $fatal(1, "ISB 6-bit mark_result.block_id alias: line=%h res=%h",
-                                        state_q.lines[line].id, mark_result.block_id);
+                                        line_id_q[line], mark_result.block_id);
             end
         end
     end

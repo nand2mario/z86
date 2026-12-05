@@ -3,8 +3,8 @@
 @inst cpuid  op=0FA2 [ENTRY, MICROCODE] -> ms_cpuid
 @inst rdtsc  op=0F31 [ENTRY, MICROCODE] -> ms_rdtsc
 @inst rdpmc  op=0F33 [ENTRY, MICROCODE] -> ms_rdpmc
-@inst invd   op=0F08 [ENTRY, MICROCODE] -> ms_invd
-@inst wbinvd op=0F09 [ENTRY, MICROCODE] -> ms_wbinvd
+@inst invd   op=0F08 [ENTRY, MICROCODE, SERIAL] -> ms_invd
+@inst wbinvd op=0F09 [ENTRY, MICROCODE, SERIAL] -> ms_wbinvd
 @inst rdmsr  op=0F32 [ENTRY, MICROCODE] -> ms_rdmsr
 @inst wrmsr  op=0F30 [ENTRY, MICROCODE] -> ms_wrmsr
 @inst clts   op=0F06 [ENTRY, MICROCODE] -> ms_clts_prefix
@@ -174,13 +174,15 @@
 .const CPUID_GENU        = 0x756E6547
 .const CPUID_INEI        = 0x49656E69
 .const CPUID_NTEL        = 0x6C65746E
-.const CPUID_FEAT_EDX    = 0x0000FBFF
+.const CPUID_FEAT_EDX    = 0x0000F9BF
+.const CPUID_APIC_EN     = 0x00000800
 .const CPUID_LEAF2_EAX   = 0x03020101
 .const MASK_24BIT        = 0x00FFFFFF
 .const MASK_CR0_HIGH28   = 0xFFFFFFF0
 .const MASK_CR0_LMSW     = 0x0000000F
 .const MASK_CR0_VALID    = 0xE005003F
-.const MASK_CR4_RSVD     = 0xFFFFFE00
+.const MASK_CR0_TLB      = 0xC0010001
+.const MASK_CR4_RSVD     = 0xFFFFFE20
 .const MASK_CR4_PCE      = 0x00000100
 .const MASK_CR4_TSD      = 0x00000004
 .const MASK_DR7_GD       = 0x00002000
@@ -192,7 +194,7 @@
 ; -----------------------------------------------------------------------------
 ms_cpuid:
     [BOM] TMP0 := OR.DSZ32(EAX, EAX)
-    U_JCC_T.Z(TMP0, ms_cpuid_leaf0)
+    U_JCC_N.Z(TMP0, ms_cpuid_leaf0)
     TMP1 := SUB.DSZ32(EAX, #1)
     U_JCC_T.Z(TMP1, ms_cpuid_leaf1)
     ; Leaf >= 2: cache/TLB descriptors (hardware profile via CR_CACHE_CONFIG)
@@ -211,31 +213,33 @@ ms_cpuid_leaf1:
     EAX := MOVEFROMCREG(CR_STEPPING)
     EBX := MOVE.DSZ32(#0)
     ECX := MOVE.DSZ32(#0)
-    [EOM] EDX := MOVE.DSZ32(CROM(CPUID_FEAT_EDX))
+    TMP2 := MOVEFROMCREG(CR_APIC_BASE_LO)
+    TMP2 := AND.DSZ32(TMP2, CROM(CPUID_APIC_EN))
+    TMP2 := SHR.DSZ32(TMP2, #2)
+    [EOM] EDX := OR.DSZ32(TMP2, CROM(CPUID_FEAT_EDX))
 
 ; -----------------------------------------------------------------------------
-; RDTSC (0F 31) — Check CR4.TSD when CPL > 0, then snapshot CREG 180h -> 181h
+; RDTSC (0F 31) — Branchless CPL0 / CR4.TSD check, then snapshot CREG 180h -> 181h
 ; -----------------------------------------------------------------------------
 ms_rdtsc:
     [BOM] TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
-    U_JCC_T.Z(TMP0, ms_rdtsc_read)
     TMP1 := MOVEFROMCREG(CR_CR4)
-    TMP1 := AND.DSZ32(TMP1, CROM(MASK_CR4_TSD))
-    U_JCC_T.NZ(TMP1, ms_sys_gp0)
-ms_rdtsc_read:
+    TMP1 := SHR.DSZ32(TMP1, #2)
+    TMP0 := AND.DSZ32(TMP0, TMP1)
+    SIGEVENT(#13, TMP0)
     EAX := MOVEFROMCREG(CR_TSC_LO)
     [EOM] EDX := MOVEFROMCREG(CR_TSC_HI)
 
 ; -----------------------------------------------------------------------------
-; RDPMC (0F 33) — Check CR4.PCE when CPL > 0, ECX in {0, 1}, read CREG 182..185h
+; RDPMC (0F 33) — Branchless CPL0 / CR4.PCE check, ECX in {0, 1}, read CREG 182..185h
 ; -----------------------------------------------------------------------------
 ms_rdpmc:
     [BOM] TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
-    U_JCC_T.Z(TMP0, ms_rdpmc_idx)
     TMP1 := MOVEFROMCREG(CR_CR4)
-    TMP1 := AND.DSZ32(TMP1, CROM(MASK_CR4_PCE))
-    U_JCC_T.Z(TMP1, ms_sys_gp0)
-ms_rdpmc_idx:
+    TMP1 := SHR.DSZ32(TMP1, #8)
+    TMP1 := XOR.DSZ32(TMP1, #1)
+    TMP0 := AND.DSZ32(TMP0, TMP1)
+    SIGEVENT(#13, TMP0)
     TMP0 := OR.DSZ32(ECX, ECX)
     U_JCC_T.Z(TMP0, ms_rdpmc_0)
     TMP1 := SUB.DSZ32(ECX, #1)
@@ -258,24 +262,36 @@ ms_sys_gp0:
 ; CLTS (0F 06) — CPL0 check, clear CR0.TS (bit 3)
 ; -----------------------------------------------------------------------------
 ms_clts_prefix:
-    [BOM] TMP0 := WUINSERT.FLAGS(#13)
-    TMP1 := PSELECT_CPL0(ZERO_VAL, #193)
-    SIGEVENT(TMP0, TMP1)
+    [BOM] TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
+    SIGEVENT(#13, TMP0)
     TMP2 := MOVEFROMCREG(CR_CR0)
     TMP2 := BTR.DSZ32(TMP2, #3)
     MOVETOCREG(CR_CR0, TMP2)
     [EOM] FE_SYNC(ZERO, ZERO)
 
 ; -----------------------------------------------------------------------------
-; INVD (0F 08) & WBINVD (0F 09) — CPL0 check, drain SB via MOB_FENCE + FE_SYNC
+; INVD (0F 08) & WBINVD (0F 09) — CPL0 check, drain SB via MOB_FENCE, issue
+; hardware cache-maintenance command (CR_CACHE_CMD: 1=INVD, 2=WBINVD), then
+; hold FE_SYNC until L1I/L1D/L2 maintenance completes.
 ; -----------------------------------------------------------------------------
 ms_invd:
+    [BOM] TMP0 := WUINSERT.FLAGS(#13)
+    TMP1 := PSELECT_CPL0(ZERO_VAL, #193)
+    SIGEVENT(TMP0, TMP1)
+    STRD.DSZ32(ZERO_VAL, ZERO_VAL)
+    MOB_FENCE(ZERO, ZERO)
+    TMP2 := MOVE.DSZ32(#1)
+    MOVETOCREG(CR_CACHE_CMD, TMP2)
+    [EOM] FE_SYNC(ZERO, ZERO)
+
 ms_wbinvd:
     [BOM] TMP0 := WUINSERT.FLAGS(#13)
     TMP1 := PSELECT_CPL0(ZERO_VAL, #193)
     SIGEVENT(TMP0, TMP1)
     STRD.DSZ32(ZERO_VAL, ZERO_VAL)
     MOB_FENCE(ZERO, ZERO)
+    TMP2 := MOVE.DSZ32(#2)
+    MOVETOCREG(CR_CACHE_CMD, TMP2)
     [EOM] FE_SYNC(ZERO, ZERO)
 
 ; -----------------------------------------------------------------------------
@@ -412,33 +428,37 @@ ms_mov_from_cr4:
     [EOM] REG_sss32 := MOVEFROMCREG(CR_CR4)
 
 ms_mov_to_cr0:
-    [BOM] TMPA := WUINSERT.FLAGS(#13)
-    TMPB := PSELECT_CPL0(ZERO_VAL, #193)
-    SIGEVENT(TMPA, TMPB)
+    [BOM] TMP1 := PSELECT_CPL0(ZERO_VAL, #1)
+    SIGEVENT(#13, TMP1)
     TMP0 := MOVE.DSZ32(REG_sss32)
-    ; IA-32 illegal CR0 combinations -> #GP(0):
+    ; Branchless IA-32 illegal CR0 check -> #GP(0):
     ; (1) PG=1 (bit 31) with PE=0 (bit 0)
-    ; (2) CD=0 (bit 30) with NW=1 (bit 29)
-    TMP1 := BTEST.DSZ32(TMP0, #31)
-    U_JCC_T.NC(TMP1, ms_cr0_check_nw)
-    TMP2 := BTEST.DSZ32(TMP0, #0)
-    U_JCC_T.NC(TMP2, ms_sys_gp0)
-ms_cr0_check_nw:
-    TMP1 := BTEST.DSZ32(TMP0, #29)
-    U_JCC_T.NC(TMP1, ms_cr0_commit)
-    TMP2 := BTEST.DSZ32(TMP0, #30)
-    U_JCC_T.NC(TMP2, ms_sys_gp0)
-ms_cr0_commit:
-    ; Mask to implemented CR0 bits + ET=1 (bit 4); flush TLBs if PG/WP changed
+    ; (2) NW=1 (bit 29) with CD=0 (bit 30)
+    TMP1 := SHR.DSZ32(TMP0, #31)
+    TMP2 := XOR.DSZ32(TMP0, #1)
+    TMP1 := AND.DSZ32(TMP1, TMP2)
+    TMP2 := SHR.DSZ32(TMP0, #29)
+    TMP3 := SHR.DSZ32(TMP2, #1)
+    TMP3 := XOR.DSZ32(TMP3, #1)
+    TMP2 := AND.DSZ32(TMP2, TMP3)
+    TMP1 := OR.DSZ32(TMP1, TMP2)
+    TMP1 := AND.DSZ32(TMP1, #1)
+    SIGEVENT(#13, TMP1)
+    ; Mask to implemented CR0 bits + ET=1 (bit 4); flush TLBs only if PG/CD/WP/PE changed
+    TMP4 := MOVEFROMCREG(CR_CR0)
     TMP0 := AND.DSZ32(TMP0, CROM(MASK_CR0_VALID))
     TMP0 := OR.DSZ32(TMP0, #16)
     MOVETOCREG(CR_CR0, TMP0)
+    TMP4 := XOR.DSZ32(TMP4, TMP0)
+    TMP4 := AND.DSZ32(TMP4, CROM(MASK_CR0_TLB))
+    U_JCC_T.Z(TMP4, ms_cr0_done)
     TMP3 := MOVE.DSZ32(#4)
     STRD.DSZ32(ZERO_VAL, ZERO_VAL)
     CACHE_MAINT(ZERO_VAL, TMP3)
     TMP3 := MOVE.DSZ32(#8)
     MOVETOCREG(CR_TLB_FLUSH, TMP3)
     SIGEVENT(ZERO_VAL, #204)
+ms_cr0_done:
     [EOM] FE_SYNC(ZERO, ZERO)
 
 ms_mov_to_cr2:
@@ -466,7 +486,7 @@ ms_mov_to_cr4:
     TMPB := PSELECT_CPL0(ZERO_VAL, #193)
     SIGEVENT(TMPA, TMPB)
     TMP0 := AND.DSZ32(REG_sss32, CROM(MASK_CR4_RSVD))
-    U_JCC_T.NZ(TMP0, ms_sys_gp0)
+    U_JCC_N.NZ(TMP0, ms_sys_gp0)
     MOVETOCREG(CR_CR4, REG_sss32)
     TMP3 := MOVE.DSZ32(#4)
     STRD.DSZ32(ZERO_VAL, ZERO_VAL)
@@ -484,24 +504,24 @@ ms_mov_to_cr4:
 ms_mov_from_dr_tail:
     ; Check DR4/DR5 aliasing vs CR4.DE (bit 3 -> #UD has priority over DR7.GD)
     TMP2 := SUB.DSZ32(TMP0, #4)
-    U_JCC_T.Z(TMP2, ms_dr_from_45)
+    U_JCC_N.Z(TMP2, ms_dr_from_45)
     TMP2 := SUB.DSZ32(TMP0, #5)
-    U_JCC_T.Z(TMP2, ms_dr_from_45)
+    U_JCC_N.Z(TMP2, ms_dr_from_45)
     .goto ms_dr_from_chk_gd
 ms_dr_from_45:
     TMP3 := MOVEFROMCREG(CR_CR4)
     TMP3 := BTEST.DSZ32(TMP3, #3)
-    U_JCC_T.C(TMP3, ms_dr_ud_fault)
+    U_JCC_N.C(TMP3, ms_dr_ud_fault)
     TMP0 := ADD.DSZ32(TMP0, #2)
 ms_dr_from_chk_gd:
     TMP1 := MOVEFROMCREG(CR_DR7)
     TMP2 := AND.DSZ32(TMP1, CROM(MASK_DR7_GD))
-    U_JCC_T.NZ(TMP2, ms_dr_gd_fault)
+    U_JCC_N.NZ(TMP2, ms_dr_gd_fault)
 ms_dr_from_dispatch:
     TMP2 := SUB.DSZ32(TMP0, #6)
-    U_JCC_T.Z(TMP2, ms_dr_from_6)
+    U_JCC_N.Z(TMP2, ms_dr_from_6)
     TMP2 := SUB.DSZ32(TMP0, #7)
-    U_JCC_T.Z(TMP2, ms_dr_from_7)
+    U_JCC_N.Z(TMP2, ms_dr_from_7)
     ; DR0..DR3 live at CREG 0x043..0x046
     TMP0 := ADD.DSZ32(TMP0, #0x43)
     [EOM] REG_sss32 := MOVEFROMCREG(TMP0, ZERO_OFFSET)
@@ -512,24 +532,24 @@ ms_dr_from_7:
 
 ms_mov_to_dr_tail:
     TMP2 := SUB.DSZ32(TMP0, #4)
-    U_JCC_T.Z(TMP2, ms_dr_to_45)
+    U_JCC_N.Z(TMP2, ms_dr_to_45)
     TMP2 := SUB.DSZ32(TMP0, #5)
-    U_JCC_T.Z(TMP2, ms_dr_to_45)
+    U_JCC_N.Z(TMP2, ms_dr_to_45)
     .goto ms_dr_to_chk_gd
 ms_dr_to_45:
     TMP3 := MOVEFROMCREG(CR_CR4)
     TMP3 := BTEST.DSZ32(TMP3, #3)
-    U_JCC_T.C(TMP3, ms_dr_ud_fault)
+    U_JCC_N.C(TMP3, ms_dr_ud_fault)
     TMP0 := ADD.DSZ32(TMP0, #2)
 ms_dr_to_chk_gd:
     TMP1 := MOVEFROMCREG(CR_DR7)
     TMP2 := AND.DSZ32(TMP1, CROM(MASK_DR7_GD))
-    U_JCC_T.NZ(TMP2, ms_dr_gd_fault)
+    U_JCC_N.NZ(TMP2, ms_dr_gd_fault)
 ms_dr_to_dispatch:
     TMP2 := SUB.DSZ32(TMP0, #6)
-    U_JCC_T.Z(TMP2, ms_dr_to_6)
+    U_JCC_N.Z(TMP2, ms_dr_to_6)
     TMP2 := SUB.DSZ32(TMP0, #7)
-    U_JCC_T.Z(TMP2, ms_dr_to_7)
+    U_JCC_N.Z(TMP2, ms_dr_to_7)
     TMP0 := ADD.DSZ32(TMP0, #0x43)
     MOVETOCREG(TMP0, REG_sss32, ZERO_OFFSET)
     [EOM] FE_SYNC(ZERO, ZERO)
@@ -586,53 +606,53 @@ ms_rdmsr:
     TMPB := PSELECT_CPL0(ZERO_VAL, #193)
     SIGEVENT(TMPA, TMPB)
     TMP0 := SUB.DSZ32(ECX, #2)
-    U_JCC_T.B(TMP0, ms_rdmsr_zero)
+    U_JCC_N.B(TMP0, ms_rdmsr_zero)
     TMP0 := SUB.DSZ32(ECX, #0x10)
-    U_JCC_T.Z(TMP0, ms_rdmsr_tsc)
+    U_JCC_N.Z(TMP0, ms_rdmsr_tsc)
     TMP0 := SUB.DSZ32(ECX, #0x1B)
-    U_JCC_T.Z(TMP0, ms_rdmsr_apic)
+    U_JCC_N.Z(TMP0, ms_rdmsr_apic)
     TMP0 := SUB.DSZ32(ECX, #0x2A)
-    U_JCC_T.Z(TMP0, ms_rdmsr_ebl)
+    U_JCC_N.Z(TMP0, ms_rdmsr_ebl)
     TMP0 := SUB.DSZ32(ECX, #0x8B)
-    U_JCC_T.Z(TMP0, ms_rdmsr_bios_sign)
+    U_JCC_N.Z(TMP0, ms_rdmsr_bios_sign)
     TMP0 := SUB.DSZ32(ECX, #0xC1)
-    U_JCC_T.Z(TMP0, ms_rdmsr_pmc0)
+    U_JCC_N.Z(TMP0, ms_rdmsr_pmc0)
     TMP0 := SUB.DSZ32(ECX, #0xC2)
-    U_JCC_T.Z(TMP0, ms_rdmsr_pmc1)
+    U_JCC_N.Z(TMP0, ms_rdmsr_pmc1)
     TMP0 := SUB.DSZ32(ECX, #0xFE)
-    U_JCC_T.Z(TMP0, ms_rdmsr_mtrrcap)
+    U_JCC_N.Z(TMP0, ms_rdmsr_mtrrcap)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_179))
-    U_JCC_T.Z(TMP0, ms_rdmsr_mcg_cap)
+    U_JCC_N.Z(TMP0, ms_rdmsr_mcg_cap)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_17A))
-    U_JCC_T.Z(TMP0, ms_rdmsr_mcg_stat)
+    U_JCC_N.Z(TMP0, ms_rdmsr_mcg_stat)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_17B))
-    U_JCC_T.Z(TMP0, ms_rdmsr_zero)
+    U_JCC_N.Z(TMP0, ms_rdmsr_zero)
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_400))
     TMP2 := SUB.DSZ32(TMP1, #20)
-    U_JCC_T.B(TMP2, ms_rdmsr_zero)
+    U_JCC_N.B(TMP2, ms_rdmsr_zero)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_186))
-    U_JCC_T.Z(TMP0, ms_rdmsr_perf0)
+    U_JCC_N.Z(TMP0, ms_rdmsr_perf0)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_187))
-    U_JCC_T.Z(TMP0, ms_rdmsr_perf1)
+    U_JCC_N.Z(TMP0, ms_rdmsr_perf1)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_1D9))
-    U_JCC_T.Z(TMP0, ms_rdmsr_dbgctl)
+    U_JCC_N.Z(TMP0, ms_rdmsr_dbgctl)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_2FF))
-    U_JCC_T.Z(TMP0, ms_rdmsr_mtrr_def)
+    U_JCC_N.Z(TMP0, ms_rdmsr_mtrr_def)
     ; MTRR_PHYS 200h..20Fh -> CREG (000h..01Fh)
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_200))
     TMP2 := SUB.DSZ32(TMP1, #16)
-    U_JCC_T.B(TMP2, ms_rdmsr_mtrr_phys)
+    U_JCC_N.B(TMP2, ms_rdmsr_mtrr_phys)
     ; MTRR_FIX64K 250h -> CREG 0A0/0A1
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_250))
-    U_JCC_T.Z(TMP0, ms_rdmsr_fix64k)
+    U_JCC_N.Z(TMP0, ms_rdmsr_fix64k)
     ; MTRR_FIX16K 258h..259h -> CREG 0B0..0B3
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_258))
     TMP2 := SUB.DSZ32(TMP1, #2)
-    U_JCC_T.B(TMP2, ms_rdmsr_fix16k)
+    U_JCC_N.B(TMP2, ms_rdmsr_fix16k)
     ; MTRR_FIX4K 268h..26Fh -> CREG 0D0..0DF
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_268))
     TMP2 := SUB.DSZ32(TMP1, #8)
-    U_JCC_T.B(TMP2, ms_rdmsr_fix4k)
+    U_JCC_N.B(TMP2, ms_rdmsr_fix4k)
     .goto ms_sys_gp0
 
 .const MSR_NUM_179 = 0x179
@@ -716,45 +736,45 @@ ms_wrmsr:
     TMPB := PSELECT_CPL0(ZERO_VAL, #193)
     SIGEVENT(TMPA, TMPB)
     TMP0 := SUB.DSZ32(ECX, #2)
-    U_JCC_T.B(TMP0, ms_wrmsr_nop)
+    U_JCC_N.B(TMP0, ms_wrmsr_nop)
     TMP0 := SUB.DSZ32(ECX, #0x10)
-    U_JCC_T.Z(TMP0, ms_wrmsr_tsc)
+    U_JCC_N.Z(TMP0, ms_wrmsr_tsc)
     TMP0 := SUB.DSZ32(ECX, #0x1B)
-    U_JCC_T.Z(TMP0, ms_wrmsr_apic)
+    U_JCC_N.Z(TMP0, ms_wrmsr_apic)
     TMP0 := SUB.DSZ32(ECX, #0x79)
-    U_JCC_T.Z(TMP0, ms_wrmsr_nop)
+    U_JCC_N.Z(TMP0, ms_wrmsr_nop)
     TMP0 := SUB.DSZ32(ECX, #0x8B)
-    U_JCC_T.Z(TMP0, ms_wrmsr_bios_sign)
+    U_JCC_N.Z(TMP0, ms_wrmsr_bios_sign)
     TMP0 := SUB.DSZ32(ECX, #0xC1)
-    U_JCC_T.Z(TMP0, ms_wrmsr_pmc0)
+    U_JCC_N.Z(TMP0, ms_wrmsr_pmc0)
     TMP0 := SUB.DSZ32(ECX, #0xC2)
-    U_JCC_T.Z(TMP0, ms_wrmsr_pmc1)
+    U_JCC_N.Z(TMP0, ms_wrmsr_pmc1)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_17A))
-    U_JCC_T.Z(TMP0, ms_wrmsr_mcg_stat)
+    U_JCC_N.Z(TMP0, ms_wrmsr_mcg_stat)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_17B))
-    U_JCC_T.Z(TMP0, ms_wrmsr_nop)
+    U_JCC_N.Z(TMP0, ms_wrmsr_nop)
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_400))
     TMP2 := SUB.DSZ32(TMP1, #20)
-    U_JCC_T.B(TMP2, ms_wrmsr_nop)
+    U_JCC_N.B(TMP2, ms_wrmsr_nop)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_186))
-    U_JCC_T.Z(TMP0, ms_wrmsr_perf0)
+    U_JCC_N.Z(TMP0, ms_wrmsr_perf0)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_187))
-    U_JCC_T.Z(TMP0, ms_wrmsr_perf1)
+    U_JCC_N.Z(TMP0, ms_wrmsr_perf1)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_1D9))
-    U_JCC_T.Z(TMP0, ms_wrmsr_dbgctl)
+    U_JCC_N.Z(TMP0, ms_wrmsr_dbgctl)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_2FF))
-    U_JCC_T.Z(TMP0, ms_wrmsr_mtrr_def)
+    U_JCC_N.Z(TMP0, ms_wrmsr_mtrr_def)
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_200))
     TMP2 := SUB.DSZ32(TMP1, #16)
-    U_JCC_T.B(TMP2, ms_wrmsr_mtrr_phys)
+    U_JCC_N.B(TMP2, ms_wrmsr_mtrr_phys)
     TMP0 := SUB.DSZ32(ECX, CROM(MSR_NUM_250))
-    U_JCC_T.Z(TMP0, ms_wrmsr_fix64k)
+    U_JCC_N.Z(TMP0, ms_wrmsr_fix64k)
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_258))
     TMP2 := SUB.DSZ32(TMP1, #2)
-    U_JCC_T.B(TMP2, ms_wrmsr_fix16k)
+    U_JCC_N.B(TMP2, ms_wrmsr_fix16k)
     TMP1 := SUB.DSZ32(ECX, CROM(MSR_NUM_268))
     TMP2 := SUB.DSZ32(TMP1, #8)
-    U_JCC_T.B(TMP2, ms_wrmsr_fix4k)
+    U_JCC_N.B(TMP2, ms_wrmsr_fix4k)
     .goto ms_sys_gp0
 
 ms_wrmsr_nop:
@@ -765,9 +785,9 @@ ms_wrmsr_tsc:
     [EOM] FE_SYNC(ZERO, ZERO)
 ms_wrmsr_apic:
     TMP3 := AND.DSZ32(EAX, CROM(MSR_APIC_RSVD_LO))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := AND.DSZ32(EDX, CROM(MSR_APIC_RSVD_HI))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     MOVETOCREG(CR_APIC_BASE_LO, EAX)
     MOVETOCREG(CR_APIC_BASE_HI, EDX)
     [EOM] FE_SYNC(ZERO, ZERO)
@@ -797,23 +817,23 @@ ms_wrmsr_dbgctl:
     [EOM] FE_SYNC(ZERO, ZERO)
 ms_wrmsr_mtrr_def:
     TMP3 := AND.DSZ32(EAX, CROM(MSR_MTRR_DEF_LO))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := OR.DSZ32(EDX, EDX)
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     MOVETOCREG(CR_MTRR_DEFTYPE_LO, EAX)
     MOVETOCREG(CR_MTRR_DEFTYPE_HI, EDX)
     [EOM] FE_SYNC(ZERO, ZERO)
 ms_wrmsr_mtrr_phys:
     TMP3 := AND.DSZ32(EDX, CROM(MSR_APIC_RSVD_HI))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := BTEST.DSZ32(TMP1, #0)
-    U_JCC_T.C(TMP3, ms_wrmsr_mtrr_phys_mask)
+    U_JCC_N.C(TMP3, ms_wrmsr_mtrr_phys_mask)
     TMP3 := AND.DSZ32(EAX, CROM(MSR_MTRR_BASE_LO))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     .goto ms_wrmsr_mtrr_phys_wr
 ms_wrmsr_mtrr_phys_mask:
     TMP3 := AND.DSZ32(EAX, CROM(MSR_MTRR_MASK_LO))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
 ms_wrmsr_mtrr_phys_wr:
     TMP3 := SHL.DSZ32(TMP1, #1)
     TMP4 := ADD.DSZ32(TMP3, #1)
@@ -822,17 +842,17 @@ ms_wrmsr_mtrr_phys_wr:
     [EOM] FE_SYNC(ZERO, ZERO)
 ms_wrmsr_fix64k:
     TMP3 := AND.DSZ32(EAX, CROM(MSR_FIX_RSVD))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := AND.DSZ32(EDX, CROM(MSR_FIX_RSVD))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     MOVETOCREG(CR_MTRR_FIX64K_LO, EAX)
     MOVETOCREG(CR_MTRR_FIX64K_HI, EDX)
     [EOM] FE_SYNC(ZERO, ZERO)
 ms_wrmsr_fix16k:
     TMP3 := AND.DSZ32(EAX, CROM(MSR_FIX_RSVD))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := AND.DSZ32(EDX, CROM(MSR_FIX_RSVD))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := SHL.DSZ32(TMP1, #1)
     TMP3 := ADD.DSZ32(TMP3, #0xB0)
     TMP4 := ADD.DSZ32(TMP3, #1)
@@ -841,9 +861,9 @@ ms_wrmsr_fix16k:
     [EOM] FE_SYNC(ZERO, ZERO)
 ms_wrmsr_fix4k:
     TMP3 := AND.DSZ32(EAX, CROM(MSR_FIX_RSVD))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := AND.DSZ32(EDX, CROM(MSR_FIX_RSVD))
-    U_JCC_T.NZ(TMP3, ms_sys_gp0)
+    U_JCC_N.NZ(TMP3, ms_sys_gp0)
     TMP3 := SHL.DSZ32(TMP1, #1)
     TMP3 := ADD.DSZ32(TMP3, #0xD0)
     TMP4 := ADD.DSZ32(TMP3, #1)

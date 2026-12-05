@@ -16,6 +16,7 @@ module allocator_credits_core
     input  logic clk,
     input  logic reset_n,
     input  logic clear,
+    input  logic micro_clear = 1'b0,
     input  logic restart_identity,
 
     input  logic [LANES-1:0] queue_valid,
@@ -55,7 +56,8 @@ module allocator_credits_core
     input  logic             writes_drained,
     output logic             flags_state_busy,
     output uop_tag_t         flags_state_tag,
-    output logic             serial_active
+    output logic             serial_active,
+    output uop_tag_t         serial_start_tag
 );
     localparam int FLAGS_Q = 8;
     uop_tag_t flags_q[FLAGS_Q];
@@ -173,6 +175,7 @@ module allocator_credits_core
         if (!reset_n) begin
             next_tag <= 1;
             serial_active <= 0;
+            serial_start_tag <= 0;
             flags_n <= 0;
             flags_q <= '{default: '0};
         end else begin
@@ -185,12 +188,13 @@ module allocator_credits_core
             for (int lane = 0; lane < LANES; lane++) begin
                 if (macro_accept[lane]) begin
                     serial_active <= serializing[lane];
+                    if (serializing[lane]) serial_start_tag <= next_tag + uop_tag_t'(lane);
                 end
             end
             flags_n <= flags_n_next;
             flags_q <= flags_q_next;
             if (clear) begin
-                serial_active <= 0;
+                if (!micro_clear) serial_active <= 0;
                 flags_n <= 0;
                 flags_q <= '{default: '0};
             end

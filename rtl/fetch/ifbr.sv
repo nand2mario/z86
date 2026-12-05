@@ -295,7 +295,8 @@ module ifbr
         if (!window_blind) begin
             if (sel_res.hit_h0 &&
                     btb_result_covers(state_view.lines[sel_res.idx_h0].prediction, sel_res.linear_head)) begin
-                marked_window.predictions[0] = state_view.lines[sel_res.idx_h0].prediction;
+                marked_window.predictions[0] = btb_slice_for_pc(
+                    state_view.lines[sel_res.idx_h0].prediction, sel_res.linear_head);
                 if (eff_redirect_valid && marked_window.predictions[0].kind == 2'b01) begin
                     if (return_pin_refresh) begin
                         marked_window.predictions[0].taken = return_pin_valid;
@@ -310,8 +311,22 @@ module ifbr
                 end
             end
             if (sel_res.hit_next &&
-                    btb_result_covers(state_view.lines[sel_res.idx_next].prediction, sel_res.linear_next))
-                marked_window.predictions[1] = state_view.lines[sel_res.idx_next].prediction;
+                    btb_result_covers(state_view.lines[sel_res.idx_next].prediction, sel_res.linear_next)) begin
+                marked_window.predictions[1] = btb_slice_for_pc(
+                    state_view.lines[sel_res.idx_next].prediction, sel_res.linear_next);
+                if (eff_redirect_valid && marked_window.predictions[1].kind == 2'b01) begin
+                    if (return_pin_refresh) begin
+                        marked_window.predictions[1].taken = return_pin_valid;
+                        marked_window.predictions[1].target = return_pin_pc;
+                        marked_window.predictions[1].rsb_spec_applied = 1'b0;
+                    end else if (return_pin_defer) begin
+                        marked_window.predictions[1].taken = 1'b0;
+                        marked_window.predictions[1].rsb_spec_applied = 1'b0;
+                    end else begin
+                        marked_window.predictions[1].valid = 1'b0;
+                    end
+                end
+            end
         end
 
         for (int byte_index = 0; byte_index < 16; byte_index++) begin

@@ -56,6 +56,7 @@ module rrf
     input  macro_descriptor_t checkpoint_macro,
     input  logic        publish_older,
     input  logic        publish_older1 = 1'b0,
+    input  logic        span_macro = 1'b0,
     input  logic        macro0_ends_at_lane1 = 1'b0,
     input  logic        discard,
     input  logic        assist_request,
@@ -678,7 +679,7 @@ module rrf
     assign prefix1_gpr   = '{default: 32'd0};
     assign prefix1_flags = 32'd0;
     logic unused_prefix_ctrl;
-    assign unused_prefix_ctrl = ^{publish_older, publish_older1, macro0_ends_at_lane1};
+    assign unused_prefix_ctrl = ^{publish_older, publish_older1, span_macro, macro0_ends_at_lane1};
 `endif
 
     // 93: private writes, publication and precise discard; reset/init wins.
@@ -728,8 +729,17 @@ module rrf
                 gpr_hi16_zero_q[index] <= (values_d[index][31:16] == 16'd0);
                 if (index < 4) gpr_hi8_zero_q[index] <= (values_d[index][15:8] == 8'd0);
             end
-            if (macro_end) gpr_local_flags_q <= '{default: '0};
-            else gpr_local_flags_q <= gpr_local_flags_d;
+            if (macro_end) begin
+                for (int r = 0; r < 8; r++) begin
+                    gpr_local_flags_q[r] <= '0;
+                    if (span_macro) begin
+                        for (int lane = 1; lane < WRITE_LANES; lane++) begin
+                            if ((lane > 1 || !macro0_ends_at_lane1) && write_valid[lane] && write_register[lane] == 6'(r))
+                                gpr_local_flags_q[r] <= write_local_flags[lane];
+                        end
+                    end
+                end
+            end else gpr_local_flags_q <= gpr_local_flags_d;
             flags_q <= publish ? published_flags_d : flags_d;
             if (macro_end || task_commit_edge) rf_written_one_q <= 1'b0;
             else if (rf_written_one_now) rf_written_one_q <= 1'b1;
@@ -757,8 +767,14 @@ module rrf
                     prefix1_flags <= fl3_arch_flags;
 `endif
                 end else begin
+`ifndef SYNTHESIS
+                    for (int index = 0; index < 8; index++)
+                        architectural_gpr[index] <= span_macro ? prefix_values[index] : values_d[index];
+                    architectural_flags <= span_macro ? prefix_flags_d : published_flags_d;
+`else
                     for (int index = 0; index < 8; index++) architectural_gpr[index] <= values_d[index];
                     architectural_flags <= published_flags_d;
+`endif
 `ifndef SYNTHESIS
                     if (publish_older) begin
                         for (int index = 0; index < 8; index++) prefix_gpr[index] <= prefix_values[index];

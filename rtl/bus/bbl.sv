@@ -49,6 +49,11 @@ module bbl
     input  logic         d_clean_busy = 1'b0,
     output logic         d_flush_req,
     input  logic         d_dirty_drained = 1'b1,
+    // CPU WBINVD/INVD maintenance handshake (M5.5 / F3) and CR0.CD no-fill control (M5.6 / F4).
+    input  logic         cpu_flush_req,
+    input  logic         cpu_flush_no_wb,
+    output logic         cpu_flush_done,
+    input  logic         cr0_cd,
     // Coherent port: the platform's memory masters, one read at a time,
     // through a one-entry holding register: coherent_available promises
     // that a request presented next clock is accepted (the aux window's
@@ -142,9 +147,13 @@ module bbl
     (* extract_reset = "no" *) logic [31:0]  snoop_address_q;
 
     // L1D dirty lines drain into L2 first before L2 flushes on invalidation or base change.
-    logic d_flush_req_q;
-    wire flush_needed = (cache_invalidate && !invalidation_done) || memory_base != active_base;
-    assign d_flush_req = d_flush_req_q;
+    logic d_flush_req_q, cpu_flush_done_q;
+    wire sys_flush_needed = (cache_invalidate && !invalidation_done) || memory_base != active_base;
+    wire cpu_flush_needed = cpu_flush_req && !cpu_flush_done_q;
+    wire flush_needed     = sys_flush_needed || cpu_flush_needed;
+    wire l2_flush_no_wb   = cpu_flush_needed && cpu_flush_no_wb && !sys_flush_needed;
+    assign d_flush_req    = d_flush_req_q;
+    assign cpu_flush_done = cpu_flush_done_q;
     // A held coherent request, skid entry, and any dirty L1D writebacks drain first before L2 flush.
     wire flush_request = flush_needed && !d_flush_req_q && d_dirty_drained && !flush_inflight &&
                          !bypass_active && !ch_valid && !cpu_skid_valid_q;
@@ -247,7 +256,7 @@ module bbl
         // Stage 52: drive L2 flush from registered `flush_inflight` so L1D
         // `d_dirty_drained -> flush_request` never loops combinationally through
         // `l2_ready -> snoop_valid -> L1D -> MOB` (37 levels).
-        .flush(flush_inflight), .flush_done(l2_flush_done), .idle(l2_idle), .error(l2_error),
+        .flush(flush_inflight), .flush_no_wb(l2_flush_no_wb), .cr0_cd(cr0_cd), .flush_done(l2_flush_done), .idle(l2_idle), .error(l2_error),
         .hit_count(l2_hit_count), .miss_count(l2_miss_count),
         .ev_hit(ev_l2_hit), .ev_miss(ev_l2_miss),
         .read_valid, .read_ready, .read_address, .read_owner,
@@ -296,17 +305,19 @@ module bbl
             coherent_read_pending <= 0; turn <= 0;
             ch_valid <= 0; ch_write <= 0; ch_clean_ok_q <= 0; ch_cached_q <= 0;
             ch_address <= 0; ch_size <= 0; ch_data <= 0; ch_mask <= 0;
-            flush_inflight <= 0; invalidation_done <= 0; d_flush_req_q <= 0;
+            flush_inflight <= 0; invalidation_done <= 0; d_flush_req_q <= 0; cpu_flush_done_q <= 0;
             read_beat_count <= 0; response_error_count <= 0; cache_fill_beats <= 0;
         end else begin
             cpu_was_running <= cpu_reset_n;
-            d_flush_req_q   <= flush_needed && !flush_inflight && !ch_valid && !d_dirty_drained;
+            d_flush_req_q   <= sys_flush_needed && !flush_inflight && !ch_valid && !d_dirty_drained;
             if (cpu_was_running && !cpu_reset_n) epoch <= epoch + 2'd1;
             if (!cache_invalidate) invalidation_done <= 0;
+            if (!cpu_flush_req) cpu_flush_done_q <= 0;
             if (flush_request) flush_inflight <= 1;
             if (l2_flush_done) begin
                 active_base <= memory_base; flush_inflight <= 0;
                 invalidation_done <= cache_invalidate;
+                if (cpu_flush_req) cpu_flush_done_q <= 1;
             end
             if (l2_take || bypass_request) turn <= !select_coherent;
             if (ch_valid && coherent_cached && !flush_inflight && !bypass_active && !d_clean_busy && !cpu_skid_valid_q)

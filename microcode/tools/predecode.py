@@ -397,7 +397,7 @@ def predecode_cuop_word(word: int) -> int:
             f['seg_enable'] = 1
             if f['op'] == LD_READ:
                 f['is_ld_read'] = 1
-            if (ia == IA_FIELD and imm == 2 and not u1 and
+            if (ia == IA_FIELD and imm in (2, 4) and not u1 and
                     seg in (LSEG_GDTR, LSEG_LDTR, LSEG_IDTR) and s1_const):
                 f['op_b_mode'] = OPB_REG37
         elif (opcode & 0xC7F) == 0xC48:

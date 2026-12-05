@@ -56,6 +56,7 @@ module segment_unit
     output segment_state_t    committed_cs,
     output logic              committed_ss_b,
     output segment_state_t    active_cs,
+    output segment_state_t    active_ldtr,
     output logic              active_ldtr_usable,
     output logic              prepared,
     output logic              owned,
@@ -84,9 +85,10 @@ module segment_unit
     output logic              seg_fp_dbase_we,
     output logic [15:0]       seg_fp_sel_data,
     output logic [31:0]       seg_fp_dbase_data,
+    output logic              busy,
     output logic              drained
 );
-    typedef enum logic [1:0] {IDLE, EXECUTE, RESULT} phase_t;
+    typedef enum logic [1:0] {IDLE, EXECUTE_RAW, RESULT} phase_t;
     // 619 WRSEGFLD / RDSEGFLD immediate field selectors.
     localparam logic [8:0] SEG_FLD_SELECTOR   = 9'd0,
                            SEG_FLD_ACCESS_LO  = 9'd1,
@@ -129,9 +131,11 @@ module segment_unit
                            DESC_SYS_INT32       = 4'he,
                            DESC_SYS_TRAP32      = 4'hf;
     phase_t phase;
-    logic owner_valid, complete;
+    logic owner_valid, complete, fault_pending_q;
+    logic sync_cs_base_pulse_q, sync_sasz_pulse_q, sync_sasz_stack32_q;
     uop_tag_t owner_tag, owner_macro, active_tag_q, active_macro_q;
-    memory_execution_t command_q;
+    logic [4:0]  command_op_q;
+    logic [12:0] command_addr_q;
     logic launch, killed, owns_commit, file_start, file_publish, file_command_valid;
     logic file_changed, file_code_changed;
     logic [31:0] file_cs_base;
@@ -143,7 +147,7 @@ module segment_unit
     logic [63:0] result_data_q;
     local_flags_t result_lflags_q;
     count_packet_t result_count_q, exec_count;
-    logic [7:0]  result_fault_q;
+    logic [7:0]  result_fault_q, exec_fault;
     logic [15:0] result_fault_error_q, exec_fault_error;
     logic [15:0] desc_lookup_sel_q, launch_src_sel_q;
     logic        query_valid_q, query_next_we, query_next_valid;
@@ -163,14 +167,16 @@ module segment_unit
     assign killed = clear ||
         (owner_valid && squash_valid && owner_macro > squash_cutoff) ||
         (phase != IDLE && squash_valid && active_macro_q > squash_cutoff) ||
-        (owner_valid && request_fault && is_agu_segment_op(request.kind, request.op) &&
-         request.macrotag == owner_macro);
+        (owner_valid && phase != IDLE && request_fault && is_agu_segment_op(request.kind, request.op) &&
+         request.macrotag == owner_macro && request.tag == active_tag_q);
     assign launch = request_valid && !request_fault && phase == IDLE &&
         (!owner_valid || request.macrotag == owner_macro) &&
+        !checkpoint_publish &&
         !killed && (!squash_valid || request.macrotag <= squash_cutoff);
     assign owns_commit = (owner_valid && owner_macro == commit_macro) ||
         (cpl_write_valid && !owner_valid);
-    assign file_start = launch && !owner_valid && is_segment_update(request.kind, request.op);
+    assign file_start = launch && !owner_valid && is_segment_update(request.kind, request.op) &&
+        exec_fault != FAULT_DESC_ASSIST;
     assign file_publish = commit_valid && owns_commit && !killed;
     assign changed = owns_commit && file_changed;
     assign code_changed = owns_commit && file_code_changed;
@@ -180,43 +186,48 @@ module segment_unit
     assign idle_owned = owner_valid && phase == IDLE && !killed;
     assign prepared_tag = owner_tag;
     assign prepared_macro = owner_macro;
+    assign busy = (phase != IDLE) || fault_pending_q;
     assign drained = !owner_valid && phase == IDLE;
     assign result_valid = request_valid && !killed && phase == RESULT &&
         request.tag == active_tag_q && request.macrotag == active_macro_q;
     assign result_fault_error = result_fault_error_q;
     assign desc_lookup_sel_out = desc_lookup_sel_q;
-    assign sync_cs_base_pulse = phase == EXECUTE && !killed && command_q.op == SEG_SYNC_CS_BASE;
-    assign sync_sasz_pulse = phase == EXECUTE && !killed && command_q.op == SEG_SYNC_SASZ;
-    assign sync_sasz_stack32 = sasz_override_pending ? sasz_override_stack32 : file_active_ss_b;
+    assign sync_cs_base_pulse = sync_cs_base_pulse_q && !killed;
+    assign sync_sasz_pulse = sync_sasz_pulse_q && !killed;
+    assign sync_sasz_stack32 = sync_sasz_stack32_q;
+    wire   sync_sasz_stack32_n = sasz_override_pending ? sasz_override_stack32 : file_active_ss_b;
     logic [3:0] cmd_lseg;
     logic [8:0] cmd_imm;
-    logic       real_build_mode;
-    assign cmd_lseg        = command_q.address[12:9];
-    assign cmd_imm         = command_q.address[8:0];
-    assign real_build_mode = (phase == EXECUTE) && command_q.op == SEG_BUILD &&
+    logic       real_build_nonraw, real_build_raw, exec_active;
+    assign cmd_lseg          = (phase == EXECUTE_RAW) ? command_addr_q[12:9] : request.address[12:9];
+    assign cmd_imm           = (phase == EXECUTE_RAW) ? command_addr_q[8:0]  : request.address[8:0];
+    // 33/41: decode `real_build_nonraw` strictly from registered `phase`/`request` so
+    // `file_source` (lseg_ram read address) never depends on late `rat_clear -> launch`.
+    assign real_build_nonraw = (phase == IDLE) && request.op == SEG_BUILD &&
         (!pe_mode || vm86_mode) &&
-        (cmd_imm[8:4] inside {SEGBUILD_RAW, SEGBUILD_DATA, SEGBUILD_STACK,
+        (cmd_imm[8:4] inside {SEGBUILD_DATA, SEGBUILD_STACK,
                               SEGBUILD_JMP_FAR, SEGBUILD_CALL_FAR, SEGBUILD_RETF,
                               SEGBUILD_JMP_GATE_CS, SEGBUILD_CALL_GATE_CS});
-    // 33/83: select segment-file read address from registered phase/command (off `legacy_valid`/`request_fault`/`killed`;
-    // `SEG_LEGACY_REAL` reads `committed_cs_q` directly in `segment_state`).
-    assign file_source     = (phase == IDLE) ? request.address[12:9] :
-                             real_build_mode ? cmd_imm[3:0] : cmd_lseg;
-    assign seg_fcs_we = phase == EXECUTE && !killed &&
-        command_q.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_1 && cmd_imm == SEG_FLD_FP_FCS;
-    assign seg_fds_we = phase == EXECUTE && !killed &&
-        command_q.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_1 && cmd_imm == SEG_FLD_FP_FDS;
-    assign seg_fp_dbase_we = phase == EXECUTE && !killed &&
-        command_q.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_1 && cmd_imm == SEG_FLD_FP_DBASE;
-    assign seg_fp_sel_data = command_q.data[15:0];
-    assign seg_fp_dbase_data = command_q.data[31:0];
+    assign real_build_raw    = launch && request.op == SEG_BUILD &&
+        (!pe_mode || vm86_mode) && (cmd_imm[8:4] == SEGBUILD_RAW) && (cmd_lseg != cmd_imm[3:0]);
+    assign exec_active       = (launch && !real_build_raw) || (phase == EXECUTE_RAW && !killed);
+    // 33/41: execute directly on registered `request` (`memory_payload`) at `launch`
+    // (taking EXECUTE_RAW only when real-mode SEGBUILD_RAW reads distinct src & dst via SINGLE_RW_PORT).
+    assign file_source     = (real_build_nonraw || phase == EXECUTE_RAW) ? cmd_imm[3:0] : cmd_lseg;
+    assign seg_fcs_we = launch &&
+        request.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_1 && cmd_imm == SEG_FLD_FP_FCS;
+    assign seg_fds_we = launch &&
+        request.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_1 && cmd_imm == SEG_FLD_FP_FDS;
+    assign seg_fp_dbase_we = launch &&
+        request.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_1 && cmd_imm == SEG_FLD_FP_DBASE;
+    assign seg_fp_sel_data = request.data[15:0];
+    assign seg_fp_dbase_data = request.data[31:0];
 
     logic [4:0] build_mode;
     logic [31:0] desc_high, desc_low, seg_field_value;
     segment_state_t read_rec;
     logic [63:0] exec_data;
     local_flags_t exec_lflags;
-    logic [7:0] exec_fault;
 
     // 33/83: decode segment command, descriptor build/query and readback payload.
     always_comb begin
@@ -252,9 +263,9 @@ module segment_unit
         gate_err       = 16'd0;
 
         build_mode = cmd_imm[8:4];
-        desc_high = command_q.data[31:0];
-        desc_low  = command_q.data[63:32];
-        seg_field_value = command_q.data[31:0];
+        desc_high = request.data[31:0];
+        desc_low  = request.data[63:32];
+        seg_field_value = request.data[31:0];
         read_rec  = file_source_seg;
 
         file_command_valid = 1'b0;
@@ -264,7 +275,7 @@ module segment_unit
         built_desc = '0;
         built_cpl  = eff_cpl;
 
-        exec_data = {32'd0, command_q.data[31:0]};
+        exec_data = {32'd0, request.data[31:0]};
         exec_lflags = '0;
         exec_count = '0;
         exec_fault = FAULT_NONE;
@@ -273,8 +284,8 @@ module segment_unit
         query_next_valid = 1'b0;
         query_next_result = 32'd0;
 
-        if (phase == EXECUTE && !killed) begin
-            case (command_q.op)
+        if (exec_active) begin
+            case ((phase == EXECUTE_RAW) ? command_op_q : request.op)
                 SEG_WRITE_SELECTOR: begin
                     file_destination = cmd_lseg;
                     file_command_valid = 1'b1;
@@ -282,7 +293,7 @@ module segment_unit
                         SEG_FLD_SELECTOR: file_command = SEG_SELECTOR;
                         SEG_FLD_ACCESS_LO: begin
                             file_command = SEG_WRITE_ACCESS;
-                            seg_field_value = {16'd0, command_q.data[23:8]};
+                            seg_field_value = {16'd0, request.data[23:8]};
                         end
                         SEG_FLD_INIT_SEL: file_command = SEG_INIT_SELECTOR;
                         SEG_FLD_ACCESS_DPL: file_command = SEG_WRITE_ACCESS;
@@ -352,7 +363,8 @@ module segment_unit
                                                      SEGBUILD_JMP_GATE_CS, SEGBUILD_CALL_GATE_CS})) begin
                         file_command_valid = 1'b1;
                         file_command = SEG_LEGACY_REAL;
-                        seg_field_value = (build_mode == SEGBUILD_RAW) ? {16'd0, launch_src_sel_q} : desc_low;
+                        seg_field_value = (build_mode == SEGBUILD_RAW) ?
+                            {16'd0, (phase == EXECUTE_RAW) ? launch_src_sel_q : file_source_seg.selector} : desc_low;
                         vm86_build = vm86_mode;
                         if (build_mode != SEGBUILD_RAW) exec_data = 64'd0;
                         exec_count = '{valid: 1'b1, size: 2'd0, count: {1'b0, file_destination}};
@@ -675,12 +687,19 @@ module segment_unit
                                 end
                             end
                             SEGBUILD_OUTER_DATA: begin
-                                // Outer-return data-segment privilege check (1A90..1AA1 -> 16E1).
+                                // Outer-return data-segment privilege check (IA-32 Vol. 2 IRET/RETF):
+                                // directly nullify working ES/DS/FS/GS in place when DPL < eff_cpl
+                                // (non-conforming) so outer-ring return needs zero U_JCC_T stops.
                                 logic bad_seg;
                                 bad_seg = 1'b0;
                                 if (read_rec.access[7]) begin
                                     conforming = (read_rec.access[4:2] == 3'b111);
                                     bad_seg = !conforming && (read_rec.access[6:5] < eff_cpl);
+                                end
+                                if (bad_seg) begin
+                                    built_desc = '{selector: 16'd0, base: 32'd0, limit: 32'd0, access: 16'd0};
+                                    file_command_valid = 1'b1;
+                                    file_command = SEG_BUILD_DESC;
                                 end
                                 exec_data = bad_seg ? UIP_SEG_OUTER_CLEAR : 64'd0;
                                 exec_lflags = '{value: bad_seg ? 6'h20 : 6'h00, valid: 6'h3f};
@@ -719,7 +738,7 @@ module segment_unit
                     exec_data = {32'd0, active_cs.base};
                 end
                 SEG_SYNC_SASZ: begin
-                    exec_data = {63'd0, sync_sasz_stack32};
+                    exec_data = {63'd0, sync_sasz_stack32_n};
                 end
                 default: exec_fault = FAULT_UNSUPPORTED;
             endcase
@@ -736,7 +755,8 @@ module segment_unit
     end
 
     segment_state #(
-        .SINGLE_RW_PORT(1'b1)
+        .SINGLE_RW_PORT    (1'b1),
+        .SAME_CYCLE_PUBLISH(1'b0)
     ) segment_file (
         .clk, .reset_n, .init_valid,
         .init_state         (initial_state),
@@ -766,6 +786,7 @@ module segment_unit
         .committed_ss_b   (committed_ss_b),
         .active_cs        (active_cs),
         .active_ss_b      (file_active_ss_b),
+        .active_ldtr      (active_ldtr),
         .active_ldtr_usable (active_ldtr_usable),
         .committed,
         .committed_lseg,
@@ -787,11 +808,16 @@ module segment_unit
             phase <= IDLE;
             owner_valid <= 0;
             complete <= 0;
+            fault_pending_q <= 1'b0;
+            sync_cs_base_pulse_q <= 1'b0;
+            sync_sasz_pulse_q <= 1'b0;
+            sync_sasz_stack32_q <= 1'b0;
             owner_tag <= 0;
             owner_macro <= 0;
             active_tag_q <= 0;
             active_macro_q <= 0;
-            command_q <= '0;
+            command_op_q <= 5'd0;
+            command_addr_q <= 13'd0;
             result_data_q <= 0;
             result_lflags_q <= '0;
             result_count_q <= '0;
@@ -804,6 +830,8 @@ module segment_unit
             query_valid_q <= 1'b0;
             query_result_q <= 32'd0;
         end else begin
+            sync_cs_base_pulse_q <= 1'b0;
+            sync_sasz_pulse_q    <= 1'b0;
             if (desc_lookup_sel_we) begin
                 desc_lookup_sel_q <= desc_lookup_sel_in;
                 query_valid_q <= 1'b0;
@@ -819,54 +847,71 @@ module segment_unit
                 else $fatal(1, "Invalid or reordered AGU segment command");
                 active_tag_q <= request.tag;
                 active_macro_q <= request.macrotag;
-                if (is_segment_update(request.kind, request.op)) begin
-                    owner_valid <= 1;
-                    owner_tag <= request.tag;
-                    owner_macro <= request.macrotag;
-                end else if (owner_valid) begin
-                    owner_tag <= request.tag;
-                end
-                command_q <= request;
-                launch_src_sel_q <= file_source_seg.selector;
-                phase <= EXECUTE;
-            end else case (phase)
-                EXECUTE: begin
-                    result_data_q <= exec_data;
-                    result_lflags_q <= exec_lflags;
-                    result_count_q <= exec_count;
-                    result_fault_q <= exec_fault;
-                    result_fault_error_q <= exec_fault_error;
+                command_op_q <= request.op;
+                command_addr_q <= request.address[12:0];
+                if (real_build_raw) begin
+                    if (is_segment_update(request.kind, request.op)) begin
+                        owner_valid <= 1'b1;
+                        owner_tag <= request.tag;
+                        owner_macro <= request.macrotag;
+                    end else if (owner_valid) begin
+                        owner_tag <= request.tag;
+                    end
+                    launch_src_sel_q <= file_source_seg.selector;
+                    phase <= EXECUTE_RAW;
+                end else begin
                     // Release uncommitted macro lock on 1639 A=0 assist so the injected
                     // assist macro can re-enter SEGBUILD with desc_lookup_sel_q intact.
                     if (exec_fault == FAULT_DESC_ASSIST && !file_changed) begin
                         owner_valid <= 1'b0;
                         complete <= 1'b0;
+                    end else if (is_segment_update(request.kind, request.op)) begin
+                        owner_valid <= 1'b1;
+                        owner_tag <= request.tag;
+                        owner_macro <= request.macrotag;
+                    end else if (owner_valid) begin
+                        owner_tag <= request.tag;
                     end
-                    if (command_q.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_2 && cmd_imm == SEG_FLD_SELECTOR)
+                    result_data_q <= exec_data;
+                    result_lflags_q <= exec_lflags;
+                    result_count_q <= exec_count;
+                    result_fault_q <= exec_fault;
+                    result_fault_error_q <= exec_fault_error;
+                    if (exec_fault != FAULT_NONE) fault_pending_q <= 1'b1;
+                    if (request.op == SEG_WRITE_SELECTOR && cmd_lseg == LSEG_2 && cmd_imm == SEG_FLD_SELECTOR)
                         desc_lookup_sel_q <= seg_field_value[15:0];
-                    else if (command_q.op == SEG_MOVE && file_destination == LSEG_2)
+                    else if (request.op == SEG_MOVE && file_destination == LSEG_2)
                         desc_lookup_sel_q <= file_source_seg.selector;
-                    else if (command_q.op == SEG_BUILD && file_command_valid &&
+                    else if (request.op == SEG_BUILD && file_command_valid &&
                              file_destination == LSEG_2 && !(build_mode inside {SEGBUILD_QUERY_LSL, SEGBUILD_QUERY_LAR}))
                         desc_lookup_sel_q <= built_desc.selector;
                     if (query_next_we) begin
                         query_valid_q <= query_next_valid;
                         query_result_q <= query_next_result;
                     end
+                    sync_cs_base_pulse_q <= (request.op == SEG_SYNC_CS_BASE);
+                    sync_sasz_pulse_q    <= (request.op == SEG_SYNC_SASZ);
+                    if (request.op == SEG_SYNC_SASZ) sync_sasz_stack32_q <= sync_sasz_stack32_n;
                     phase <= RESULT;
                 end
-                RESULT: if (result_valid && result_grant) begin
-                    if (owner_valid && result_fault_q == FAULT_NONE) begin
-                        complete <= complete ||
-                            command_q.op inside {SEG_BUILD, SEG_MOVE} ||
-                            (command_q.op == SEG_WRITE_SELECTOR &&
-                             (command_q.address[12:9] >= 4'd6 ||
-                              (command_q.address[12:9] == LSEG_1 && (command_q.address[8:0] inside {SEG_FLD_FP_FCS, SEG_FLD_FP_FDS}))));
-                    end
-                    phase <= IDLE;
+            end else if (phase == EXECUTE_RAW) begin
+                result_data_q <= exec_data;
+                result_lflags_q <= exec_lflags;
+                result_count_q <= exec_count;
+                result_fault_q <= exec_fault;
+                result_fault_error_q <= exec_fault_error;
+                if (exec_fault != FAULT_NONE) fault_pending_q <= 1'b1;
+                phase <= RESULT;
+            end else if (phase == RESULT && result_valid && result_grant) begin
+                if (owner_valid && result_fault_q == FAULT_NONE) begin
+                    complete <= complete ||
+                        command_op_q inside {SEG_BUILD, SEG_MOVE} ||
+                        (command_op_q == SEG_WRITE_SELECTOR &&
+                         (command_addr_q[12:9] >= 4'd6 ||
+                          (command_addr_q[12:9] == LSEG_1 && (command_addr_q[8:0] inside {SEG_FLD_FP_FCS, SEG_FLD_FP_FDS}))));
                 end
-                default: ;
-            endcase
+                phase <= IDLE;
+            end
             if (file_publish) begin
                 assert (prepared || cpl_write_valid)
                 else $fatal(1, "Uncompleted segment operation reached publication");

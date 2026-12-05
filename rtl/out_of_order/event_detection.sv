@@ -63,6 +63,7 @@ module event_detection
     input  logic                triple_ok = 1'b0,
     input  logic                triple_macro = 1'b0,
     input  logic                branch_in_macro,
+    input  logic                micro_br_in_macro = 1'b0,
     input  logic                younger_has_recovery,
     input  logic                branch_in_younger,
     input  logic                younger2_has_recovery = 1'b0,
@@ -128,6 +129,7 @@ module event_detection
     output logic [4:0]          software_length,
     output logic [4:0]          assist_length,
     output logic                clear,
+    output logic                micro_clear,
     output logic                redirect,
     output logic                segment_discard,
     output logic                restore_repeat_flags,
@@ -377,10 +379,16 @@ module event_detection
     // 93 -> speculative owners: async clear must not traverse acceptance,
     // pairing and finish before returning to this OR. Cross-macro pairing is
     // inhibited while `recovery_active`, so `pair_ok`/`triple_ok` never feed `clear`.
+    // US5729728 ROClear (`micro_clear`): squashes wrong-path micro-uops inside an
+    // active streaming macro while preserving committed prefix state and MAR/MS.
     assign clear = event_flush || (retirement_enabled &&
         (inst_bp_ready || fault_ready_local || software_marker ||
-         (finish_ready && (branch_in_macro ||
+         (finish_ready && (branch_in_macro || micro_br_in_macro ||
              ((!context_macro.streaming || eom) && (fe_sync_seen_q || fe_sync_now))))));
+    assign micro_clear = !event_flush && retirement_enabled &&
+        !inst_bp_ready && !fault_ready_local && !software_marker &&
+        finish_ready && micro_br_in_macro && !branch_in_macro &&
+        !((!context_macro.streaming || eom) && (fe_sync_seen_q || fe_sync_now));
     // Redirect remains for mispredicts, FE_SYNC/SET_NEXT_IP, and serial far control.
     assign redirect = publish && (branch_in_macro || fe_sync_seen_q || (retire_accept && fe_sync_now) ||
         (context_macro.serial && context_macro.branch) ||

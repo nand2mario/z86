@@ -7,7 +7,9 @@
 // A mispredicted branch in macro k commits macros 0..k and squashes macros > k.
 module retire_commit
     import z86_pkg::*;
-(
+#(
+    parameter bit ENABLE_SPAN = 1'b0
+) (
     input  logic                clk,
     input  logic                reset_n,
     input  logic                init_valid,
@@ -82,8 +84,11 @@ module retire_commit
     input  logic [7:0]          candidate4_fault = 8'd0,
 
     input  logic                start_ready,
+    input  logic                walk_active = 1'b0,
+    input  logic                intr_or_trap_pending = 1'b0,
     output logic                start_valid,
     output logic [2:0]          start_cand_idx,
+    output logic [1:0]          start_skip,
     output uop_tag_t            start_tag,
     output uop_tag_t            start_macro_tag,
     output logic [4:0]          start_count,
@@ -95,9 +100,11 @@ module retire_commit
     input  retirement_payload_t payload1,
     input  retirement_payload_t payload2 = '0,
 
-    // JEU recovery window.
+    // JEU recovery window (macro branch and speculative microbranch).
     input  logic                recovery_active,
     input  uop_tag_t            recovery_cutoff,
+    input  logic                micro_rec_active = 1'b0,
+    input  uop_tag_t            micro_rec_cutoff = '0,
 
     // Retirement releases and pointer feedback.
     output logic                serial_release,
@@ -110,6 +117,7 @@ module retire_commit
     output logic [4:0]          release_count,
     output logic                pair_macro,
     output logic                triple_macro,
+    output logic                span_macro,
     output logic                macro0_ends_at_lane1,
     output logic                prefetch_valid,
     output logic [1:0]          prefetch_count,
@@ -168,6 +176,7 @@ module retire_commit
     output logic                pair_ok,
     output logic                triple_ok,
     output logic                branch_in_macro,
+    output logic                micro_br_in_macro,
     output logic                younger_has_recovery,
     output logic                branch_in_younger,
     output logic                younger2_has_recovery,
@@ -187,6 +196,7 @@ module retire_commit
     logic near_branch0, near_branch1, near_branch2;
     logic same_macro1, same_macro2;
     logic macro0_can_pair, pair_1_1_ok, pair_1_2_ok, pair_2_1_ok;
+    logic span_1_1_ok, span_1_2_ok, span_2_1_ok, span_ok;
     logic [1:0] accept_count;
     logic [2:0] pair_pop;
     retire_t u0, u1, u2;
@@ -204,8 +214,16 @@ module retire_commit
     logic start_follow;
 
     function automatic logic exclusive_retire(input retire_t u);
-        return u.kind inside {U_BR, U_SEG, U_SYSTEM, U_STOP} ||
+        return u.kind inside {U_BR, U_MICROBRANCH, U_SEG, U_SYSTEM, U_STOP} ||
             (u.kind == U_FLAGS && u.op != 0);
+    endfunction
+
+    function automatic logic is_span_safe_uop(input retire_t u);
+        return !exclusive_retire(u) && !u.flow_fl3 &&
+               !(u.kind inside {U_FP, U_FP_PIPE}) &&
+               !(u.kind == U_LD && (u.op inside {LD_FP_REAL32, LD_FP_REAL64})) &&
+               !(u.kind == U_STD && u.op[4]) &&
+               !is_fp_phys_reg(u.dest) && (u.dest != REG_FCC);
     endfunction
 
     function automatic logic [31:0] flags_mask_of(input retire_t u, input retirement_payload_t p);
@@ -240,6 +258,8 @@ module retire_commit
     // Stage 93 — JEU recovery windows
     // -------------------------------------------------------------------------
     assign branch_in_macro = recovery_active && context_q.tag <= recovery_cutoff && recovery_cutoff < end_tag_q;
+    assign micro_br_in_macro = micro_rec_active && context_q.streaming &&
+        start_tag_q <= micro_rec_cutoff && micro_rec_cutoff < end_tag_q;
     assign younger_has_recovery = recovery_active &&
         queued_macro.tag <= recovery_cutoff &&
         recovery_cutoff < queued_tag + uop_tag_t'(queued_count);
@@ -315,28 +335,69 @@ module retire_commit
         !queued1_macro.flags_state && queued1_macro.closed &&
         payload2.macrotag == queued1_macro.tag && payload2.tag == queued1_tag;
 
-    assign pair_ok = pair_1_1_ok || pair_1_2_ok || pair_2_1_ok;
+    // Cross-macro partial spanning (`span_1_2`, `span_1_1`, `span_2_1`): when `macro0`
+    // finishes on lane 0 or lane 1 and `queued` (`cands[0]`) is a multi-uop fault-free
+    // bounded integer macro (`count >= 2`), commit its leading 1–2 uops in the remaining
+    // retirement lanes and start `cands[0]` at `commit_index = 1` or `2` next clock.
+    logic queued_span_ok;
+    assign queued_span_ok = ENABLE_SPAN && macro0_can_pair && !walk_active && !intr_or_trap_pending &&
+        !clear && !event_hold && !event_flush && !assist_request && !replay_request &&
+        !software_request && !fault_event &&
+        (!exclusive0 || near_branch0) &&
+        queued_valid && queued_eom && queued_fault == 0 &&
+        !queued_macro.streaming && !queued_macro.serial &&
+        !queued_macro.flags_state && queued_macro.closed &&
+        cands[0].valid && (cands[0].fault == 0) &&
+        (cands[0].macro.tag == queued_macro.tag) && (cands[0].tag == queued_tag) &&
+        (cands[0].count == queued_count) && (cands[0].count == cands[0].macro.count) &&
+        cands[0].macro.valid && cands[0].macro.closed && oldest.valid && (queued_tag == end_tag_q);
+
+    assign span_1_2_ok = (RETIRE_LANES >= 3) && queued_span_ok && (commit_left == 5'd1) &&
+        (queued_count >= 5'd3) && payload_valid[1] && payload_valid[2] &&
+        is_span_safe_uop(u1) && is_span_safe_uop(u2) &&
+        (payload1.macrotag == queued_macro.tag) && (payload1.tag == queued_tag) &&
+        (payload2.macrotag == queued_macro.tag) && (payload2.tag == queued_tag + 16'd1);
+
+    assign span_1_1_ok = (RETIRE_LANES >= 2) && queued_span_ok && (commit_left == 5'd1) &&
+        (queued_count >= 5'd2) && !pair_1_2_ok && !span_1_2_ok && payload_valid[1] &&
+        is_span_safe_uop(u1) &&
+        (payload1.macrotag == queued_macro.tag) && (payload1.tag == queued_tag);
+
+    assign span_2_1_ok = (RETIRE_LANES >= 3) && queued_span_ok && (commit_left == 5'd2) && same_macro1 &&
+        (queued_count >= 5'd2) && !exclusive1 && payload_valid[2] &&
+        is_span_safe_uop(u2) &&
+        (payload2.macrotag == queued_macro.tag) && (payload2.tag == queued_tag);
+
+    assign span_ok    = span_1_1_ok || span_1_2_ok || span_2_1_ok;
+    assign pair_ok    = pair_1_1_ok || pair_1_2_ok || pair_2_1_ok;
     assign pair_macro = accept0 && pair_ok;
     assign triple_macro = accept0 && triple_ok;
-    assign macro0_ends_at_lane1 = accept0 && pair_2_1_ok;
+    assign span_macro = accept0 && span_ok;
+    assign macro0_ends_at_lane1 = accept0 && (pair_2_1_ok || span_2_1_ok);
     // Cross-macro pairing requires `!recovery_active`, so younger paired/tripled macros never carry recovery.
     assign branch_in_younger  = 1'b0;
     assign branch_in_younger2 = 1'b0;
 
     logic raw_accept1, raw_accept2;
-    assign raw_accept1 = same_macro1 || pair_1_1_ok || pair_1_2_ok;
-    assign raw_accept2 = same_macro2 || pair_1_2_ok || pair_2_1_ok || triple_ok;
+    assign raw_accept1 = same_macro1 || pair_1_1_ok || pair_1_2_ok || span_1_1_ok || span_1_2_ok;
+    assign raw_accept2 = same_macro2 || pair_1_2_ok || pair_2_1_ok || triple_ok || span_1_2_ok || span_2_1_ok;
     assign accept1 = accept0 && raw_accept1;
     assign accept2 = accept0 && raw_accept2;
     assign payload_ready = {accept2, accept1, accept0};
     assign accept_count = accept2 ? 2'd3 : accept1 ? 2'd2 : accept0 ? 2'd1 : 2'd0;
 
-    // 93: compute last_payload / publish_end_tag off accept0/inst_bp_fault so store_queue
-    // commit bounds evaluate in parallel with breakpoint checks (gated by commit_valid at exit).
+    // 93: compute last_payload / publish_end_tag off accept0/inst_bp_fault and span_ok
+    // (which carries fault_event -> fault_bram_ready) so store_queue commit bounds
+    // evaluate in parallel with breakpoint and fault-BRAM checks.
+    // When `span_ok` is active, `queued` has not finished yet so `store_queue` commits only `macro0`.
+    logic publish_use_lane2, publish_use_lane1;
     assign last_payload = same_macro2 ? payload2 :
         same_macro1 ? payload1 : payload0;
     assign last_accepted_payload = raw_accept2 ? payload2 : raw_accept1 ? payload1 : payload0;
-    assign publish_end_tag = last_accepted_payload.tag;
+    assign publish_use_lane2 = same_macro2 || pair_1_2_ok || pair_2_1_ok || triple_ok;
+    assign publish_use_lane1 = same_macro1 || pair_1_1_ok;
+    assign publish_end_tag = publish_use_lane2 ? payload2.tag :
+                             publish_use_lane1 ? payload1.tag : payload0.tag;
 
     assign finish_ready = eligible0 && (commit_left == 5'd1 ||
         (same_macro1 && commit_left == 5'd2) ||
@@ -364,9 +425,10 @@ module retire_commit
     assign pair_pop = finish ? (triple_macro ? 3'd2 : pair_macro ? 3'd1 : 3'd0) : 3'd0;
     assign start_cand_idx = pair_pop;
     assign start_cand = cands[pair_pop];
-    assign start_tag = start_cand.tag;
+    assign start_skip = (!span_macro) ? 2'd0 : (span_1_2_ok ? 2'd2 : 2'd1);
+    assign start_tag = start_cand.tag + uop_tag_t'(start_skip);
     assign start_macro_tag = start_cand.macro.tag;
-    assign start_count = start_cand.count;
+    assign start_count = start_cand.count - {3'd0, start_skip};
 
     // 92/93: verify contiguous tag follow across active finish + paired macros.
     always_comb begin : check_start_follow
@@ -417,7 +479,8 @@ module retire_commit
         end
 
         pf0_ok = (RETIRE_LANES >= 2) && pf0.valid && pf0.eom && pf0.fault == 0 &&
-            (pf0.count == 5'd1 || ((RETIRE_LANES >= 3) && pf0.count == 5'd2)) &&
+            (ENABLE_SPAN ? (pf0.count >= 5'd1) :
+                           (pf0.count == 5'd1 || ((RETIRE_LANES >= 3) && pf0.count == 5'd2))) &&
             !pf0.macro.streaming && !pf0.macro.serial &&
             !pf0.macro.flags_state && pf0.tag == active_end_tag;
 
@@ -432,7 +495,7 @@ module retire_commit
         if (!pf0_ok) begin
             prefetch_count = 2'd0;
             prefetch1_macro = pf0.macro.tag;
-        end else if (pf0.count == 5'd2) begin
+        end else if (ENABLE_SPAN ? (pf0.count >= 5'd2) : (pf0.count == 5'd2)) begin
             prefetch_count = 2'd2;
             prefetch1_macro = pf0.macro.tag;
         end else if (pf1_ok) begin
@@ -569,7 +632,12 @@ module retire_commit
             rep_in_progress <= 0;
         end else begin
             automatic logic [4:0] macro0_step;
-            macro0_step = pair_2_1_ok ? 5'd2 : pair_macro ? 5'd1 : 5'(accept_count);
+            macro0_step = (pair_2_1_ok || span_2_1_ok) ? 5'd2 :
+                          (pair_macro || span_macro)   ? 5'd1 : 5'(accept_count);
+`ifndef SYNTHESIS
+            assert (!span_macro || start_valid)
+                else $fatal(1, "retire_commit span_macro committed younger uops without starting next macro");
+`endif
             checkpoint_valid <= 0;
             if (event_flush || software_request || assist_request || replay_request) begin
                 instruction_active <= 0;
@@ -616,14 +684,22 @@ module retire_commit
                     assert (start_cand.macro.tag == context_q.tag && start_cand.macro.streaming)
                     else $fatal(1, "Retirement replaced an unfinished instruction context");
                 instruction_active <= 1;
-                if (!instruction_active || publish) macro0_has_store_q <= 0;
+                if (start_skip != 2'd0) begin
+                    macro_mid_q <= 1'b1;
+                    macro0_has_store_q <=
+                        (span_1_2_ok && ((u1.kind inside {U_STA, U_STD}) || (u2.kind inside {U_STA, U_STD}))) ||
+                        (span_1_1_ok && (u1.kind inside {U_STA, U_STD})) ||
+                        (span_2_1_ok && (u2.kind inside {U_STA, U_STD}));
+                end else if (!instruction_active || publish) begin
+                    macro0_has_store_q <= 0;
+                end
                 context_q <= start_cand.macro;
                 end_tag_q <= start_cand.tag + uop_tag_t'(start_cand.count);
                 start_tag_q <= start_cand.tag;
                 context_count_q <= start_cand.count;
                 eom_q <= start_cand.eom;
-                commit_left <= start_cand.count;
-                commit_index <= 0;
+                commit_left <= start_cand.count - {3'd0, start_skip};
+                commit_index <= {3'd0, start_skip};
             end
         end
     end
