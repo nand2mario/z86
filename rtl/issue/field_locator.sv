@@ -226,7 +226,8 @@ module field_locator
                     (facts[7:0] inside {8'h8f, 8'hc6, 8'hc7} && modrm_byte[5:3] != 0) ||
                     (facts[7:0] inside {8'h8c, 8'h8e} && modrm_byte[5:3] >= 6) ||
                     (facts[7:0] == 8'h8e && modrm_byte[5:3] == 1) ||
-                    (facts[7:0] == 8'hff && modrm_byte[5:3] inside {3'd3, 3'd5} && modrm_byte[7:6] == 3))) ||
+                    (facts[7:0] == 8'hff && ((modrm_byte[5:3] inside {3'd3, 3'd5} && modrm_byte[7:6] == 3) ||
+                                              modrm_byte[5:3] == 3'd7)))) ||
                 (opcode_escape && (
                     (facts[7:0] == 8'h00 && (!pm_active || modrm_byte[5:3] >= 3'd6)) ||
                     ((facts[7:0] inside {8'h02, 8'h03}) && !pm_active) ||

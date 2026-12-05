@@ -410,10 +410,10 @@ module rs
     rs_scheduler #(
         .ENTRIES          (NS),
         .PORTS            (DISPATCH_PORTS),
-        .GROUP_SIZE       (2),
+        .GROUP_SIZE       ((SINGLE_ALU && SHARED_AGU) ? 2 : 1),
         .PORT_ACTIVE_MASK ({1'b1, !SHARED_AGU, 1'b1, !SINGLE_ALU, 1'b1}),
-        .MAX_AGE          (7),
-        .RR_TIEBREAK      (1'b0)
+        .MAX_AGE          ((SINGLE_ALU && SHARED_AGU) ? 7 : 15),
+        .RR_TIEBREAK      (!(SINGLE_ALU && SHARED_AGU))
     ) scheduler (
         .clk,
         .reset_n,

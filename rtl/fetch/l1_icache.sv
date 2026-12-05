@@ -39,9 +39,9 @@ module l1_icache
     input  logic         cr0_cd,
     output logic         resp_valid,
     input  logic         resp_ready,
-    output logic [31:0]  resp_id,
-    output logic [127:0] resp_data,
-    output ild_byte_pre_t [15:0] resp_pre,
+    (* extract_reset = "no" *) output logic [31:0]  resp_id,
+    (* extract_reset = "no" *) output logic [127:0] resp_data,
+    (* extract_reset = "no" *) output ild_byte_pre_t [15:0] resp_pre,
     output icache_mark_line_t    resp_marks,
     input  icache_mark_wb_t      mark_wb,
     input  logic         invalidate_all,
@@ -94,17 +94,17 @@ module l1_icache
     logic sample_valid, sample_stale;
     set_t sample_set;
     logic miss_active, miss_sent, miss_cacheable, miss_no_alloc, miss_bypass, miss_poisoned;
-    logic [31:0] miss_line, miss_id;
+    (* extract_reset = "no" *) logic [31:0] miss_line, miss_id;
     logic snoop_s2;
     set_t snoop_set;
-    tag_t snoop_tag;
+    (* extract_reset = "no" *) tag_t snoop_tag;
     sb_sab_t      sb_sab_local_q;
-    logic [7:0]   sb_sab_set1_q[NST];
+    (* extract_reset = "no" *) logic [7:0]   sb_sab_set1_q[NST];
     logic [NST-1:0] sb_sab_wrap_q;
     logic         dcu_store_valid_local_q;
-    logic [27:0]  dcu_store_set_local_q;
+    (* extract_reset = "no" *) logic [27:0]  dcu_store_set_local_q;
     logic smc_s2_valid_q, smc_s2_t1_hit_q;
-    logic [31:4] smc_s2_line_q;
+    (* extract_reset = "no" *) logic [31:4] smc_s2_line_q;
     localparam int PRE_BITS = $bits(ild_byte_pre_t) * 16;
     localparam int LINE_WORD_BITS = 128 + PRE_BITS;
     logic [LINE_WORD_BITS-1:0] way_word [WAYS];
@@ -350,7 +350,7 @@ module l1_icache
                     if (miss_active && mem_resp_valid) begin
                         resp_marks <= '0;
                     end
-                    if (wb_do) begin
+                    if (wb_do && !(accept && hit && (wb_idx == mc_trk_ptr))) begin
                         mc_trk_valid[wb_idx] <= 1'b0;
                     end
                     if (snoop_s2) begin
@@ -415,15 +415,12 @@ module l1_icache
             end
             sample_valid <= 0; sample_stale <= 0; sample_set <= 0;
             miss_active <= 0; miss_sent <= 0; miss_cacheable <= 0; miss_no_alloc <= 0; miss_bypass <= 0; miss_poisoned <= 0;
-            miss_line <= 0; miss_id <= 0;
-            snoop_s2 <= 0; snoop_set <= 0; snoop_tag <= 0;
+            snoop_s2 <= 0; snoop_set <= 0;
             sb_sab_local_q <= '0;
-            for (int r = 0; r < NST; r++) sb_sab_set1_q[r] <= 8'd0;
             sb_sab_wrap_q <= '0;
             dcu_store_valid_local_q <= 1'b0;
-            dcu_store_set_local_q <= 28'd0;
-            smc_s2_valid_q <= 0; smc_s2_t1_hit_q <= 0; smc_s2_line_q <= 0;
-            resp_valid <= 0; resp_id <= 0; resp_data <= 0; resp_pre <= '0;
+            smc_s2_valid_q <= 0; smc_s2_t1_hit_q <= 0;
+            resp_valid <= 0;
             ev_hit <= 1'b0; ev_miss <= 1'b0;
 `ifndef Z86_HARDWARE
             hits <= 0; misses <= 0; merges <= 0;

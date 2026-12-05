@@ -30,6 +30,7 @@ module isb
     input  logic [31:0] init_ip,
     input  logic [31:0] cs_base,
     input  logic [31:0] cs_base_p16 = 32'd0,
+    input  logic        cs_base_changed = 1'b0,
     input  logic        code32,
     input  logic        a20_enable,
     input  logic        phys_a20_enable,
@@ -158,8 +159,11 @@ module isb
     (* extract_reset = "no" *) btb_block_t                    line_pred_q[LINES];
     (* extract_reset = "no" *) instruction_byte_mark_t [15:0] line_marks_q[LINES];
     logic [LINES-1:0]                                         line_marks_any_q, line_marks_any_d;
-    logic                                                     evict_next2_q;
-    (* extract_reset = "no" *) logic [31:0]                   evict_next2_pc_q;
+    // 11/13: per-slot 4-bit allocation generation mixed into `candidate_id[5:2]` so
+    // reclaiming an ISB slot within the same epoch never aliases stale ILD `mark_result`
+    // / L1I `mark_wb` / BTB responses from the evicted line.
+    logic [3:0]                                               slot_gen_q[LINES];
+    wire                                                      unused_next2_block_pc = ^next2_block_pc;
     logic [1:0]                                               lru_order_q[HALVES], lru_order_d[HALVES];
     logic [LINES-1:0]                                         mark_write_line_c;
     logic [LINES-1:0]                                         redir_is_head_c, redir_is_next_c, redir_is_victim_c;
@@ -547,6 +551,8 @@ module isb
     // 11: admit the next-IP selection into a resident or reclaimed half.
     always_comb begin : accept_lookup
         int resident_slot, slot;
+        logic [31:0] eff_epoch;
+        eff_epoch = redirect_valid ? redirect_state_d.epoch : state_q.epoch;
         resident_slot = -1;
         slot = -1;
         candidate_valid = 0;
@@ -582,7 +588,7 @@ module isb
             end else if (slot >= 0 && (!redirect_valid || redirect_state_d.epoch != 0)) begin
                 candidate_valid = 1;
                 candidate_slot = slot;
-                candidate_id = ((redirect_valid ? redirect_state_d.epoch : state_q.epoch) << 2) | 32'(slot);
+                candidate_id = {eff_epoch[25:0], slot_gen_q[slot], 2'(slot)};
                 btb_request_d.valid = 1;
                 btb_request_d.id = candidate_id;
             end
@@ -862,6 +868,7 @@ module isb
                 if (state_q.lines[line].pending && line_is_resp_id[line]) begin
                     if (!ild_carry_active && !line_is_next2[line] &&
                             (line_base_q[line] == mark_line_now) &&
+                            (!line_is_next[line] || (mark_off_now != 4'd0) || head_ends_clean) &&
                             response_marks.start[mark_off_now] &&
                             ({1'b0, mark_off_now} < response_marks.marked_end)) begin
                         resp_hit_seq         = 1'b1;
@@ -968,6 +975,7 @@ module isb
                             state_d.lines[line].mark_epoch      = line_epoch_res[line];
                             state_d.lines[line].marks_self_only = line_self_only_res[line];
                             state_d.lines[line].marks_from_zero = line_from_zero_res[line];
+                            state_d.lines[line].marks_cached    = 1'b0;
                         end
                     end
                 end
@@ -985,7 +993,14 @@ module isb
                 mark_advance    = {11'd0, resp_mark_adv};
             end
             // Mux target PC before a single `set_spec_target` call (`stage13_taken` wins over `prefetch_valid`).
-            if (stage13_taken || (prefetch_valid && !redirect_valid))
+            // On a CS-base transition (1-cycle window before registered far/event redirect), drop stale
+            // target_raw_lin computed under the previous CS base so nextip/ILD never see a mismatched base.
+            if (cs_base_changed) begin
+                state_d.target_valid          = 1'b0;
+                state_d.target_deferred       = 1'b0;
+                state_d.target_mark_attempted = 1'b0;
+                state_d.target_next_rescan    = 1'b0;
+            end else if (stage13_taken || (prefetch_valid && !redirect_valid))
                 set_spec_target(state_d, stage13_taken ? stage13_target : prefetch_pc, stage13_taken);
             if ((state_d.target_valid != state_q.target_valid) ||
                 (state_d.target_valid && state_d.target_pc != state_q.target_pc)) begin
@@ -1016,11 +1031,6 @@ module isb
                 state_d.lines[candidate_slot] = clear_line_ctrl(state_d.lines[candidate_slot]);
                 state_d.lines[candidate_slot].pending = 1'b1;
                 line_marks_any_d[candidate_slot]      = 1'b0;
-            end
-            // 13H: apply 1-cycle registered `next2_line` mark-cache eviction rewind so late
-            // `candidate_valid` (`pointer_logic -> nextip -> itlb`) never feeds `mark_pc -> mark_raw_lin`.
-            if (L1I_MARK_CACHE_EN && evict_next2_q) begin
-                state_d.mark_pc = evict_next2_pc_q;
             end
             if (response_valid) begin
                 state_d.outstanding = state_d.outstanding - 3'd1;
@@ -1195,6 +1205,8 @@ module isb
                     (keep_marks && state_q.lines[line].valid) ? line_self_only_res[line] : 1'b0;
                 redirect_state_d.lines[line].marks_from_zero =
                     (keep_marks && state_q.lines[line].valid) ? line_from_zero_res[line] : 1'b0;
+                redirect_state_d.lines[line].marks_cached =
+                    (keep_marks && state_q.lines[line].valid && !mark_write_line_c[line]) ? state_q.lines[line].marks_cached : 1'b0;
                 // Refresh a retained RET line's dynamic RSB target immediately on BAC redirects
                 // (and invalidate on JEU/rsb_restore so BTB re-probes the restored RSB).
                 if (redirect_state_d.lines[line].valid &&
@@ -1205,17 +1217,23 @@ module isb
             end else if (is_next[line]) begin
                 keep_next_marks = keep_marks && !head_self_only &&
                     !line_self_only_res[line] && line_from_zero_res[line] &&
-                    (line_epoch_res[line] == retained_epoch);
+                    (line_epoch_res[line] == retained_epoch) &&
+                    (head_marks[15].last == line_marks_res[line][0].start) &&
+                    (head_marks[15].last || !(mark_write_line_c[line] ? 1'b0 : state_q.lines[line].marks_cached));
                 redir_keep_next_marks_c = keep_next_marks;
                 redirect_state_d.lines[line].mark_epoch = line_epoch_res[line];
                 redirect_state_d.lines[line].marks_self_only =
                     (keep_next_marks && state_q.lines[line].valid) ? line_self_only_res[line] : 1'b0;
                 redirect_state_d.lines[line].marks_from_zero =
                     (keep_next_marks && state_q.lines[line].valid) ? line_from_zero_res[line] : 1'b0;
+                redirect_state_d.lines[line].marks_cached =
+                    (keep_next_marks && state_q.lines[line].valid && !mark_write_line_c[line]) ? state_q.lines[line].marks_cached : 1'b0;
             end else if (is_victim[line]) begin
                 redirect_state_d.lines[line].mark_epoch = line_epoch_res[line];
                 redirect_state_d.lines[line].marks_self_only = 1'b1;
                 redirect_state_d.lines[line].marks_from_zero = line_from_zero_res[line];
+                redirect_state_d.lines[line].marks_cached =
+                    !mark_write_line_c[line] ? state_q.lines[line].marks_cached : 1'b0;
             end else begin
                 redirect_state_d.lines[line] = clear_line_ctrl(redirect_state_d.lines[line]);
             end
@@ -1318,8 +1336,8 @@ module isb
             state_q.mark_epoch <= 1;
             state_q.epoch <= 1;
             line_marks_any_q <= '0;
-            evict_next2_q    <= 1'b0;
             for (int k = 0; k < HALVES; k++) lru_order_q[k] <= 2'(k);
+            for (int line = 0; line < LINES; line++) slot_gen_q[line] <= 4'd0;
         end else if (init_valid) begin
             logic [31:0] init_off_m, init_lin, init_lin_p16;
             init_off_m   = fetch_offset_mask(init_ip, code32);
@@ -1333,19 +1351,15 @@ module isb
             state_q.mark_epoch <= 1;
             state_q.epoch <= 1;
             line_marks_any_q <= '0;
-            evict_next2_q    <= 1'b0;
             for (int k = 0; k < HALVES; k++) lru_order_q[k] <= 2'(k);
+            for (int line = 0; line < LINES; line++) slot_gen_q[line] <= 4'd0;
         end else begin
-            logic evict_next2_hit;
-            evict_next2_hit = L1I_MARK_CACHE_EN && !redirect_valid && candidate_valid &&
-                state_q.lines[candidate_slot].valid && line_is_next2[candidate_slot] &&
-                line_marks_any_q[candidate_slot] &&
-                state_q.lines[candidate_slot].mark_epoch == state_q.mark_epoch;
             state_q <= state_d;
             line_marks_any_q <= line_marks_any_d;
             lru_order_q <= lru_order_d;
-            evict_next2_q <= evict_next2_hit;
-            if (evict_next2_hit) evict_next2_pc_q <= next2_block_pc;
+            for (int line = 0; line < LINES; line++)
+                if (candidate_valid && (redirect_valid ? (line == redir_alloc_slot) : (line == candidate_slot)))
+                    slot_gen_q[line] <= slot_gen_q[line] + 4'd1;
         end
         if (reset_n && !init_valid) begin
 `ifndef SYNTHESIS

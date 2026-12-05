@@ -20,6 +20,7 @@ module nextip
     input  logic          reset_n,
     input  logic          init_valid,
     input  logic [31:0]   cs_base,
+    input  logic          cs_base_changed = 1'b0,
     input  logic          code32,
     input  logic          a20_enable,
 
@@ -252,7 +253,8 @@ module nextip
             non_restart_sel = prediction_request;
             non_restart_lin = prediction_linear;
         end
-        selected = restart_request.valid ? restart_request : non_restart_sel;
+        selected = restart_request.valid ? restart_request :
+            ((redirect_valid && !retain_blocks) || cs_base_changed) ? '0 : non_restart_sel;
         linear   = restart_request.valid ? redirect_linear : non_restart_lin;
     end
     // 11: the selected source's physical line and resident half.

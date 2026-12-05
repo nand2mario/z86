@@ -2228,7 +2228,7 @@ module core
                           retirement_pending, retirement_data_pending, fault_request,
                           assist_request, software_request, replay_request,
                           replay_serialize_q, rob_release};
-            dbg_h16_q <= {ms_row.row_uip, 1'b0, issue_drained, serial_active,
+            dbg_h16_q <= {ms_row.row_uip, micro_rec_active, issue_drained, serial_active,
                           streaming_active, 1'b0, md_ready, fp_div_ready,
                           flags_state_busy, tag_draining, recovery_active,
                           decode_stream_active, ms_row_valid, smc_busy,
@@ -2248,6 +2248,33 @@ module core
                           address_drained, segment_owned};
         end
     end
+`ifndef SYNTHESIS
+    // Simulation-only deadlock detector (v35 M1 Z86_ASSERTIONS): catch stranded
+    // ROB/RS/MS or frontend-stop states immediately instead of spinning until timeout.
+    int unsigned sim_stall_clks_q;
+    logic [31:0] sim_prev_uops_ret_q;
+    always_ff @(posedge clk) begin : sim_deadlock_watchdog
+        if (!reset_n || init_valid || halted || faulted ||
+            (rob_used == 6'd0 && !frontend_stop_fetch) ||
+            (uops_retired != sim_prev_uops_ret_q)) begin
+            sim_stall_clks_q    <= 32'd0;
+            sim_prev_uops_ret_q <= uops_retired;
+        end else begin
+            sim_stall_clks_q <= sim_stall_clks_q + 32'd1;
+            if (sim_stall_clks_q == 32'd65536) begin
+                $fatal(1, "z86 pipeline deadlock (>65536 stalled clocks): cs:eip=%04x:%08x rob_used=%0d oldest=%04x macro=%04x stop=%0b(ev=%0b smc=%0b cm=%0b/%0b tc=%0b e7=%0b rh=%0b) issue_d=%0b exec_v=%05b mrec=%0b/%04x rec=%0b/%04x ser=%0b str=%0b ms=%0b/%04x seg_own=%0b ret_p=%0b ret_dp=%0b mob_d=%0b",
+                       segments[1], committed_ip, rob_used, rob_oldest_tag, rob_oldest_macro_tag,
+                       frontend_stop_fetch, event_busy, smc_stop_fetch, cache_maint_valid,
+                       cache_maint_busy, control_protocol.task_committed,
+                       control_protocol.post_e7_committed, frontend_redirect_hold,
+                       issue_drained, execution_valid, micro_rec_active, micro_rec_cutoff,
+                       recovery_active, recovery_cutoff, serial_active, streaming_active,
+                       ms_row_valid, ms_row.row_uip, segment_owned, retirement_pending,
+                       retirement_data_pending, mob_drained);
+            end
+        end
+    end
+`endif
     assign dbg_ms_uip      = ms_row.row_uip;
     assign dbg_fetch_valid = window_request_valid;
     assign dbg_fetch_pc    = window_request_pc;

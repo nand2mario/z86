@@ -62,8 +62,10 @@ module ifbr
         logic [SLOT_BITS-1:0] idx_next;
         logic [LINES-1:0]     align_match;
         logic                 align_self_only;
+        logic                 align_last15;
         logic [LINES-1:0]     target_match;
         logic                 target_self_only;
+        logic                 target_last15;
         logic                 target_start;
         logic [1:0]           target_epoch;
     } pc_resolve_t;
@@ -133,10 +135,12 @@ module ifbr
                         r.idx_h0 = SLOT_BITS'(line);
                         r.align_match[line] = 1'b1;
                         r.align_self_only   = state_view.lines[line].marks_self_only;
+                        r.align_last15      = state_view.lines[line].marks[15].last;
                         if (state_view.lines[line].marks[r.shift_amt].start) begin
                             r.target_start      = 1'b1;
                             r.target_epoch      = state_view.lines[line].mark_epoch;
                             r.target_self_only  = state_view.lines[line].marks_self_only;
+                            r.target_last15     = state_view.lines[line].marks[15].last;
                             r.target_match[line]= 1'b1;
                         end
                     end
@@ -191,23 +195,29 @@ module ifbr
     logic [1:0] rotation_mark_epoch;
     logic rotation_marks_valid;
     logic [LINES-1:0] rotation_line_marks_ok;
-    // 14: verify whether redirect target already starts on a marked boundary.
+    // 14: verify whether redirect target already starts on a marked boundary and
+    // enforce boundary continuity (`head.marks[15].last == next.marks[0].start`)
+    // across 16-byte line pairs so stale/offset-0 continuation marks can never
+    // corrupt a split instruction crossing byte 15 -> byte 0.
     always_comb begin : resolve_mark_validity
         logic [31:0] target_address;
-        logic target_self_only, align_self_only;
+        logic target_self_only, align_self_only, target_last15, align_last15, head_last15, skip_wrap_chk;
         logic [LINES-1:0] target_match_line, align_match_line;
         target_address = 32'd0;
         align_match_line = sel_res.align_match;
         align_self_only  = sel_res.align_self_only;
+        align_last15     = sel_res.align_last15;
         rotation_mark_epoch = state_view.mark_epoch;
         rotation_marks_valid = !eff_redirect_valid;
         target_self_only = 1'b0;
+        target_last15    = 1'b0;
         target_match_line = '0;
         if (HAS_ALT_PC || REDIRECT_USES_SEL) begin
             if (eff_redirect_valid && sel_res.target_start) begin
                 rotation_mark_epoch  = sel_res.target_epoch;
                 rotation_marks_valid = 1'b1;
                 target_self_only     = sel_res.target_self_only;
+                target_last15        = sel_res.target_last15;
                 target_match_line    = sel_res.target_match;
             end
         end else begin
@@ -219,15 +229,22 @@ module ifbr
                         rotation_mark_epoch = state_view.lines[line].mark_epoch;
                         rotation_marks_valid = 1'b1;
                         target_self_only = state_view.lines[line].marks_self_only;
+                        target_last15    = state_view.lines[line].marks[15].last;
                         target_match_line[line] = 1'b1;
                     end
         end
+        head_last15   = eff_redirect_valid ? target_last15 : align_last15;
+        skip_wrap_chk = sel_res.wrap16 && (cs_base[3:0] != 4'd0);
         for (int line = 0; line < LINES; line++) begin
+            logic cont_boundary_ok;
+            cont_boundary_ok = skip_wrap_chk ||
+                ((state_view.lines[line].marks[0].start == head_last15) &&
+                 (head_last15 || !state_view.lines[line].marks_cached));
             rotation_line_marks_ok[line] = rotation_marks_valid &&
                 (state_view.lines[line].mark_epoch == rotation_mark_epoch) &&
                 (!eff_redirect_valid ?
-                    (align_match_line[line] || (!align_self_only && !state_view.lines[line].marks_self_only && state_view.lines[line].marks_from_zero)) :
-                    (target_match_line[line] || (!target_self_only && !state_view.lines[line].marks_self_only && state_view.lines[line].marks_from_zero)));
+                    (align_match_line[line] || (!align_self_only && !state_view.lines[line].marks_self_only && state_view.lines[line].marks_from_zero && cont_boundary_ok)) :
+                    (target_match_line[line] || (!target_self_only && !state_view.lines[line].marks_self_only && state_view.lines[line].marks_from_zero && cont_boundary_ok)));
         end
     end
     for (genvar line = 0; line < LINES; line++) begin : rotator_inputs

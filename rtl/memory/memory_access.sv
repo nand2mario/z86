@@ -30,6 +30,7 @@ module memory_access
     // presented must read this instead of re-deriving it through the bypass.
     output logic            held_presented,
     output memory_request_t held_presented_request,
+    output logic            skid_presented,
 
     input  logic        response_valid,
     output logic        response_ready,
@@ -57,6 +58,7 @@ module memory_access
     assign response_ready = 1'b1;
     assign held_presented = held_valid;
     assign held_presented_request = held_request;
+    assign skid_presented = skid_valid_q;
     assign drained = !request_valid && outstanding == 0;
 
     // 41–43: advance 1-entry holder (plus 1-entry store preemption skid) and drain counter.

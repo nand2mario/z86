@@ -131,12 +131,12 @@ module segment_unit
                            DESC_SYS_INT32       = 4'he,
                            DESC_SYS_TRAP32      = 4'hf;
     phase_t phase;
-    logic owner_valid, complete, fault_pending_q;
+    logic owner_valid, owner_restarted_q, complete, fault_pending_q;
     logic sync_cs_base_pulse_q, sync_sasz_pulse_q, sync_sasz_stack32_q;
     uop_tag_t owner_tag, owner_macro, active_tag_q, active_macro_q;
     logic [4:0]  command_op_q;
     logic [12:0] command_addr_q;
-    logic launch, killed, owns_commit, file_start, file_publish, file_command_valid;
+    logic launch, killed, uop_killed, owns_commit, file_start, file_publish, file_command_valid;
     logic file_changed, file_code_changed;
     logic [31:0] file_cs_base;
     segment_command_t file_command;
@@ -164,15 +164,20 @@ module segment_unit
 
     assign eff_cpl = !pe_mode ? 2'd0 : vm86_mode ? 2'd3 : active_cpl;
 
+    // 33/93: separate macro-level discard (`killed`) from in-flight micro-uop squash
+    // (`uop_killed`). When a streaming macro crosses a ROB identity restart (`tag_restart`),
+    // `owner_restarted_q` records that `owner_macro` belongs to the prior tag epoch and is
+    // strictly older than any post-restart `squash_cutoff`, preventing false discard on
+    // subsequent in-macro microbranch recoveries.
     assign killed = clear ||
-        (owner_valid && squash_valid && owner_macro > squash_cutoff) ||
-        (phase != IDLE && squash_valid && active_macro_q > squash_cutoff) ||
+        (owner_valid && squash_valid && !owner_restarted_q && owner_macro > squash_cutoff) ||
         (owner_valid && phase != IDLE && request_fault && is_agu_segment_op(request.kind, request.op) &&
          request.macrotag == owner_macro && request.tag == active_tag_q);
+    assign uop_killed = killed || (phase != IDLE && squash_valid && active_tag_q > squash_cutoff);
     assign launch = request_valid && !request_fault && phase == IDLE &&
         (!owner_valid || request.macrotag == owner_macro) &&
         !checkpoint_publish &&
-        !killed && (!squash_valid || request.macrotag <= squash_cutoff);
+        !uop_killed && (!squash_valid || request.tag <= squash_cutoff);
     assign owns_commit = (owner_valid && owner_macro == commit_macro) ||
         (cpl_write_valid && !owner_valid);
     assign file_start = launch && !owner_valid && is_segment_update(request.kind, request.op) &&
@@ -188,12 +193,12 @@ module segment_unit
     assign prepared_macro = owner_macro;
     assign busy = (phase != IDLE) || fault_pending_q;
     assign drained = !owner_valid && phase == IDLE;
-    assign result_valid = request_valid && !killed && phase == RESULT &&
+    assign result_valid = request_valid && !uop_killed && phase == RESULT &&
         request.tag == active_tag_q && request.macrotag == active_macro_q;
     assign result_fault_error = result_fault_error_q;
     assign desc_lookup_sel_out = desc_lookup_sel_q;
-    assign sync_cs_base_pulse = sync_cs_base_pulse_q && !killed;
-    assign sync_sasz_pulse = sync_sasz_pulse_q && !killed;
+    assign sync_cs_base_pulse = sync_cs_base_pulse_q && !uop_killed;
+    assign sync_sasz_pulse = sync_sasz_pulse_q && !uop_killed;
     assign sync_sasz_stack32 = sync_sasz_stack32_q;
     wire   sync_sasz_stack32_n = sasz_override_pending ? sasz_override_stack32 : file_active_ss_b;
     logic [3:0] cmd_lseg;
@@ -210,7 +215,7 @@ module segment_unit
                               SEGBUILD_JMP_GATE_CS, SEGBUILD_CALL_GATE_CS});
     assign real_build_raw    = launch && request.op == SEG_BUILD &&
         (!pe_mode || vm86_mode) && (cmd_imm[8:4] == SEGBUILD_RAW) && (cmd_lseg != cmd_imm[3:0]);
-    assign exec_active       = (launch && !real_build_raw) || (phase == EXECUTE_RAW && !killed);
+    assign exec_active       = (launch && !real_build_raw) || (phase == EXECUTE_RAW && !uop_killed);
     // 33/41: execute directly on registered `request` (`memory_payload`) at `launch`
     // (taking EXECUTE_RAW only when real-mode SEGBUILD_RAW reads distinct src & dst via SINGLE_RW_PORT).
     assign file_source     = (real_build_nonraw || phase == EXECUTE_RAW) ? cmd_imm[3:0] : cmd_lseg;
@@ -807,6 +812,7 @@ module segment_unit
         if (!reset_n || init_valid || killed) begin
             phase <= IDLE;
             owner_valid <= 0;
+            owner_restarted_q <= 1'b0;
             complete <= 0;
             fault_pending_q <= 1'b0;
             sync_cs_base_pulse_q <= 1'b0;
@@ -840,8 +846,20 @@ module segment_unit
                 assert (phase == IDLE && !request_valid)
                 else $fatal(1, "Segment tag restart before command drain");
                 owner_tag <= 0;
+                if (owner_valid) owner_restarted_q <= 1'b1;
             end
-            if (launch) begin
+            if (uop_killed) begin
+                phase <= IDLE;
+                fault_pending_q <= 1'b0;
+                active_tag_q <= 0;
+                active_macro_q <= 0;
+                result_data_q <= 0;
+                result_lflags_q <= '0;
+                result_count_q <= '0;
+                result_fault_q <= 0;
+                result_fault_error_q <= 16'd0;
+                if (owner_valid && owner_tag > squash_cutoff) owner_tag <= squash_cutoff;
+            end else if (launch) begin
                 assert (is_agu_segment_op(request.kind, request.op) &&
                         (!owner_valid || request.tag > owner_tag))
                 else $fatal(1, "Invalid or reordered AGU segment command");
@@ -851,6 +869,7 @@ module segment_unit
                 command_addr_q <= request.address[12:0];
                 if (real_build_raw) begin
                     if (is_segment_update(request.kind, request.op)) begin
+                        if (!owner_valid) owner_restarted_q <= (request.macrotag > request.tag);
                         owner_valid <= 1'b1;
                         owner_tag <= request.tag;
                         owner_macro <= request.macrotag;
@@ -864,8 +883,10 @@ module segment_unit
                     // assist macro can re-enter SEGBUILD with desc_lookup_sel_q intact.
                     if (exec_fault == FAULT_DESC_ASSIST && !file_changed) begin
                         owner_valid <= 1'b0;
+                        owner_restarted_q <= 1'b0;
                         complete <= 1'b0;
                     end else if (is_segment_update(request.kind, request.op)) begin
+                        if (!owner_valid) owner_restarted_q <= (request.macrotag > request.tag);
                         owner_valid <= 1'b1;
                         owner_tag <= request.tag;
                         owner_macro <= request.macrotag;
@@ -916,6 +937,7 @@ module segment_unit
                 assert (prepared || cpl_write_valid)
                 else $fatal(1, "Uncompleted segment operation reached publication");
                 owner_valid <= 0;
+                owner_restarted_q <= 1'b0;
                 complete <= 0;
                 query_valid_q <= 1'b0;
             end

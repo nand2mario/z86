@@ -168,8 +168,8 @@ module l2_cache
 
     // Stage registers, retry buffer, eviction, install, flush, scrub.
     logic b_valid;
-    request_t b_req;
-    request_t retry [2];
+    (* extract_reset = "no" *) request_t b_req;
+    (* extract_reset = "no" *) request_t retry [2];
     logic [1:0] retry_count;
     logic scrubbing;
     set_t scrub_set;
@@ -179,7 +179,7 @@ module l2_cache
     logic [1:0] evict_word;
     way_t evict_way, evict_copy_way;
     logic [25:0] evict_line, wb_line;
-    logic [511:0] evict_buffer;
+    (* extract_reset = "no" *) logic [511:0] evict_buffer;
     logic install_active;
     logic [1:0] install_m, install_word;
     typedef enum logic [2:0] {F_IDLE, F_READ, F_CHECK, F_EVICT, F_WAIT, F_NEXT} flush_t;
@@ -192,7 +192,7 @@ module l2_cache
     set_t tag_fw_set;
     tag_entry_t tag_fw;
     logic [SET_BITS+1:0] data_fw_addr;
-    logic [127:0] data_fw;
+    (* extract_reset = "no" *) logic [127:0] data_fw;
     logic plru_fw_valid;
     set_t plru_fw_set;
     logic [2:0] plru_fw;
@@ -497,13 +497,43 @@ module l2_cache
                   !evict_active && !wb_busy && !flush_active && !install_active &&
                   !(flush && !flush_seen);
 
+    // L2 Datapath payload FFs (resetless in synthesis to cut control sets & 512b mux LUTs).
+    // `evict_copy_valid` and `install_active && m_no_alloc[install_m]` are strictly mutually
+    // exclusive, sharing one 128-bit write mux and 2-bit word decoder into `evict_buffer`.
+    wire         evict_buf_we    = evict_copy_valid || (install_active && m_no_alloc[install_m]);
+    wire [1:0]   evict_buf_word  = evict_copy_valid ? evict_copy_word : install_word;
+    wire [127:0] evict_buf_wdata = evict_copy_valid ? data_q[evict_copy_way] : install_line_word;
+    always_ff @(posedge clk) begin : l2_datapath_ff
+`ifndef SYNTHESIS
+        if (!reset_n) begin
+            b_req        <= '0;
+            retry[0]     <= '0;
+            retry[1]     <= '0;
+            evict_buffer <= '0;
+            data_fw      <= '0;
+        end else
+`endif
+        begin
+            data_fw <= data_wd;
+            b_req   <= a_next;
+            if (b_retry) begin
+                retry[0] <= b_req;
+                retry[1] <= retry[0];
+            end else if (a_from_retry) begin
+                retry[0] <= retry[1];
+            end
+            if (evict_buf_we)
+                evict_buffer[evict_buf_word*128 +: 128] <= evict_buf_wdata;
+        end
+    end
+
     // L2 Control (Stage A/B, retry, miss buffers, eviction, install, flush, scrub).
     always_ff @(posedge clk) begin
         if (!reset_n) begin
-            b_valid <= 0; b_req <= 0;
-            retry[0] <= 0; retry[1] <= 0; retry_count <= 0;
+            b_valid <= 0;
+            retry_count <= 0;
             scrubbing <= 1; scrub_set <= 0;
-            evict_active <= 0; evict_word <= 0; evict_way <= 0; evict_line <= 0; evict_buffer <= 0;
+            evict_active <= 0; evict_word <= 0; evict_way <= 0; evict_line <= 0;
             wb_busy <= 0; wb_sent <= 0; wb_line <= 0;
             install_active <= 0; install_m <= 0; install_word <= 0;
             drain_r_valid_q <= 1'b0; drain_r_tag_q <= '0; drain_r_wmask_q <= 16'd0;
@@ -512,7 +542,7 @@ module l2_cache
 `endif
             fstate <= F_IDLE; flush_set <= 0; flush_way <= 0; flush_seen <= 0; flush_done <= 0;
             tag_fw_we <= 0; data_fw_we <= 0; tag_fw_set <= 0; tag_fw <= 0;
-            data_fw_addr <= 0; data_fw <= 0;
+            data_fw_addr <= 0;
             plru_fw_valid <= 0; plru_fw_set <= 0; plru_fw <= 0;
             response_valid <= 0; response_data <= 0; response_tag <= 0; error <= 0;
             hit_count <= 0; miss_count <= 0;
@@ -545,18 +575,14 @@ module l2_cache
             end
             // Forward this clock's array writes to next clock's stage B.
             tag_fw_we <= tag_we; tag_fw_set <= tag_wa; tag_fw <= tag_wd;
-            data_fw_we <= data_we; data_fw_addr <= data_wa; data_fw <= data_wd;
+            data_fw_we <= data_we; data_fw_addr <= data_wa;
             plru_fw_valid <= plru_we; plru_fw_set <= plru_wa; plru_fw <= plru_wd;
             // A -> B. A retrying request goes back to the front (no take
             // happens in the clock B retries).
             b_valid <= a_take;
-            b_req <= a_next;
             if (b_retry) begin
-                retry[0] <= b_req;
-                retry[1] <= retry[0];
                 retry_count <= retry_count + 1'b1;
             end else if (a_from_retry) begin
-                retry[0] <= retry[1];
                 retry_count <= retry_count - 1'b1;
             end
             // B: answer, patch, join or allocate.
@@ -645,7 +671,6 @@ module l2_cache
                     wb_busy <= 1; wb_sent <= 0; wb_line <= evict_line;
                 end
             end
-            if (evict_copy_valid) evict_buffer[evict_copy_word*128+:128] <= data_q[evict_copy_way];
             if (evict_copy_valid && evict_copy_word == 3)
                 for (int k = 0; k < MSHRS; k++)
                     if (m_valid[k] && m_evicting[k] && m_line[k][SET_BITS-1:0] == evict_copy_set &&
@@ -677,8 +702,6 @@ module l2_cache
             // Install: four words, then the tag (dirty if a write merged), or stream
             // dirty CR0.CD no-alloc MSHRs straight into evict_buffer -> AXI writeback.
             if (install_active) begin
-                if (m_no_alloc[install_m])
-                    evict_buffer[install_word*128 +: 128] <= install_line_word;
                 install_word <= install_word + 1'b1;
                 if (install_word == 3) begin
                     install_active <= 0;

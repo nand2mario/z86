@@ -296,8 +296,8 @@ module mob
     };
 
     logic d_valid;
-    logic memory_candidate_ready_no_direct;
-    memory_access #(.ENABLE_SKID(1'b0)) memory_access (
+    logic memory_candidate_ready_no_direct, skid_presented;
+    memory_access #(.ENABLE_SKID(1'b1)) memory_access (
         .clk,
         .reset_n        (reset_n && !init_valid),
         .candidate_valid(memory_candidate_valid),
@@ -309,6 +309,7 @@ module mob
         .direct_request,
         .held_presented (held_presented),
         .held_presented_request(held_request),
+        .skid_presented (skid_presented),
         .request_valid  (d_valid),
         .request_ready  (d_ready),
         .request        (memory_request),
@@ -353,7 +354,7 @@ module mob
     assign d_st_req_valid     = L1D_VIPT_FAST_HIT_EN && reset_n && !init_valid &&
                                 sb_fragment_valid && !sb_fragment_discard &&
                                 !sb_fragment_device && !sb_fragment_alloc && sb_fast_pipe_ready &&
-                                !io_fragment_valid &&
+                                !io_fragment_valid && !skid_presented &&
                                 !(held_presented && held_request.owner == MEMORY_STORE) &&
                                 l2_cacheable(sb_fragment_address, CACHEABLE_LIMIT);
     assign d_st_req_addr      = sb_fragment_address;
@@ -377,7 +378,8 @@ module mob
         .SINGLE_ROTATOR    (STORE_SINGLE_ROTATOR),
         .COALESCE_QWORD    (DCU_BYTES == 8 && !SHARED_AGU),
         .USE_DATA_RAM      (NST > 4),
-        .SAME_CYCLE_PIPE_RESP(1'b0)
+        .SAME_CYCLE_PIPE_RESP(1'b0),
+        .NARROW_TAG_COMPARE(1'b1)
     ) store_queue (
         .clk,
         .reset_n             (reset_n && !init_valid),
@@ -655,13 +657,15 @@ module mob
         (lb_address_fp_mode == FP_LD_NONE) &&
         !(memory_payload.op == MEM_ATOMIC && memory_payload.size == 2'd3);
     assign load_spec_wake_tag     = lb_address_tag;
-    // 41/42: gate 3-cycle speculative load->ALU bypass with `!sb_fragment_valid` (instead of
-    // `!(sb_fragment_valid && !sb_fast_accept)`) to sever the 41-level `d_st_req_valid -> dcu ->
-    // d_st_req_ready -> load_spec_bypass_valid -> rs_buffer -> rs_ready` feedback loop.
+    // 41/42: memory_access #(.ENABLE_SKID(1)) lets direct_valid preempt senior stores
+    // into held_request/skid_request_q without gating on sb_fragment_valid or d_st_req_ready,
+    // preserving 3-cycle load->ALU bypass alongside banked fast stores with zero feedback loop.
+    // Use `fwd_no_match` (`!unknown_address && !(|bank_any_match)`) directly off `address_match`
+    // to bypass the youngest-store priority encoder and byte-lane rotation on the RS bypass path.
+    logic fwd_no_match;
     assign load_spec_bypass_valid = L1D_VIPT_FAST_HIT_EN && arrival_direct_q.valid &&
-        arrival_direct_q.fast_alu_ok && arrival_fwd_active && !forwarding_blocked &&
-        !sb_fragment_valid && !held_presented && d_vipt_fast_hit &&
-        ((sb_forwarded_have & 8'h0f) == 8'h00);
+        arrival_direct_q.fast_alu_ok && arrival_fwd_active && fwd_no_match &&
+        !held_presented && d_vipt_fast_hit;
     assign load_spec_bypass_tag   = arrival_direct_q.tag;
     assign load_spec_bypass_data  = d_vipt_fast_data32;
 
@@ -743,7 +747,7 @@ module mob
         direct_request.be = direct_use_wide ?
             (direct_required_bytes << arrival_direct_q.address[2:0]) :
             {4'd0, direct_required_bytes[3:0] << arrival_direct_q.address[1:0]};
-        direct_valid = arrival_fwd_active && !forwarding_blocked && !(sb_fragment_valid && !sb_fast_accept) &&
+        direct_valid = arrival_fwd_active && !forwarding_blocked &&
             (direct_use_wide ?
                 ({1'b0, arrival_direct_q.address[2:0]} + direct_size_bytes <= 4'd8) :
                 ({2'b00, arrival_direct_q.address[1:0]} + direct_size_bytes <= 4'd4)) &&
@@ -801,6 +805,7 @@ module mob
         .ext_bank_byte      (sb_fwd_bank_byte),
         .fwd_bank_idx       (sb_fwd_bank_idx),
         .blocked            (forwarding_blocked),
+        .no_match           (fwd_no_match),
         .forwarded_have     (sb_forwarded_have),
         .forwarded_data     (sb_forwarded_data)
     );

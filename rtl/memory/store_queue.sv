@@ -15,6 +15,7 @@ module store_queue
     parameter bit COALESCE_QWORD  = 1'b0,
     parameter bit USE_DATA_RAM    = (STORES > 4),
     parameter bit SAME_CYCLE_PIPE_RESP = 1'b1,
+    parameter bit NARROW_TAG_COMPARE   = 1'b0,
     parameter int INDEX_BITS      = $clog2(STORES),
     parameter int COUNT_BITS      = $clog2(STORES + 1),
     parameter int ACCEPT_BITS     = DATA_BYTES > 4 ? 4 : 3
@@ -198,11 +199,22 @@ module store_queue
     // Stage 93: evaluate per-row eligibility, rotate by commit_cursor, and compute
     // a balanced 2-level quad-tree leading-ones prefix before gating with late commit_valid
     // (avoiding a 10-LUT serial `&elig_rot[s:0]` ripple chain into `commit_store_id_next`/`senior`).
+    // When NARROW_TAG_COMPARE=1, unretired rows stay within NR (< 64) of retire_tag, so
+    // already-retired rows (`std_retired`) pass immediately and live ROB rows use 7-bit compares
+    // (cutting 36x 16-bit CARRY8 chains on the `retire_control/commit_index -> row_ctrl_q` wall).
+    localparam int CMP_TAG_BITS = (NR <= 16) ? 5 : (NR <= 32) ? 6 : 7;
+    wire [CMP_TAG_BITS-1:0] retire_end_narrow = retire_tag[CMP_TAG_BITS-1:0] + CMP_TAG_BITS'(retire_uops);
     for (genvar s = 0; s < STORES; s++) begin : commit_elig_gen
+        logic [CMP_TAG_BITS-1:0] cdiff_le, cdiff_lt;
+        logic row_tag_within_bound;
+        assign cdiff_le = commit_bound[CMP_TAG_BITS-1:0] - entries[s].tag[CMP_TAG_BITS-1:0];
+        assign cdiff_lt = entries[s].tag[CMP_TAG_BITS-1:0] - commit_bound[CMP_TAG_BITS-1:0];
+        assign row_tag_within_bound = NARROW_TAG_COMPARE ?
+            (entries[s].std_retired || (commit_range ? !cdiff_le[CMP_TAG_BITS-1] : cdiff_lt[CMP_TAG_BITS-1])) :
+            (commit_range ? (entries[s].tag <= commit_bound) : (entries[s].tag < commit_bound));
         assign row_commit_elig[s] = entries[s].valid && !entries[s].senior &&
             (commit_range || entries[s].macrotag == commit_macro) &&
-            (!(commit_range || commit_bounded) ||
-             (commit_range ? (entries[s].tag <= commit_bound) : (entries[s].tag < commit_bound)));
+            (!(commit_range || commit_bounded) || row_tag_within_bound);
         assign elig_rot[s] = row_commit_elig[sb_add_wrap(commit_cursor, s)];
     end
     localparam int COMMIT_QUADS = (STORES + 3) / 4;
@@ -622,7 +634,13 @@ module store_queue
         end
         for (int row = 0; row < STORES; row++) begin
             logic row_addr_match, row_addr_hit, row_data_hit;
+            logic [CMP_TAG_BITS-1:0] rdiff_std, rdiff_sta;
+            logic std_tag_lt, sta_tag_lt;
             entries_d[row] = entries[row];
+            rdiff_std  = entries[row].tag[CMP_TAG_BITS-1:0] - retire_end_narrow;
+            rdiff_sta  = entries[row].sta_tag[CMP_TAG_BITS-1:0] - retire_end_narrow;
+            std_tag_lt = NARROW_TAG_COMPARE ? rdiff_std[CMP_TAG_BITS-1] : (entries[row].tag < retire_end_tag);
+            sta_tag_lt = NARROW_TAG_COMPARE ? rdiff_sta[CMP_TAG_BITS-1] : (entries[row].sta_tag < retire_end_tag);
             row_addr_match = row_addr_match_vec[row];
             row_addr_hit = address_valid && row_addr_match;
             row_data_hit = data_valid && data_match_raw_vec[row];
@@ -656,12 +674,11 @@ module store_queue
                 end
             end
             if (retire_valid && entries[row].valid) begin
-                // Non-senior unretired rows always satisfy `tag >= retire_tag` within an epoch,
-                // so a single shared `retire_end_tag` compare replaces 24x 16-bit subtractors.
-                if (!entries[row].senior && !entries[row].std_retired && entries[row].tag < retire_end_tag)
+                // Non-senior unretired rows always satisfy `0 <= tag - retire_tag < NR`,
+                // so a 7-bit modular compare replaces 24x 16-bit CARRY8 comparators.
+                if (!entries[row].senior && !entries[row].std_retired && std_tag_lt)
                     entries_d[row].std_retired = 1;
-                if ((!entries[row].senior && !entries[row].sta_retired && entries[row].ar &&
-                     entries[row].sta_tag < retire_end_tag) ||
+                if ((!entries[row].senior && !entries[row].sta_retired && entries[row].ar && sta_tag_lt) ||
                     (row_addr_hit && addr_tag_retiring))
                     entries_d[row].sta_retired = 1;
             end
@@ -711,7 +728,9 @@ module store_queue
                 entries_d[row].size        = reserve_size;
                 entries_d[row].store_id    = {1'b0, reserve_id[3:0]};
             end
-            if (clear && !entries_d[row].senior && (!micro_clear || entries_d[row].tag > micro_cutoff)) begin
+            // `reserving` is gated by `!clear`, so `entries[row].tag` is already registered
+            // on clear (severing the 31-level retirement_scan -> allocator -> reserving cone).
+            if (clear && !entries_d[row].senior && (!micro_clear || entries[row].tag > micro_cutoff)) begin
                 entries_d[row].valid       = 0;
                 entries_d[row].ar          = 0;
                 entries_d[row].dr          = 0;
@@ -1305,16 +1324,36 @@ module store_queue
                     else $fatal(1, "STD store_id[3:0] matched row with mismatched macrotag");
                 if (retire_valid && entries[row].valid && !entries[row].senior) begin
                     uop_tag_t ref_std_d, ref_sta_d;
+                    logic [CMP_TAG_BITS-1:0] nd_std, nd_sta;
                     ref_std_d = entries[row].tag - retire_tag;
                     ref_sta_d = entries[row].sta_tag - retire_tag;
-                    if (!entries[row].std_retired)
+                    nd_std    = entries[row].tag[CMP_TAG_BITS-1:0] - retire_end_narrow;
+                    nd_sta    = entries[row].sta_tag[CMP_TAG_BITS-1:0] - retire_end_narrow;
+                    if (!entries[row].std_retired) begin
                         assert ((entries[row].tag < retire_end_tag) ==
                                 (ref_std_d[15:5] == 11'd0 && ref_std_d[4:0] < retire_uops))
                         else $fatal(1, "Store std_retired shortcut diverged from tag delta");
-                    if (!entries[row].sta_retired && entries[row].ar)
+                        if (NARROW_TAG_COMPARE)
+                            assert (nd_std[CMP_TAG_BITS-1] == (entries[row].tag < retire_end_tag))
+                            else $fatal(1, "Store narrow std_retired compare diverged from 16-bit");
+                    end
+                    if (!entries[row].sta_retired && entries[row].ar) begin
                         assert ((entries[row].sta_tag < retire_end_tag) ==
                                 (ref_sta_d[15:5] == 11'd0 && ref_sta_d[4:0] < retire_uops))
                         else $fatal(1, "Store sta_retired shortcut diverged from sta_tag delta");
+                        if (NARROW_TAG_COMPARE)
+                            assert (nd_sta[CMP_TAG_BITS-1] == (entries[row].sta_tag < retire_end_tag))
+                            else $fatal(1, "Store narrow sta_retired compare diverged from 16-bit");
+                    end
+                end
+                if (NARROW_TAG_COMPARE && commit_valid && entries[row].valid && !entries[row].senior &&
+                    (commit_range || entries[row].macrotag == commit_macro) &&
+                    (commit_range || commit_bounded)) begin
+                    logic ref_bound_ok;
+                    ref_bound_ok = commit_range ? (entries[row].tag <= commit_bound) : (entries[row].tag < commit_bound);
+                    assert (row_commit_elig[row] == ref_bound_ok)
+                    else $fatal(1, "Store narrow commit_bound compare diverged from 16-bit (tag=%h bound=%h std_ret=%b range=%b)",
+                                entries[row].tag, commit_bound, entries[row].std_retired, commit_range);
                 end
                 if (commit_rows[row] || (spill_committing && head == INDEX_BITS'(row)))
                     assert (entries[row].ar && entries[row].dr)

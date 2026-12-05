@@ -207,11 +207,11 @@ module l1_dcache
     (* ram_style = "distributed" *) logic [63:0]  rec_fast_ram [RECORDS];
     (* ram_style = "distributed" *) logic [31:0]  rec_unc_ram  [RECORDS];
     logic [1:0]  record_src  [RECORDS];
-    logic [7:0]  record_be   [RECORDS];
+    (* extract_reset = "no" *) logic [7:0]  record_be   [RECORDS];
     logic        record_write[RECORDS];
     logic        record_wide [RECORDS];
     logic        record_alloc[RECORDS];
-    logic [2:0]  record_word [RECORDS]; // a[4:2] DWORD index within 32-byte line
+    (* extract_reset = "no" *) logic [2:0]  record_word [RECORDS]; // a[4:2] DWORD index within 32-byte line
     fb_idx_t     record_fb   [RECORDS];
     logic [3:0]  record_lb_idx[RECORDS];
     logic [RECORDS-1:0] record_ready_q;
@@ -223,13 +223,21 @@ module l1_dcache
     fill_t       fb          [FBS];
     line_addr_t  fb_line     [FBS];
     logic [255:0] fb_rd_fill, fb_rd_load, fb_rd_install, fb_rd_done;
-    logic [31:0] fb_written  [FBS];
+    (* extract_reset = "no" *) logic [31:0] fb_written  [FBS];
     logic        fb_dirty    [FBS];
     logic [1:0]  fb_sub_req  [FBS];
     logic [1:0]  fb_sub_got  [FBS];
     logic [3:0]  fb_coal_age [FBS];
     logic        fb_poisoned [FBS];
     way_t        fb_way      [FBS];
+    // Critical-word-first direct fill-return bypass & 1-cycle-early miss wakeup metadata
+    // (4-entry FF table indexed by 2-bit fill_fb; cuts L2/DRAM pointer-chase latency by 2 clocks).
+    logic [FBS-1:0] fb_first_valid_q;
+    (* extract_reset = "no" *) rec_idx_t    fb_first_rec_q   [FBS];
+    (* extract_reset = "no" *) logic [31:0] fb_first_id_q    [FBS];
+    (* extract_reset = "no" *) logic [3:0]  fb_first_lb_idx_q[FBS];
+    (* extract_reset = "no" *) logic [2:0]  fb_first_word_q  [FBS];
+    (* extract_reset = "no" *) logic        fb_first_wide_q  [FBS];
 
     // Outbound queue to the EBL, in program order. Even/odd bank split allows
     // enqueueing a 2-subline fill or writeback pair in a single clock with 1W1R LUTRAMs.
@@ -276,11 +284,11 @@ module l1_dcache
     logic [WAYS-1:0] b_ways;
     rec_idx_t       b_record;
     logic [3:0]     b_lb_idx;
-    logic [31:0]    b_id;
+    (* extract_reset = "no" *) logic [31:0]    b_id;
     logic [31:0]    b_addr;
-    logic [63:0]    b_data;
-    logic [7:0]     b_be;
-    logic [63:0]    retry_data_q;
+    (* extract_reset = "no" *) logic [63:0]    b_data;
+    (* extract_reset = "no" *) logic [7:0]     b_be;
+    (* extract_reset = "no" *) logic [63:0]    retry_data_q;
 
     // 2-step dirty-line read/evict/clean state, plus 1-cycle registered clean-evict
     // request severing BBL `clean_req_addr -> clean_tag_ram -> evict_read_go -> req_ready -> MOB`.
@@ -298,13 +306,13 @@ module l1_dcache
 
     // Registered response stage (0-cycle bypass on Stage-43 hit/store completion).
     logic        resp_valid_q;
-    (* max_fanout = 24 *) logic [31:0] resp_id_q;
+    (* max_fanout = 24, extract_reset = "no" *) logic [31:0] resp_id_q;
     // Dedicated low-fanout (~20 loads) copy of `resp_id_q[19:16]` for load_buffer's
     // `any_row_wait_will_complete` plus 4 physical replicas splitting the ~1,000-load
     // LB data-RAM, LB wait-entry mux, LB publish/MOB, and SB response muxes across hierarchy.
     (* dont_touch = "true" *) logic [3:0]       resp_slot_fast_q;
     (* dont_touch = "true" *) logic [3:0][3:0]  resp_slot_rep_q;
-    logic [63:0] resp_data_q;
+    (* extract_reset = "no" *) logic [63:0] resp_data_q;
     // Stage-41 -> Stage-42 VIPT pre-read tracking for 1-cycle paged L1D hit bypass.
     logic            vipt_read_valid_q;
     logic            vipt_read_bank_q;
@@ -1035,6 +1043,27 @@ module l1_dcache
     end
     wire vipt_fast_hit = L1D_VIPT_FAST_HIT_EN && accept && !req_write && !req_bypass && !req_io &&
                          l2_cacheable(req_addr, CACHEABLE_LIMIT) && (|vipt_hit_way);
+    // Stage 43/fill: critical-word-first direct fill-return bypass into resp_valid_q
+    // (avoids 1-cycle R_READY detour through fb_byte LUTRAM on demand misses).
+    // Gate on registered `!b_valid && !vipt_read_valid_q` (same condition as `dcu_wake_fill`)
+    // so late 4-way VIPT tag-compare / `stage43_fast_done` cones never fan onto `record[*]`/`resp_data_q`.
+    wire fill_first_hit     = fill_return && cpu_reset_n && fb_first_valid_q[fill_fb] &&
+                              (record[fb_first_rec_q[fill_fb]] == R_FILL) &&
+                              (fb_first_word_q[fill_fb][2] == fill_sub);
+    wire fill_bypass_to_resp = fill_first_hit && out_slot_free && !ready_found &&
+                               !b_valid && !vipt_read_valid_q;
+    logic [63:0] fill_bypass_data;
+    // Stage 43/fill: extract 32/64-bit load word directly from returning 16-byte fill_half.
+    always_comb begin : extract_fill_bypass_data
+        logic [31:0] fw[4];
+        logic [1:0]  w_off;
+        for (int i = 0; i < 4; i++) fw[i] = fill_half[i*32 +: 32];
+        w_off = fb_first_word_q[fill_fb][1:0];
+        fill_bypass_data = {
+            fb_first_wide_q[fill_fb] ? fw[{w_off[1], 1'b1}] : 32'd0,
+            fw[{w_off[1], (!fb_first_wide_q[fill_fb] && w_off[0])}]
+        };
+    end
     // Stage 42/43: share one 256b->64b extract_line_word mux between mutually-exclusive
     // `b_valid` (Stage 43) and `!b_valid` (Stage 42 VIPT fast hit), keyed off registered `b_valid`.
     wire [255:0] fast_extract_line = (L1D_VIPT_FAST_HIT_EN && !b_valid) ? vipt_hit_line : (b_hit ? hit_line : fb_rd_load);
@@ -1110,21 +1139,30 @@ module l1_dcache
     assign vipt_fast_hit_out = dcu_wake_vipt && !do_install && !replay_go && !invalidate_all &&
                                !(invalidate_valid && line_of(invalidate_addr) == line_of(vipt_wake_addr)) &&
                                !(clean_req_valid && clean_req_inv && line_of(clean_req_addr) == line_of(vipt_wake_addr));
-    // `dcu_wake_stage43` requires `b_load` (`b_valid == 1`) while `dcu_wake_vipt`
-    // requires `!b_valid`, so `hit_wake_vipt` and `hit_wake_id` depend purely on
-    // registered `b_valid`/`b_id`/`vipt_wake_id` (off the L1D tag-compare cone).
-    assign hit_wake_valid = dcu_wake_stage43 || dcu_wake_vipt;
-    assign hit_wake_vipt  = !b_valid;
-    assign hit_wake_id    = b_valid ? b_id : vipt_wake_id;
-    // `hit_wake_idx` is only consumed when `!hit_wake_vipt` (`dcu_wake_stage43`);
-    // registered `b_lb_idx` directly keeps `ready_select` and AGU off the RS BRAM ADDR cone.
-    assign hit_wake_idx   = b_lb_idx;
+    // `dcu_wake_stage43` requires `b_valid == 1`, `dcu_wake_vipt` requires
+    // `!b_valid && vipt_read_valid_q`, and `dcu_wake_fill` requires
+    // `!b_valid && !vipt_read_valid_q` (strict subset of `fill_bypass_to_resp`),
+    // so all three wake muxes depend purely on registered state off tag/req cones.
+    wire dcu_wake_fill    = fill_first_hit && out_slot_free && !ready_found &&
+                            !b_valid && !vipt_read_valid_q && !fb_first_id_q[fill_fb][31];
+    assign hit_wake_valid = dcu_wake_stage43 || dcu_wake_vipt || dcu_wake_fill;
+    assign hit_wake_vipt  = !b_valid && vipt_read_valid_q;
+    assign hit_wake_id    = b_valid ? b_id :
+                            (vipt_read_valid_q ? vipt_wake_id : fb_first_id_q[fill_fb]);
+    // `hit_wake_idx` is only consumed when `!hit_wake_vipt` (`dcu_wake_stage43` or `dcu_wake_fill`);
+    // registered `b_lb_idx` / `fb_first_lb_idx_q[fill_fb]` keeps `ready_select` and AGU off RS BRAM ADDR.
+    assign hit_wake_idx   = b_valid ? b_lb_idx : fb_first_lb_idx_q[fill_fb];
 `ifndef SYNTHESIS
     always_ff @(posedge clk) begin
         if (reset_n && cpu_reset_n && hit_wake_valid) begin
-            assert (hit_wake_vipt == (!dcu_wake_stage43 && dcu_wake_vipt) &&
-                    hit_wake_id == (dcu_wake_stage43 ? b_id : vipt_wake_id))
+            assert (hit_wake_vipt == (!dcu_wake_stage43 && !dcu_wake_fill && dcu_wake_vipt) &&
+                    hit_wake_id == (dcu_wake_stage43 ? b_id :
+                                    dcu_wake_vipt    ? vipt_wake_id : fb_first_id_q[fill_fb]))
                 else $fatal(1, "l1_dcache registered hit_wake mux diverged from wake select");
+        end
+        if (reset_n && cpu_reset_n && dcu_wake_fill) begin
+            assert (fill_bypass_to_resp)
+                else $fatal(1, "l1_dcache dcu_wake_fill fired without fill_bypass_to_resp");
         end
         if (reset_n && cpu_reset_n && L1D_VIPT_FAST_HIT_EN && vipt_fast_hit &&
             (req_addr[31:3] == vipt_wake_addr[31:3])) begin
@@ -1368,17 +1406,14 @@ module l1_dcache
             for (int r = 0; r < RECORDS; r++) begin
                 record[r]       <= R_FREE;
                 record_src[r]   <= 2'd0;
-                record_be[r]    <= 8'd0;
                 record_write[r] <= 1'b0;
                 record_wide[r]  <= 1'b0;
                 record_alloc[r] <= 1'b0;
-                record_word[r]  <= 3'd0;
                 record_fb[r]    <= '0;
             end
             for (int k = 0; k < FBS; k++) begin
                 fb[k]          <= FB_FREE;
                 fb_line[k]     <= '0;
-                fb_written[k]  <= 32'd0;
                 fb_dirty[k]    <= 1'b0;
                 fb_sub_req[k]  <= 2'b00;
                 fb_sub_got[k]  <= 2'b00;
@@ -1406,18 +1441,18 @@ module l1_dcache
             q_sent <= '0; q_done <= '0;
             b_valid <= 1'b0; b_write <= 1'b0; b_uncached <= 1'b0; b_bypass <= 1'b0; b_cd <= 1'b0;
             b_io <= 1'b0; b_wide <= 1'b0; b_alloc <= 1'b0;
-            b_ways <= '0; b_record <= '0; b_id <= 32'd0;
-            b_addr <= 32'd0; b_data <= 64'd0; b_be <= 8'd0;
-            retry_data_q <= 64'd0;
+            b_ways <= '0; b_record <= '0;
+            b_addr <= 32'd0;
             evict_reading <= 1'b0; evict_set_q <= '0; evict_way_q <= '0;
             evict_inv_q <= 1'b0; evict_for_install_q <= 1'b0; evict_fb_q <= '0;
             clean_evict_req_q <= 1'b0; clean_evict_inv_q <= 1'b0;
             clean_evict_set_q <= '0; clean_evict_way_q <= '0;
             install_cand_valid_q <= 1'b0; install_cand_fb_q <= '0; install_cand_set_q <= '0;
             sweep_set_q <= '0;
-            resp_valid_q <= 1'b0; resp_id_q <= 32'd0; resp_slot_fast_q <= 4'd0; resp_slot_rep_q <= '0; resp_data_q <= 64'd0;
+            resp_valid_q <= 1'b0; resp_slot_fast_q <= 4'd0; resp_slot_rep_q <= '0;
             vipt_read_valid_q <= 1'b0; vipt_read_bank_q <= 1'b0; vipt_read_other_clean_q <= 1'b0;
             vipt_read_set_q <= '0; vipt_read_ways_q <= '0;
+            fb_first_valid_q <= '0;
             cpu_reset_d <= 1'b0;
             ev_hit <= 1'b0; ev_miss <= 1'b0;
             ev_writeback <= 1'b0; ev_alloc_coalesced <= 1'b0;
@@ -1578,6 +1613,12 @@ module l1_dcache
                     fb_sub_got[fb_free_index]    <= 2'b00;
                     fb_coal_age[fb_free_index]   <= 4'd0;
                     fb_poisoned[fb_free_index]   <= 1'b0;
+                    fb_first_valid_q[fb_free_index]  <= 1'b1;
+                    fb_first_rec_q[fb_free_index]    <= b_record;
+                    fb_first_id_q[fb_free_index]     <= b_id;
+                    fb_first_lb_idx_q[fb_free_index] <= b_lb_idx;
+                    fb_first_word_q[fb_free_index]   <= b_addr[4:2];
+                    fb_first_wide_q[fb_free_index]   <= b_wide;
                 end
                 if (load_retry || store_retry) begin
                     record[b_record] <= R_RETRY;
@@ -1612,6 +1653,7 @@ module l1_dcache
                     fb_sub_got[fb_free_index]  <= 2'b00;
                     fb_coal_age[fb_free_index] <= cpu_reset_n ? 4'd0 : 4'd8;
                     fb_poisoned[fb_free_index] <= 1'b0;
+                    fb_first_valid_q[fb_free_index] <= 1'b0;
                 end else if (store_rfo_alloc) begin
 `ifndef Z86_HARDWARE
                     misses <= misses + 32'd1;
@@ -1624,6 +1666,7 @@ module l1_dcache
                     fb_sub_got[fb_free_index]  <= 2'b00;
                     fb_coal_age[fb_free_index] <= 4'd0;
                     fb_poisoned[fb_free_index] <= 1'b0;
+                    fb_first_valid_q[fb_free_index] <= 1'b0;
                 end else if (store_fb) begin
                     logic [31:0] next_written;
                     next_written = fb_written[fb_index] | store_lanes_vec;
@@ -1718,12 +1761,19 @@ module l1_dcache
             // FB_ARRIVED once both 16B halves are present.
             if (fill_return) begin
                 fb_sub_got[fill_fb] <= fill_next_got;
+                if (fill_completes_line || fb_first_word_q[fill_fb][2] == fill_sub)
+                    fb_first_valid_q[fill_fb] <= 1'b0;
                 for (int r = 0; r < RECORDS; r++) begin
                     if (record[r] == R_FILL && record_fb[r] == fill_fb &&
                         (fill_completes_line || record_word[r][2] == fill_sub)) begin
-                        record[r]     <= R_READY;
-                        rr_next[r]     = 1'b1;
-                        record_src[r] <= 2'd2;
+                        if (fill_bypass_to_resp && (rec_idx_t'(r) == fb_first_rec_q[fill_fb])) begin
+                            record[r]  <= R_FREE;
+                            rr_next[r]  = 1'b0;
+                        end else begin
+                            record[r]     <= R_READY;
+                            rr_next[r]     = 1'b1;
+                            record_src[r] <= 2'd2;
+                        end
                     end
                 end
                 if (load_join && fb_index == fill_fb &&
@@ -1813,21 +1863,26 @@ module l1_dcache
             if (!cpu_reset_n) begin
                 for (int r = 0; r < RECORDS; r++) record[r] <= R_FREE;
                 rr_next = '0;
+                fb_first_valid_q <= '0;
                 resp_valid_q <= 1'b0;
             end else if (out_slot_free) begin
                 logic [31:0] ready_rec_id;
                 ready_rec_id = unpack_rec_id(record_id[ready_select]);
-                resp_valid_q <= ready_drain_ok || bypass_to_resp || vipt_fast_hit;
+                resp_valid_q <= ready_drain_ok || bypass_to_resp || vipt_fast_hit || fill_bypass_to_resp;
                 resp_id_q        <= ready_drain_ok ? ready_rec_id :
-                                    bypass_to_resp ? b_id : req_id;
+                                    bypass_to_resp ? b_id :
+                                    vipt_fast_hit  ? req_id : fb_first_id_q[fill_fb];
                 resp_slot_fast_q <= ready_drain_ok ? ready_rec_id[19:16] :
-                                    bypass_to_resp ? b_id[19:16] : req_id[19:16];
+                                    bypass_to_resp ? b_id[19:16] :
+                                    vipt_fast_hit  ? req_id[19:16] : fb_first_id_q[fill_fb][19:16];
                 for (int c = 0; c < 4; c++) begin
                     resp_slot_rep_q[c] <= ready_drain_ok ? ready_rec_id[19:16] :
-                                          bypass_to_resp ? b_id[19:16] : req_id[19:16];
+                                          bypass_to_resp ? b_id[19:16] :
+                                          vipt_fast_hit  ? req_id[19:16] : fb_first_id_q[fill_fb][19:16];
                 end
                 resp_data_q  <= ready_drain_ok ? (record_write[ready_select] ? 64'd0 : ready_record_data) :
-                                bypass_to_resp ? stage43_fast_data : vipt_fast_data;
+                                bypass_to_resp ? stage43_fast_data :
+                                vipt_fast_hit  ? vipt_fast_data : fill_bypass_data;
                 if (ready_drain_ok) begin
                     record[ready_select] <= R_FREE;
                     rr_next[ready_select] = 1'b0;

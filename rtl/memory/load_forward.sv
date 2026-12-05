@@ -76,6 +76,7 @@ module load_forward_prealigned
     input  logic [7:0][7:0]   ext_bank_byte = '0,
     output logic [7:0][IDX_BITS-1:0] fwd_bank_idx,
     output logic              blocked,
+    output logic              no_match,
     output logic [7:0]        forwarded_have,
     output logic [63:0]       forwarded_data
 );
@@ -131,6 +132,7 @@ module load_forward_prealigned
         logic [2:0] l_lane;
         logic l_needed, l_wrap, s_wrap, q_match;
         logic [15:0] wrap_mask, dr_pad;
+        logic [7:0]  bank_any_match;
         unknown_address = 1'b0;
         wrap_mask = 16'd0;
         dr_pad    = 16'd0;
@@ -143,6 +145,7 @@ module load_forward_prealigned
         end
         blocked = unknown_address;
         bank_hit = 8'd0;
+        bank_any_match = 8'd0;
         for (int bank = 0; bank < 8; bank++) begin
             logic [15:0]     am_pad, wm_pad;
             logic [3:0]      any_a, any_w, dr_a, dr_w;
@@ -179,6 +182,7 @@ module load_forward_prealigned
             // Level 2: select highest matching wrapped nibble, else highest unwrapped nibble.
             use_w     = |any_w;
             win_found = |any_a;
+            bank_any_match[bank] = win_found;
             if (use_w)
                 win_nib = any_w[3] ? 2'd3 : any_w[2] ? 2'd2 : any_w[1] ? 2'd1 : 2'd0;
             else
@@ -209,6 +213,7 @@ module load_forward_prealigned
                 bank_hit[bank] = win_found && win_dr;
             end
         end
+        no_match = !unknown_address && (bank_any_match == 8'd0);
     end
 
     // 40/41: gather winning bank bytes (from external store_queue LUTRAM or store_bank_byte)
@@ -275,6 +280,8 @@ module load_forward_prealigned
                         else $fatal(1, "load_forward parallel nibble bank_byte mismatch");
             end
         end
+        assert final (no_match == (!blocked && forwarded_have == 8'd0))
+            else $fatal(1, "load_forward no_match disagrees with blocked/forwarded_have");
     end
 `endif
 endmodule

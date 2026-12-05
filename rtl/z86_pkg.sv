@@ -112,7 +112,7 @@ package z86_pkg;
     localparam bit SINGLE_ALU          = 1'b0;
     localparam bit COMPACT_FP_DIV      = 1'b0;
     localparam bit HAS_PARALLEL_IFBR   = 1'b1;
-    localparam bit RS_STD_EU_BYPASS    = 1'b1;
+    localparam bit RS_STD_EU_BYPASS    = 1'b0;
     localparam bit RS_AGU_LD_BYPASS    = 1'b1;
     localparam bit STORE_SINGLE_ROTATOR = 1'b0;
     localparam bit L1D_TAG_BRAM        = 1'b1;

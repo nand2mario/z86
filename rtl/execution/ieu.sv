@@ -193,11 +193,13 @@ module ieu
     end
 
     // 83: latch live REG.37 and tentative EFLAGS.VM on accepted Port-0 head updates.
+    // On micro_clear (US5729728 ROClear), preserve in-macro live_reg37_q / tentative_vm_q
+    // (including native_event_seed); rs_ready blocks any post-microbranch writes.
     always_ff @(posedge clk) begin : latch_live_mode_state
         if (!reset_n || init_valid) begin
             live_reg37_q   <= 32'd0;
             tentative_vm_q <= (!reset_n) ? 1'b0 : init_vm;
-        end else if (rat_clear) begin
+        end else if (rat_clear && !micro_clear) begin
             live_reg37_q   <= !segment_discard ? control_protocol.reg37_value : 32'd0;
             tentative_vm_q <= !segment_discard ? rrf_flags[17] : eflags[17];
         end else if (native_event_seed) begin

@@ -265,9 +265,12 @@ module rs_ready
     // Fig. 7.14 / §7.4.1.1 / US5689674: five RS interfaces (P0 IEU0/MUL/SHIFT,
     // P1 IEU1/JEU, P2 LDA, P3 STA, P4 STD), bound at 21L via rs_entries[].port1.
     // 31H: EU/MEM arbitration input and interface binding per row.
+    // Include sflags_retire_inflight_q so non-renamed state readers (U_LD/U_STA/U_SEG/
+    // U_IO/U_SELECT/U_SYSTEM) never observe stale committed EFLAGS/IOPL/VM before a
+    // preceding SystemFlags write retires at Stage 93.
     wire barrier_active = (barrier_inflight_q &&
         (oldest_tag[TRACK_TAG_BITS-1:0] == barrier_tag_q)) ||
-        spec_barrier_inflight_q;
+        spec_barrier_inflight_q || sflags_retire_inflight_q;
     always_comb begin : rs_resources
         logic [ENTRIES-1:0] live_all_order_vec, live_seg_vec, live_barrier_vec, live_microbr_vec;
         logic older_all_order_pending;

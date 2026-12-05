@@ -173,6 +173,13 @@ module event_control (
                 saved_ip <= (committed_ip + 32'(assist_length)) & (code32 ? 32'hffff_ffff : 32'h0000_ffff);
                 length <= assist_length;
                 vector <= requested_vector;
+            end else if (replay_request && running) begin
+                // A MOB/PMH replay (e.g., PTE A/D bit update on the kernel stack)
+                // flushed the in-flight event handler; re-drain and re-inject the
+                // exact same pending event with all event metadata preserved.
+                assist_q  <= 0;
+                state     <= DRAIN;
+                needs_ack <= 0;
             end else if (fault_request || software_request || take_async) begin
                 assist_q <= 0;
                 state <= DRAIN;
