@@ -91,6 +91,10 @@ module l1_dcache
     output logic [31:0]  merges,          // loads joining a fill buffer
     output logic [31:0]  writebacks,
     output logic [31:0]  alloc_coalesced,
+    output logic         ev_hit,
+    output logic         ev_miss,
+    output logic         ev_writeback,
+    output logic         ev_alloc_coalesced,
     output logic         outbound_empty,  // every outbound fill/WB/UC entry completed
     output logic         store_pipe_busy, // Stage-43 store currently in flight (before L1I snoop settles)
     output logic         dcu_store_valid, // Registered Stage-43 memory store valid for one-way SAB filter
@@ -117,23 +121,10 @@ module l1_dcache
     wire q_idx_t q_resp_id = q_idx_t'(mem_resp_id);
 
     function automatic logic [2:0] plru_update(input logic [2:0] p, input way_t w);
-        logic [2:0] nxt;
-        nxt = p;
-        if (WAYS == 2) begin
-            nxt[0] = ~w[0];
-        end else begin
-            case (int'(w))
-                0: begin nxt[0] = 1'b1; nxt[1] = 1'b1; end
-                1: begin nxt[0] = 1'b1; nxt[1] = 1'b0; end
-                2: begin nxt[0] = 1'b0; nxt[2] = 1'b1; end
-                default: begin nxt[0] = 1'b0; nxt[2] = 1'b0; end
-            endcase
-        end
-        return nxt;
+        return plru4_update(p, 2'(w), WAYS == 2);
     endfunction
     function automatic way_t plru_victim(input logic [2:0] p);
-        if (WAYS == 2) return way_t'(p[0]);
-        else           return way_t'(p[0] ? {1'b1, p[2]} : {1'b0, p[1]});
+        return way_t'(plru4_victim(p, WAYS == 2));
     endfunction
     function automatic way_t way_lsb(input logic [WAYS-1:0] vec);
         way_t res;
@@ -190,7 +181,6 @@ module l1_dcache
     (* ram_style = "distributed" *) logic [31:0]  record_addr  [RECORDS];
     (* ram_style = "distributed" *) logic [63:0]  rec_fast_ram [RECORDS];
     (* ram_style = "distributed" *) logic [31:0]  rec_unc_ram  [RECORDS];
-    logic [127:0] fb_done_lo_rd, fb_done_hi_rd;
     logic [1:0]  record_src  [RECORDS];
     logic [7:0]  record_be   [RECORDS];
     logic        record_write[RECORDS];
@@ -207,12 +197,11 @@ module l1_dcache
     typedef enum logic [2:0] {FB_FREE, FB_COAL, FB_PENDING, FB_ARRIVED, FB_FILLED} fill_t;
     fill_t       fb          [FBS];
     line_addr_t  fb_line     [FBS];
-    logic [255:0] fb_rd_fill, fb_rd_load, fb_rd_install;
+    logic [255:0] fb_rd_fill, fb_rd_load, fb_rd_install, fb_rd_done;
     logic [31:0] fb_written  [FBS];
     logic        fb_dirty    [FBS];
     logic [1:0]  fb_sub_req  [FBS];
     logic [1:0]  fb_sub_got  [FBS];
-    logic [1:0]  fb_done_wr  [FBS];
     logic [3:0]  fb_coal_age [FBS];
     logic        fb_poisoned [FBS];
     way_t        fb_way      [FBS];
@@ -257,7 +246,7 @@ module l1_dcache
     tag_t            snoop_clean_tag[WAYS];
 
     // Stage 43 register and single retry-store write payload.
-    logic           b_valid, b_write, b_uncached, b_device, b_io, b_wide, b_alloc;
+    logic           b_valid, b_write, b_uncached, b_io, b_wide, b_alloc;
     logic [WAYS-1:0] b_ways;
     rec_idx_t       b_record;
     logic [3:0]     b_lb_idx;
@@ -397,7 +386,8 @@ module l1_dcache
     wire clean_store_conflict = clean_req_valid && line_of(b_addr) == line_of(clean_req_addr);
     wire store_fb_conflict    = clean_store_conflict || fill_return;
     wire way_t store_hit_way  = way_msb(hit_way);
-    wire store_fb         = b_store && !store_fb_conflict && fb_any_match && !fb_poisoned[fb_index];
+    wire store_fb         = b_store && !store_fb_conflict && fb_any_match && !fb_poisoned[fb_index] &&
+                            !fb_ready_busy[fb_index];
     wire store_line_write = b_store && !clean_store_conflict && (b_hit || (store_fb && fb[fb_index] == FB_FILLED));
     wire way_t store_way  = b_hit ? store_hit_way : fb_way[fb_index];
     wire store_coal_start = b_store && !store_fb_conflict && !b_hit && !fb_any_match && fb_any_free &&
@@ -409,15 +399,6 @@ module l1_dcache
     wire [255:0] store_bytes_vec = store_bytes_rep(b_data, b_wide);
     wire         coal_store_completes = store_fb && fb[fb_index] == FB_COAL &&
                                         ((fb_written[fb_index] | store_lanes_vec) == 32'hffff_ffff);
-    logic [255:0] coal_full_line;
-    // Stage 43/fill: assemble completed 32-byte STA.ALLOC coalescing line for waiting R_FILL loads.
-    always_comb begin : merge_coal_line
-        coal_full_line = fb_rd_load;
-        for (int b = 0; b < 32; b++) begin
-            if (store_lanes_vec[b])
-                coal_full_line[b*8 +: 8] = store_bytes_vec[b*8 +: 8];
-        end
-    end
     wire uncached_enqueue = b_valid && cpu_reset_n && b_uncached;
     wire stage43_enqueues = load_allocate || store_rfo_alloc || uncached_enqueue;
 
@@ -670,7 +651,6 @@ module l1_dcache
     // Fill return: merge returned 16-byte subline with store bytes in fb_data LUTRAM.
     wire head_valid  = q_count != 0;
     logic [127:0] fill_half;
-    logic [255:0] fill_full_line;
     wire [1:0]    fill_next_got = fb_sub_got[fill_fb] | (2'b01 << fill_sub);
     wire          fill_completes_line = fill_return && (fill_next_got == 2'b11);
     // Stage 43/fill: merge 16-byte fill beat with buffered store bytes (`store_fb` is mutually exclusive with `fill_return`).
@@ -682,54 +662,42 @@ module l1_dcache
             if (fb_written[fill_fb][lb])
                 fill_half[b*8 +: 8] = fb_rd_fill[lb*8 +: 8];
         end
-        fill_full_line = fb_rd_fill;
-        fill_full_line[fill_sub*128 +: 128] = fill_half;
     end
 
-    // Single-write-port byte-enabled distributed LUTRAM for 4 x 32B fill buffers
-    // (3 conflict-free async read copies for fill merge, Stage-43 load hit, and install).
-    wire         fb_store_we = b_valid && (store_coal_start || store_rfo_alloc || store_fb);
-    wire         fb_wr_en    = fill_return || fb_store_we;
-    wire fb_idx_t fb_wr_idx  = fill_return ? fill_fb : (store_fb ? fb_index : fb_free_index);
-    wire [31:0]  fb_wr_be    = fill_return ? (fill_sub ? 32'hffff_0000 : 32'h0000_ffff) : store_lanes_vec;
-    wire [255:0] fb_wr_data  = fill_return ? {fill_half, fill_half} : store_bytes_vec;
-    generate
-        if (FBS == 2) begin : gen_fb_ff
-            // Stage 43/fill: explicit scalar registers for FBS == 2 so Vivado does not
-            // auto-infer 128x RAM32M16 (1,024 LUTRAMs) for a 2-entry array.
-            logic [255:0] fb_data0_q, fb_data1_q;
-            always_ff @(posedge clk) begin : write_fb_ff
-                if (fb_wr_en) begin
-                    for (int b = 0; b < 32; b++) begin
-                        if (fb_wr_be[b]) begin
-                            if (fb_wr_idx == fb_idx_t'(0)) fb_data0_q[b*8 +: 8] <= fb_wr_data[b*8 +: 8];
-                            else                           fb_data1_q[b*8 +: 8] <= fb_wr_data[b*8 +: 8];
-                        end
-                    end
-                end
-            end
-            assign fb_rd_fill    = (fill_fb       == fb_idx_t'(0)) ? fb_data0_q : fb_data1_q;
-            assign fb_rd_load    = (fb_index      == fb_idx_t'(0)) ? fb_data0_q : fb_data1_q;
-            assign fb_rd_install = (do_install_fb == fb_idx_t'(0)) ? fb_data0_q : fb_data1_q;
-        end else begin : gen_fb_lutram
-            for (genvar b = 0; b < 32; b++) begin : fb_byte
-                (* ram_style = "distributed" *) logic [7:0] ram_fill    [FBS];
-                (* ram_style = "distributed" *) logic [7:0] ram_load    [FBS];
-                (* ram_style = "distributed" *) logic [7:0] ram_install [FBS];
-                // Stage 43/fill: write one byte lane into the replicated 4 x 8B fill-buffer LUTRAMs.
-                always_ff @(posedge clk) begin
-                    if (fb_wr_en && fb_wr_be[b]) begin
-                        ram_fill   [fb_wr_idx] <= fb_wr_data[b*8 +: 8];
-                        ram_load   [fb_wr_idx] <= fb_wr_data[b*8 +: 8];
-                        ram_install[fb_wr_idx] <= fb_wr_data[b*8 +: 8];
-                    end
-                end
-                assign fb_rd_fill   [b*8 +: 8] = ram_fill   [fill_fb];
-                assign fb_rd_load   [b*8 +: 8] = ram_load   [fb_index];
-                assign fb_rd_install[b*8 +: 8] = ram_install[do_install_fb];
-            end
-        end
-    endgenerate
+    // Single-write-port byte-enabled fill buffers (`mw_1w_nr_ram`: registers for FBS<=2,
+    // distributed LUTRAM for FBS>2) with 4 conflict-free read ports (fill, load, install, done).
+    // `fb_slot_free` and `store_fb` both gate on `!fb_ready_busy`, keeping FB bytes immutable
+    // while any `record_src == 2'd2` consumer drains (eliminates separate `fb_done_{lo,hi}`).
+    wire          fb_store_we = b_valid && (store_coal_start || store_rfo_alloc || store_fb);
+    wire          fb_wr_en    = fill_return || fb_store_we;
+    wire fb_idx_t fb_wr_idx   = fill_return ? fill_fb : (store_fb ? fb_index : fb_free_index);
+    wire [31:0]   fb_wr_be    = fill_return ? (fill_sub ? 32'hffff_0000 : 32'h0000_ffff) : store_lanes_vec;
+    wire [255:0]  fb_wr_data  = fill_return ? {fill_half, fill_half} : store_bytes_vec;
+    rec_idx_t     ready_select;
+    fb_idx_t      fb_raddr[4];
+    assign fb_raddr[0] = fill_fb;
+    assign fb_raddr[1] = fb_index;
+    assign fb_raddr[2] = do_install_fb;
+    assign fb_raddr[3] = record_fb[ready_select];
+    for (genvar b = 0; b < 32; b++) begin : fb_byte
+        logic [7:0] fb_byte_rd[4];
+        mw_1w_nr_ram #(
+            .DEPTH      (FBS),
+            .WIDTH      (8),
+            .READ_PORTS (4)
+        ) u_fb_ram (
+            .clk,
+            .we    (fb_wr_en && fb_wr_be[b]),
+            .waddr (fb_wr_idx),
+            .wdata (fb_wr_data[b*8 +: 8]),
+            .raddr (fb_raddr),
+            .rdata (fb_byte_rd)
+        );
+        assign fb_rd_fill   [b*8 +: 8] = fb_byte_rd[0];
+        assign fb_rd_load   [b*8 +: 8] = fb_byte_rd[1];
+        assign fb_rd_install[b*8 +: 8] = fb_byte_rd[2];
+        assign fb_rd_done   [b*8 +: 8] = fb_byte_rd[3];
+    end
 
     // Single outbound-queue enqueue mux: strictly at most one of
     // {evict_reading, stage43_enqueues, coal_fallback_go} fires per clock.
@@ -877,7 +845,6 @@ module l1_dcache
     // of `record[0..15] == R_READY` reduction.
     logic [RECORDS-1:0] record_is_ready;
     logic     ready_found;
-    rec_idx_t ready_select;
     assign record_is_ready = record_ready_q;
     assign ready_found     = ready_found_q;
     // Stage 43/81: select waiting R_READY record for the registered DCU response port.
@@ -935,7 +902,7 @@ module l1_dcache
         logic [31:0]  done_dwords[8];
         logic [2:0]   rw;
         logic         rwide;
-        done_line = {fb_done_hi_rd, fb_done_lo_rd};
+        done_line = fb_rd_done;
         for (int w = 0; w < 8; w++) done_dwords[w] = done_line[w*32 +: 32];
         rw    = record_word[ready_select];
         rwide = record_wide[ready_select];
@@ -1058,52 +1025,6 @@ module l1_dcache
         end
     end
 `endif
-    generate
-        if (FBS == 2) begin : gen_fb_done_ff
-            // Stage 43/fill: explicit scalar completion registers for FBS == 2 (avoids 60x RAM32M16 = 480 LUTRAMs).
-            logic [127:0] fb_done_lo0_q, fb_done_lo1_q;
-            logic [127:0] fb_done_hi0_q, fb_done_hi1_q;
-            always_ff @(posedge clk) begin : write_fb_done_ff
-                if (fill_return) begin
-                    if (!fill_sub || (fill_completes_line && !fb_done_wr[fill_fb][0])) begin
-                        if (fill_fb == fb_idx_t'(0)) fb_done_lo0_q <= fill_full_line[127:0];
-                        else                         fb_done_lo1_q <= fill_full_line[127:0];
-                    end
-                    if ( fill_sub || (fill_completes_line && !fb_done_wr[fill_fb][1])) begin
-                        if (fill_fb == fb_idx_t'(0)) fb_done_hi0_q <= fill_full_line[255:128];
-                        else                         fb_done_hi1_q <= fill_full_line[255:128];
-                    end
-                end else if (coal_store_completes) begin
-                    if (fb_index == fb_idx_t'(0)) begin
-                        fb_done_lo0_q <= coal_full_line[127:0];
-                        fb_done_hi0_q <= coal_full_line[255:128];
-                    end else begin
-                        fb_done_lo1_q <= coal_full_line[127:0];
-                        fb_done_hi1_q <= coal_full_line[255:128];
-                    end
-                end
-            end
-            assign fb_done_lo_rd = (record_fb[ready_select] == fb_idx_t'(0)) ? fb_done_lo0_q : fb_done_lo1_q;
-            assign fb_done_hi_rd = (record_fb[ready_select] == fb_idx_t'(0)) ? fb_done_hi0_q : fb_done_hi1_q;
-        end else begin : gen_fb_done_lutram
-            (* ram_style = "distributed" *) logic [127:0] fb_done_lo [FBS];
-            (* ram_style = "distributed" *) logic [127:0] fb_done_hi [FBS];
-            // Stage 43/fill: write completed 32B fill-buffer snapshots into distributed LUTRAM.
-            always_ff @(posedge clk) begin : write_fb_done_ram
-                if (fill_return) begin
-                    if (!fill_sub || (fill_completes_line && !fb_done_wr[fill_fb][0]))
-                        fb_done_lo[fill_fb] <= fill_full_line[127:0];
-                    if ( fill_sub || (fill_completes_line && !fb_done_wr[fill_fb][1]))
-                        fb_done_hi[fill_fb] <= fill_full_line[255:128];
-                end else if (coal_store_completes) begin
-                    fb_done_lo[fb_index] <= coal_full_line[127:0];
-                    fb_done_hi[fb_index] <= coal_full_line[255:128];
-                end
-            end
-            assign fb_done_lo_rd = fb_done_lo[record_fb[ready_select]];
-            assign fb_done_hi_rd = fb_done_hi[record_fb[ready_select]];
-        end
-    endgenerate
     // Stage 42/43: write consumer record payloads and single-port even/odd LUTRAM banks.
     // Speculatively write `record_id`/`record_addr` into the guaranteed-R_FREE slot
     // whenever `free_found` holds so late `d_req_valid` (MOB store-forward) never
@@ -1172,37 +1093,33 @@ module l1_dcache
         end
     end
 
-    // Stage 43/control: single-write-port (`vd_set`) per-way distributed LUTRAMs for `dirty` bits.
+    // Stage 43/control: single-write-port (`vd_set`) per-way 5-read distributed LUTRAMs for `dirty` bits.
+    set_t dirty_raddr[5];
+    assign dirty_raddr[0] = clean_set;
+    assign dirty_raddr[1] = install_set;
+    assign dirty_raddr[2] = sweep_set_q;
+    assign dirty_raddr[3] = vd_set;
+    assign dirty_raddr[4] = inv_set;
     for (genvar w = 0; w < WAYS; w++) begin : gen_dirty_ram
-        (* ram_style = "distributed" *) logic d_clean_ram [1<<SET_BITS];
-        (* ram_style = "distributed" *) logic d_inst_ram  [1<<SET_BITS];
-        (* ram_style = "distributed" *) logic d_sweep_ram [1<<SET_BITS];
-        (* ram_style = "distributed" *) logic d_vd_ram    [1<<SET_BITS];
-        (* ram_style = "distributed" *) logic d_inv_ram   [1<<SET_BITS];
-`ifndef SYNTHESIS
-        initial for (int s = 0; s < (1 << SET_BITS); s++) begin
-            d_clean_ram[s] = 1'b0;
-            d_inst_ram[s]  = 1'b0;
-            d_sweep_ram[s] = 1'b0;
-            d_vd_ram[s]    = 1'b0;
-            d_inv_ram[s]   = 1'b0;
-        end
-`endif
-        // 43: commit unified non-snoop dirty update (`valid` 0->1 always writes `vd_dirty_we[w]=1`).
-        always_ff @(posedge clk) begin : write_dirty_ram
-            if (reset_n && vd_dirty_we[w]) begin
-                d_clean_ram[vd_set] <= vd_dirty_val[w];
-                d_inst_ram[vd_set]  <= vd_dirty_val[w];
-                d_sweep_ram[vd_set] <= vd_dirty_val[w];
-                d_vd_ram[vd_set]    <= vd_dirty_val[w];
-                d_inv_ram[vd_set]   <= vd_dirty_val[w];
-            end
-        end
-        assign dirty_clean_rd[w] = d_clean_ram[clean_set];
-        assign dirty_inst_rd[w]  = d_inst_ram[install_set];
-        assign dirty_sweep_rd[w] = d_sweep_ram[sweep_set_q];
-        assign dirty_vd_rd[w]    = d_vd_ram[vd_set];
-        assign dirty_inv_rd[w]   = d_inv_ram[inv_set];
+        logic [0:0] dirty_rd[5];
+        mw_1w_nr_ram #(
+            .DEPTH      (1 << SET_BITS),
+            .WIDTH      (1),
+            .READ_PORTS (5),
+            .INIT_ZERO  (1'b1)
+        ) u_dirty_ram (
+            .clk,
+            .we    (reset_n && vd_dirty_we[w]),
+            .waddr (vd_set),
+            .wdata (vd_dirty_val[w]),
+            .raddr (dirty_raddr),
+            .rdata (dirty_rd)
+        );
+        assign dirty_clean_rd[w] = dirty_rd[0][0];
+        assign dirty_inst_rd[w]  = dirty_rd[1][0];
+        assign dirty_sweep_rd[w] = dirty_rd[2][0];
+        assign dirty_vd_rd[w]    = dirty_rd[3][0];
+        assign dirty_inv_rd[w]   = dirty_rd[4][0];
     end
 `ifndef SYNTHESIS
     initial for (int s = 0; s < (1 << SET_BITS); s++) dirty_dbg[s] = '0;
@@ -1280,7 +1197,6 @@ module l1_dcache
                 fb_dirty[k]    <= 1'b0;
                 fb_sub_req[k]  <= 2'b00;
                 fb_sub_got[k]  <= 2'b00;
-                fb_done_wr[k]  <= 2'b00;
                 fb_coal_age[k] <= 4'd0;
                 fb_poisoned[k] <= 1'b0;
                 fb_way[k]      <= '0;
@@ -1303,7 +1219,7 @@ module l1_dcache
             q_head <= '0; q_tail <= '0; q_issue <= '0; q_count <= 5'd0; q_unissued <= 5'd0;
             q_sent <= '0; q_done <= '0;
             b_valid <= 1'b0; b_write <= 1'b0; b_uncached <= 1'b0;
-            b_device <= 1'b0; b_io <= 1'b0; b_wide <= 1'b0; b_alloc <= 1'b0;
+            b_io <= 1'b0; b_wide <= 1'b0; b_alloc <= 1'b0;
             b_ways <= '0; b_record <= '0; b_id <= 32'd0;
             b_addr <= 32'd0; b_data <= 64'd0; b_be <= 8'd0;
             retry_data_q <= 64'd0;
@@ -1314,8 +1230,12 @@ module l1_dcache
             resp_valid_q <= 1'b0; resp_id_q <= 32'd0; resp_slot_fast_q <= 4'd0; resp_slot_rep_q <= '0; resp_data_q <= 64'd0;
             vipt_read_valid_q <= 1'b0; vipt_read_set_q <= '0; vipt_read_ways_q <= '0;
             cpu_reset_d <= 1'b0;
+            ev_hit <= 1'b0; ev_miss <= 1'b0;
+            ev_writeback <= 1'b0; ev_alloc_coalesced <= 1'b0;
+`ifndef Z86_HARDWARE
             hits <= 32'd0; misses <= 32'd0; merges <= 32'd0;
             writebacks <= 32'd0; alloc_coalesced <= 32'd0;
+`endif
         end else begin
             logic [4:0] count_next, unissued_next;
             logic [RECORDS-1:0] rr_next;
@@ -1323,6 +1243,10 @@ module l1_dcache
             unissued_next = q_unissued;
             rr_next       = record_ready_q;
             cpu_reset_d <= cpu_reset_n;
+            ev_hit             <= vipt_fast_hit || (b_valid && (load_hit || store_line_write));
+            ev_miss            <= b_valid && (load_allocate || store_rfo_alloc);
+            ev_writeback       <= evict_reading;
+            ev_alloc_coalesced <= b_valid && store_fb && coal_store_completes;
 
             // Advance FB_COAL idle age counters.
             for (int k = 0; k < FBS; k++) begin
@@ -1343,9 +1267,11 @@ module l1_dcache
                 evict_for_install_q <= evict_for_install_sel;
                 evict_fb_q          <= install_fb;
             end
+`ifndef Z86_HARDWARE
             if (evict_reading) begin
                 writebacks <= writebacks + 32'd1;
             end
+`endif
 
             // Unified non-snoop valid array update (one 7-bit set decode across all 128 sets).
             for (int w = 0; w < WAYS; w++) begin
@@ -1379,7 +1305,6 @@ module l1_dcache
                 b_wide     <= record_wide[retry_record];
                 b_alloc    <= record_alloc[retry_record];
                 b_uncached <= 1'b0;
-                b_device   <= 1'b0;
                 b_io       <= 1'b0;
             end else begin
                 if (req_ready) begin
@@ -1399,21 +1324,24 @@ module l1_dcache
                 b_be       <= req_be;
                 b_wide     <= req_wide;
                 b_alloc    <= req_alloc;
-                b_device   <= req_bypass || req_io;
                 b_io       <= req_io;
                 b_uncached <= req_bypass || req_io || !l2_cacheable(req_addr, CACHEABLE_LIMIT);
                 if (accept && !vipt_fast_hit) begin
                     record[free_record] <= R_PIPE;
                     rr_next[free_record] = 1'b0;
                 end else if (vipt_fast_hit) begin
+`ifndef Z86_HARDWARE
                     hits <= hits + 32'd1;
+`endif
                 end
             end
 
             // Stage 43 decisions.
             if (b_valid) begin
                 if (load_hit) begin
+`ifndef Z86_HARDWARE
                     hits <= hits + 32'd1;
+`endif
                     if (bypass_to_resp) begin
                         record[b_record] <= R_FREE;
                         rr_next[b_record] = 1'b0;
@@ -1424,13 +1352,17 @@ module l1_dcache
                     end
                 end
                 if (load_join) begin
+`ifndef Z86_HARDWARE
                     merges <= merges + 32'd1;
+`endif
                     record[b_record]    <= R_FILL;
                     rr_next[b_record]    = 1'b0;
                     record_fb[b_record] <= fb_index;
                 end
                 if (load_allocate) begin
+`ifndef Z86_HARDWARE
                     misses <= misses + 32'd1;
+`endif
                     record[b_record]             <= R_FILL;
                     rr_next[b_record]             = 1'b0;
                     record_fb[b_record]          <= fb_free_index;
@@ -1440,7 +1372,6 @@ module l1_dcache
                     fb_dirty[fb_free_index]      <= 1'b0;
                     fb_sub_req[fb_free_index]    <= 2'b11;
                     fb_sub_got[fb_free_index]    <= 2'b00;
-                    fb_done_wr[fb_free_index]    <= 2'b00;
                     fb_coal_age[fb_free_index]   <= 4'd0;
                     fb_poisoned[fb_free_index]   <= 1'b0;
                 end
@@ -1465,9 +1396,11 @@ module l1_dcache
                     rr_next[b_record] = 1'b0;
                 end
 
+`ifndef Z86_HARDWARE
                 if (store_line_write) begin
                     hits <= hits + 32'd1;
                 end
+`endif
                 if (store_coal_start) begin
                     fb[fb_free_index]          <= FB_COAL;
                     fb_line[fb_free_index]     <= line_of(b_addr);
@@ -1475,18 +1408,18 @@ module l1_dcache
                     fb_dirty[fb_free_index]    <= 1'b1;
                     fb_sub_req[fb_free_index]  <= 2'b00;
                     fb_sub_got[fb_free_index]  <= 2'b00;
-                    fb_done_wr[fb_free_index]  <= 2'b00;
                     fb_coal_age[fb_free_index] <= cpu_reset_n ? 4'd0 : 4'd8;
                     fb_poisoned[fb_free_index] <= 1'b0;
                 end else if (store_rfo_alloc) begin
+`ifndef Z86_HARDWARE
                     misses <= misses + 32'd1;
+`endif
                     fb[fb_free_index]          <= FB_PENDING;
                     fb_line[fb_free_index]     <= line_of(b_addr);
                     fb_written[fb_free_index]  <= store_lanes_vec;
                     fb_dirty[fb_free_index]    <= 1'b1;
                     fb_sub_req[fb_free_index]  <= 2'b11;
                     fb_sub_got[fb_free_index]  <= 2'b00;
-                    fb_done_wr[fb_free_index]  <= 2'b00;
                     fb_coal_age[fb_free_index] <= 4'd0;
                     fb_poisoned[fb_free_index] <= 1'b0;
                 end else if (store_fb) begin
@@ -1498,8 +1431,9 @@ module l1_dcache
                     if (coal_store_completes) begin
                         fb[fb_index]         <= fb_poisoned[fb_index] ? FB_FREE : FB_ARRIVED;
                         fb_sub_got[fb_index] <= 2'b11;
-                        fb_done_wr[fb_index] <= 2'b11;
+`ifndef Z86_HARDWARE
                         alloc_coalesced      <= alloc_coalesced + 32'd1;
+`endif
                         for (int r = 0; r < RECORDS; r++) begin
                             if (record[r] == R_FILL && record_fb[r] == fb_index) begin
                                 record[r]     <= R_READY;
@@ -1580,10 +1514,6 @@ module l1_dcache
             // FB_ARRIVED once both 16B halves are present.
             if (fill_return) begin
                 fb_sub_got[fill_fb] <= fill_next_got;
-                if (!fill_sub || (fill_completes_line && !fb_done_wr[fill_fb][0]))
-                    fb_done_wr[fill_fb][0] <= 1'b1;
-                if ( fill_sub || (fill_completes_line && !fb_done_wr[fill_fb][1]))
-                    fb_done_wr[fill_fb][1] <= 1'b1;
                 for (int r = 0; r < RECORDS; r++) begin
                     if (record[r] == R_FILL && record_fb[r] == fill_fb &&
                         (fill_completes_line || record_word[r][2] == fill_sub)) begin
@@ -1722,7 +1652,6 @@ module l1_dcache
                             fb[k]          <= FB_COAL;
                             fb_sub_req[k]  <= 2'b00;
                             fb_sub_got[k]  <= 2'b00;
-                            fb_done_wr[k]  <= 2'b00;
                             fb_coal_age[k] <= 4'd8;
                         end
                     end
@@ -1808,8 +1737,8 @@ module l1_dcache
             else $fatal(1, "D-cache line is both resident and in a fill buffer");
         assert (!(fill_return && fb_store_we))
             else $fatal(1, "D-cache fill buffer has two simultaneous writers");
-        assert (!(fill_return && coal_store_completes))
-            else $fatal(1, "D-cache fb_done_lo/hi has two simultaneous writers");
+        assert (!(fb_wr_en && fb_ready_busy[fb_wr_idx] && !(fill_return && fb[fill_fb] == FB_PENDING)))
+            else $fatal(1, "D-cache overwrote fill buffer while R_READY consumer still active");
         assert (!(coal_fallback_go && coal_sub0_full && coal_sub1_full))
             else $fatal(1, "D-cache coal_fallback_go fired on an already-full FB_COAL");
         assert (!QUALIFIED_WRITE || !req_write || req_valid)
@@ -1833,5 +1762,12 @@ module l1_dcache
                 else $fatal(1, "D-cache dirty_line_count_q=%0d diverged from ref=%0d", dirty_line_count_q, ref_dirty_cnt);
         end
     end
+`endif
+`ifdef Z86_HARDWARE
+    assign hits = 32'd0;
+    assign misses = 32'd0;
+    assign merges = 32'd0;
+    assign writebacks = 32'd0;
+    assign alloc_coalesced = 32'd0;
 `endif
 endmodule

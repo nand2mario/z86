@@ -78,7 +78,6 @@ module rs
     input logic paired_store_ready,
     input uop_tag_t paired_store_tag,
     input logic [NS-1:0] issue_live,
-    input logic [NS-1:0] issue_macro_match,
 
     // Stage-32 ROB/BIT metadata queries for held dispatch identities.
     output uop_tag_t dispatch_tag[DISPATCH_PORTS],
@@ -226,11 +225,9 @@ module rs
     // -------------------------------------------------------------------------
     // Fig. 14 RS buffer 1410: rows, 21L/22L/83L writes and deallocation.
     rs_buffer #(.LANES(RENAME_LANES), .LANE_BITS(2),
-                .PREVIEW_PORTS(3), .USE_REGISTERED_CTRL_LANE(1'b1),
-                .EU_BYPASS_FAULT_FREE(1'b1), .PORT1_32BIT(1'b1), .WB_LANE1_32BIT(WB_LANES == 3),
-                .USE_WB_VALID_PORT(1'b1), .USE_REG_AGU_BYPASS(WB_LANES >= 2),
-                .AGU_LD_BYPASS(RS_AGU_LD_BYPASS),
-                .NARROW_SOURCE_TAGS(1'b1), .SYNC_WB_BANKS(RS_SYNC_WB_BANKS), .SHARED_AGU(SHARED_AGU)) buffer (
+                .PREVIEW_PORTS(3), .PORT1_32BIT(1'b1), .WB_LANE1_32BIT(WB_LANES == 3),
+                .USE_REG_AGU_BYPASS(WB_LANES >= 2), .AGU_LD_BYPASS(RS_AGU_LD_BYPASS),
+                .SHARED_AGU(SHARED_AGU)) buffer (
         .clk,
         .reset_n              (reset_n && !init_valid),
         .clear                (rat_clear),
@@ -268,9 +265,6 @@ module rs
         .eu_bypass3_valid,
         .eu_bypass3_payload,
         .preview_index        (rs_preview_indices),
-        .dispatch_valid_in    (dispatch_valid),
-        .dispatch_next_take   (dispatch_ready & rs_selected_valid),
-        .dispatch_next_index  (rs_selected),
         .dispatch_read_index  (dispatch_index),
         .dispatch_control_lane(dispatch_control_lane),
         .control_lane         (rs_control_lane),
@@ -353,7 +347,6 @@ module rs
         .rs_schedule_ready_early,
         .rs_release,
         .rs_live (issue_live),
-        .rs_macro_match (issue_macro_match),
         .dispatch_valid,
         .dispatch_index,
         .ordered_issue,

@@ -11,9 +11,13 @@
 `endif
 module simple_decoder
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
+    import z86_uop_pkg::*;
     import z86_microcode_image_pkg::*;
     import z86_uop_alias_pkg::*;
+`ifdef Z86_CHECK_NATIVE_DECODE
     import z86_uop_decode_pkg::*;
+`endif
     import z86_uop_predecode_pkg::*;
 #(
     parameter string IMAGE_DIR = `Z86_MICROCODE_DIR
@@ -88,17 +92,6 @@ module simple_decoder
     decode_metadata_t incoming_metadata;
 
     assign view1_length = annotation.length;
-    // Stage 15 field extractor 250: steering supplies prefixes, not a
-    // second copy of opcode/ModR/M decoding. Extract each lane only here.
-    instruction_fields #(.MAX_BYTES(8), .CHECK_MAX_BYTES(1'b0)) opcode_fields (
-        .bytes_in({56'd0, successor_bytes}),
-        .selected_prefixes(annotation.prefixes),
-        .opcode_offset(annotation.prefixes.opcode_offset),
-        .fast_hints_valid(annotation.fast_hints_valid),
-        .fast_escaped(annotation.fast_escaped),
-        .fast_has_modrm(annotation.fast_has_modrm),
-        .format(instruction_format1)
-    );
     assign prediction1 = annotation.prediction;
 
     // Fast detection 210 / DECALL, XLAT PLA 220 row selection and field
@@ -106,6 +99,11 @@ module simple_decoder
     // buffer (US5630083 Figs. 8–10); prefixes/mode arrive in its annotation.
     field_locator #(.SIMPLE_IMAGE(1)) successor_view (
         .bytes_in({56'd0, successor_bytes}),
+        .selected_prefixes(annotation.prefixes),
+        .opcode_offset(annotation.prefixes.opcode_offset),
+        .fast_hints_valid(annotation.fast_hints_valid),
+        .fast_escaped(annotation.fast_escaped),
+        .fast_has_modrm(annotation.fast_has_modrm),
         .instruction_format(instruction_format1),
         .cs_base,
         .stack32,
@@ -409,21 +407,25 @@ module simple_decoder
     // errored row carries no word worth judging, so it is excluded.
     always_ff @(posedge clk) begin
         if (reset_n && !clear && valid_q && !error_q) begin
-            logic ref_fok, ref_sup, ref_uar_ld;
-            auop_t ref_pkt;
-            cuop_sequence_t ref_seq;
-            logic [1:0] ref_loop, ref_uar_lane;
-            micro_alias_t ref_uar_donor;
             assert(expand_fields_supported)
                 else $fatal(1, "Simple-decoder image row is not a legal template word: %h",
                             cuop_q[71:0]);
-            cuop_expand_native_cfg(cuop_q[71:0], 1'b1, 1'b0, 1'b0,
-                held_aliases, '0, error_q, 1'b1, 1'b1, 1'b0,
-                ref_fok, ref_sup, ref_pkt, ref_seq,
-                ref_loop, ref_uar_ld, ref_uar_lane, ref_uar_donor);
-            assert (ref_fok && ref_sup === out_supported && ref_pkt === expanded)
-                else $fatal(1, "Simple-decoder predecoded Cuop mismatch word=%h pre=%h pkt=%h ref=%h sup=%b/%b",
-                    cuop_q[71:0], predecode_q, expanded, ref_pkt, out_supported, ref_sup);
+`ifdef Z86_CHECK_NATIVE_DECODE
+            begin
+                logic ref_fok, ref_sup, ref_uar_ld;
+                auop_t ref_pkt;
+                cuop_sequence_t ref_seq;
+                logic [1:0] ref_loop, ref_uar_lane;
+                micro_alias_t ref_uar_donor;
+                cuop_expand_native_cfg(cuop_q[71:0], 1'b1, 1'b0, 1'b0,
+                    held_aliases, '0, error_q, 1'b1, 1'b1, 1'b0,
+                    ref_fok, ref_sup, ref_pkt, ref_seq,
+                    ref_loop, ref_uar_ld, ref_uar_lane, ref_uar_donor);
+                assert (ref_fok && ref_sup === out_supported && ref_pkt === expanded)
+                    else $fatal(1, "Simple-decoder predecoded Cuop mismatch word=%h pre=%h pkt=%h ref=%h sup=%b/%b",
+                        cuop_q[71:0], predecode_q, expanded, ref_pkt, out_supported, ref_sup);
+            end
+`endif
         end
     end
 `endif

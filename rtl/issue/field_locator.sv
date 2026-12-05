@@ -5,17 +5,25 @@
 // selection and MAR data; full_decoder owns pair admission.
 module field_locator
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
+    import z86_uop_pkg::*;
     import z86_microcode_image_pkg::*;
 #(
     parameter bit SIMPLE_IMAGE = 0
 ) (
     // Selected opcode-aligned bytes and ILD/prefix annotations from ID steering.
     input  logic [119:0]        bytes_in,
-    input  instruction_format_t instruction_format,
+    input  prefixes_t           selected_prefixes,
+    input  logic [3:0]          opcode_offset,
+    input  logic                fast_hints_valid = 1'b0,
+    input  logic                fast_escaped     = 1'b0,
+    input  logic                fast_has_modrm   = 1'b0,
     input  logic [31:0]         cs_base,
     input  logic                stack32,
     input  logic                pe_mode,
     input  logic                vm86_mode,
+    // Extracted opcode/ModR/M/SIB/displacement format (US5630083 Fig. 8).
+    output instruction_format_t instruction_format,
     // XLAT/MS selection and opcode legality; steering owns candidate validity.
     output logic                facts_valid,
     output logic                choose,
@@ -71,6 +79,10 @@ module field_locator
     // 15L: extract opcode/operand facts and MAR address fields directly from
     // `bytes_in[31:0]` (`modrm_byte`/`sib_byte` 2:1 mux, `displacement_window` 3:1 mux,
     // bounded 8-way `immediate_window` select — zero 120-bit barrel shifters).
+    assign instruction_format = extract_instruction_format(
+        bytes_in[31:0], selected_prefixes, opcode_offset,
+        fast_hints_valid, fast_escaped, fast_has_modrm, 1'b0, 15
+    );
     always_comb begin
         logic [3:0] rel_imm_off;
         prefixes = instruction_format.prefixes;

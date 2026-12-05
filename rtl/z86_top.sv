@@ -144,12 +144,6 @@ module z86_top
     wire  [7:0] cpu_fault_vector;
     assign dbg_event_valid  = cpu_event_delivered || dbg_faulted;
     assign dbg_event_vector = cpu_event_delivered ? cpu_event_vector : cpu_fault_vector;
-    (* max_fanout = 24 *) logic a20_enable_q = 1'b1;
-
-    // Non-pipelined input staging: register top-level A20 gate input (serialized OUT allows 1-clock staging).
-    always_ff @(posedge clk) begin
-        a20_enable_q <= a20_enable;
-    end
 
 `ifdef Z86_SIM_ARCH_LOAD
     // Simulation-only architectural load, non-pipelined control for
@@ -213,7 +207,7 @@ module z86_top
         .inta(inta),
         .snoop_addr(snoop_addr),
         .snoop_valid(snoop_valid),
-        .a20_enable(a20_enable_q),
+        .a20_enable(a20_enable),
         .cpu_speed_sel(cpu_speed_sel),
         .single_step(single_step),
         .dbg_CS(dbg_CS),

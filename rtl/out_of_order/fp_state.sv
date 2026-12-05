@@ -11,7 +11,9 @@
 module fp_state
     import z86_pkg::*;
 #(
-    parameter int RETIRE_LANES = z86_pkg::RETIRE_LANES
+    parameter int RETIRE_LANES = z86_pkg::RETIRE_LANES,
+    parameter int NR           = z86_pkg::NR,
+    parameter bit SHARED_AGU   = 1'b0
 ) (
     input  logic                    clk,
     input  logic                    reset_n,
@@ -25,12 +27,23 @@ module fp_state
     input  fp_retire_t              retire_fp[RETIRE_LANES],
     input  logic [63:0]             retire_data[RETIRE_LANES],
     input  logic [31:0]             retire_flags[RETIRE_LANES] = '{default: '0},
-    input  logic [31:0]             retire_dp_offset[RETIRE_LANES] = '{default: '0},
-    input  logic [31:0]             retire_dp_linear[RETIRE_LANES] = '{default: '0},
-    input  logic [15:0]             retire_dp_sel[RETIRE_LANES] = '{default: '0},
+    input  logic [5:0]              retire_slot[RETIRE_LANES],
     input  logic [31:0]             retire_macro_pc[RETIRE_LANES],
     input  logic [10:0]             retire_macro_fop11[RETIRE_LANES],
     input  logic [15:0]             arch_cs_selector,
+
+    // Stage 41 AGU FP data-pointer captures (indexed by ROB slot).
+    input  logic [5:0]              rob_bias,
+    input  logic                    fp_dp_ld_we,
+    input  uop_tag_t                fp_dp_ld_tag,
+    input  logic [31:0]             fp_dp_ld_offset,
+    input  logic [31:0]             fp_dp_ld_linear,
+    input  logic [15:0]             fp_dp_ld_sel,
+    input  logic                    fp_dp_sta_we,
+    input  uop_tag_t                fp_dp_sta_tag,
+    input  logic [31:0]             fp_dp_sta_offset,
+    input  logic [31:0]             fp_dp_sta_linear,
+    input  logic [15:0]             fp_dp_sta_sel,
 
     // CRBUS / segment-field / SET_FP_DP writes committed at Stage 93.
     input  logic                    creg_fcw_we,
@@ -91,6 +104,47 @@ module fp_state
     output logic [15:0]             arch_fds
 );
     localparam logic [15:0] FCW_RESET = 16'h037f;
+    localparam int ROB_IDX_BITS = $clog2(NR);
+
+    // 41 -> 93: per-ROB-slot FP data-pointer distributed RAMs (LD + STA banks).
+    // Under SHARED_AGU=1, `fp_dp_ld_we` and `fp_dp_sta_we` share the single AGU output port.
+    (* ram_style = "distributed" *) logic [79:0] fp_dp_ld_bank [0:NR-1];
+    (* ram_style = "distributed" *) logic [79:0] fp_dp_sta_bank [0:NR-1];
+    logic [NR-1:0]           fp_dp_from_sta_q;
+    logic [ROB_IDX_BITS-1:0] fp_dp_ld_slot, fp_dp_sta_slot, fp_dp_ret_slot;
+    logic [79:0]             fp_dp_ret_rec;
+    assign fp_dp_ld_slot  = ROB_IDX_BITS'(rob_slot(fp_dp_ld_tag, rob_bias));
+    assign fp_dp_sta_slot = ROB_IDX_BITS'(rob_slot(fp_dp_sta_tag, rob_bias));
+
+    // 41: capture AGU FP data-pointer record into the ROB-indexed distributed RAM.
+    always_ff @(posedge clk) begin : fp_dp_bank_write
+        if (!reset_n || init_valid) begin
+            fp_dp_from_sta_q <= '0;
+        end else if (SHARED_AGU) begin
+            if (fp_dp_ld_we || fp_dp_sta_we)
+                fp_dp_ld_bank[fp_dp_ld_slot] <= {fp_dp_ld_sel, fp_dp_ld_linear, fp_dp_ld_offset};
+        end else begin
+            if (fp_dp_ld_we) begin
+                fp_dp_ld_bank[fp_dp_ld_slot]    <= {fp_dp_ld_sel, fp_dp_ld_linear, fp_dp_ld_offset};
+                fp_dp_from_sta_q[fp_dp_ld_slot] <= 1'b0;
+            end
+            if (fp_dp_sta_we) begin
+                fp_dp_sta_bank[fp_dp_sta_slot]   <= {fp_dp_sta_sel, fp_dp_sta_linear, fp_dp_sta_offset};
+                fp_dp_from_sta_q[fp_dp_sta_slot] <= 1'b1;
+            end
+        end
+    end
+
+    // 93: single-read-port FP data-pointer lookup for the youngest retiring `env_mem` lane.
+    always_comb begin : fp_dp_ret_slot_sel
+        fp_dp_ret_slot = retire_slot[0][ROB_IDX_BITS-1:0];
+        for (int r = 1; r < RETIRE_LANES; r++) begin
+            if (retire_valid[r] && retire_fp[r].env_mem)
+                fp_dp_ret_slot = retire_slot[r][ROB_IDX_BITS-1:0];
+        end
+    end
+    assign fp_dp_ret_rec = (!SHARED_AGU && fp_dp_from_sta_q[fp_dp_ret_slot]) ?
+        fp_dp_sta_bank[fp_dp_ret_slot] : fp_dp_ld_bank[fp_dp_ret_slot];
 
     // Working (private within macro) registers.
     logic [15:0] fcw_q, fcw_d;
@@ -210,10 +264,10 @@ module fp_state
                     fop_d = retire_macro_fop11[r];
                 end
                 if (retire_fp[r].env_mem) begin
-                    fdp_d                = retire_dp_offset[r];
-                    fdp_linear_pending_d = retire_dp_linear[r];
-                    fds_d                = retire_dp_sel[r];
-                    fp_data_base_d       = retire_dp_linear[r] - retire_dp_offset[r];
+                    fdp_d                = fp_dp_ret_rec[31:0];
+                    fdp_linear_pending_d = fp_dp_ret_rec[63:32];
+                    fds_d                = fp_dp_ret_rec[79:64];
+                    fp_data_base_d       = fp_dp_ret_rec[63:32] - fp_dp_ret_rec[31:0];
                     fp_dp_invalid_d      = 1'b0;
                 end
                 if (retire_fp[r].fcc_write == 2'd1 && !retire_suppressed[r])

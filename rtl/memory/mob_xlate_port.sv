@@ -44,45 +44,32 @@ module mob_xlate_port
     output logic [31:0] dtlb_req_linear,
     input  logic        dtlb_resp_hit,
     input  logic        dtlb_resp_miss,
-    input  logic        dtlb_resp_fault,
     input  logic [31:0] dtlb_resp_paddr,
-    input  logic [15:0] dtlb_resp_pf_error,
     input  logic        dtlb_resp_pcd,
 
     // PMH interface
-    output logic        pmh_req_valid,
-    output logic [31:0] pmh_req_linear,
-    output logic        pmh_req_write,
-    output logic        pmh_req_dirty,
-    output logic        pmh_req_user,
-    output logic        pmh_req_nonspec,
-    output logic        pmh_req_abort,
-    input  logic        pmh_resp_valid,
-    input  logic        pmh_resp_fault,
-    input  logic [15:0] pmh_resp_pf_error,
-    input  logic        pmh_spec_defer,
+    output pmh_req_t    pmh_req,
+    input  pmh_resp_t   pmh_resp,
 
     // Resolved translation outputs
-    output logic        ready,
-    output logic        ready_raw,
-    output logic        has_pf,
-    output logic        has_replay,
-    output logic        attr_bad,
-    output logic [15:0] pf_err,
-    output logic [31:0] pf_cr2,
-    output logic [31:0] resolved_addr,
-    output logic [28:0] resolved_next_qword,
-    output logic        resolved_dev
+    output xlate_res_t  res
 );
-    function automatic logic is_low_1mb_uc(input logic [31:0] phys);
-        return (phys[31:20] == 12'd0) && LOW_1MB_UC_MASK[phys[19:16]];
-    endfunction
-
     logic        xlate_active, crosses_page, on_page1;
     logic        pf_latched, pf_now, replay_latched, replay_now;
     logic        step_advance, xlate_done;
     logic [31:0] cur_phys;
     logic        cur_mmio, cur_dev, cur_uma;
+    paddr_cfg_t  paddr_cfg;
+    paddr_attr_t cur_attr;
+    assign paddr_cfg = '{
+        protect_uma:        protect_uma,
+        enable_device_mmio: ENABLE_DEVICE_MMIO,
+        device_mmio_enable: device_mmio_enable,
+        device_mmio_base:   device_mmio_base,
+        device_mmio_mask:   device_mmio_mask,
+        cacheable_limit:    32'hffff_ffff,
+        low_1mb_uc_mask:    LOW_1MB_UC_MASK
+    };
 
     logic        page1_step_q, dev0_q, mmio0_q, uma0_q, latched_pf_q, latched_replay_q;
     uop_tag_t    step_tag_q, latched_pf_tag_q, latched_replay_tag_q;
@@ -106,60 +93,62 @@ module mob_xlate_port
 
     // 41/42: evaluate DTLB/PMH responses, physical MMIO/UMA attribute checks, and PMH miss requests.
     always_comb begin : xlate_resp_eval
+        res = '0;
+        res.extent   = req_extent;
         pf_now       = xlate_active && !pf_latched && !replay_latched &&
-            (dtlb_resp_fault || (pmh_resp_valid && pmh_resp_fault));
-        has_pf       = xlate_active && (pf_latched || pf_now);
+            (pmh_resp.valid && pmh_resp.fault);
+        res.has_pf   = xlate_active && (pf_latched || pf_now);
         replay_now   = xlate_active && !pf_latched && !pf_now && !replay_latched &&
-            dtlb_resp_miss && !nonspec && pmh_spec_defer;
-        has_replay   = xlate_active && (replay_latched || replay_now);
-        pf_err       = pf_latched ? latched_pf_err_q :
-            (dtlb_resp_fault ? dtlb_resp_pf_error : pmh_resp_pf_error);
-        pf_cr2       = pf_latched ? latched_pf_cr2_q : dtlb_req_linear;
+            dtlb_resp_miss && !nonspec && pmh_resp.spec_defer;
+        res.has_replay = xlate_active && (replay_latched || replay_now);
+        res.pf_err   = pf_latched ? latched_pf_err_q : pmh_resp.pf_error;
+        res.pf_cr2   = pf_latched ? latched_pf_cr2_q : dtlb_req_linear;
         step_advance = xlate_active && !pf_latched && !replay_latched && dtlb_resp_hit &&
             !on_page1 && crosses_page;
         xlate_done   = xlate_active && !pf_latched && !replay_latched && dtlb_resp_hit &&
             (on_page1 || !crosses_page);
-        ready_raw    = (!needs_translation || exec_fault_raw || canceled) ?
-            1'b1 : (xlate_done || has_pf || has_replay);
-        ready        = exec_fault ? 1'b1 : ready_raw;
+        res.ready_raw = (!needs_translation || exec_fault_raw || canceled) ?
+            1'b1 : (xlate_done || res.has_pf || res.has_replay);
+        res.ready     = exec_fault ? 1'b1 : res.ready_raw;
 
         cur_phys = dtlb_resp_paddr;
-        cur_mmio = (ENABLE_DEVICE_MMIO && cur_phys[31:17] == 15'h5) ||
-            (ENABLE_DEVICE_MMIO && device_mmio_enable &&
-             ((cur_phys & device_mmio_mask) == (device_mmio_base & device_mmio_mask)));
-        cur_dev  = cur_mmio || dtlb_resp_pcd || is_low_1mb_uc(cur_phys);
-        cur_uma  = (cur_phys[31:18] == 14'h0003);
+        cur_attr = classify_paddr(cur_phys, dtlb_resp_pcd, paddr_cfg);
+        cur_mmio = cur_attr.mmio_strict;
+        cur_dev  = cur_attr.uc_device;
+        cur_uma  = cur_attr.uma_rom;
 
         // Low 12 page-offset bits are translation-invariant; pass `req_address[11:0]` directly
         // so `store_queue`'s 64-bit byte rotators never depend on DTLB/on_page1 muxes.
-        resolved_addr = {
+        res.resolved_addr = {
             needs_translation ? (on_page1 ? phys0_q[31:12] : cur_phys[31:12]) : req_address[31:12],
             req_address[11:0]
         };
-        resolved_next_qword = (needs_translation && !canceled) ?
+        res.resolved_next_qword = (needs_translation && !canceled) ?
             (on_page1 ? cur_phys[31:3] : {cur_phys[31:12], req_address[11:3] + 9'd1}) :
             req_next_qword;
-        resolved_dev = needs_translation ?
+        res.resolved_dev = needs_translation ?
             (on_page1 ? dev0_q : cur_dev) :
-            (req_device || is_low_1mb_uc(req_address));
+            (req_device || is_low_1mb_uc(req_address, LOW_1MB_UC_MASK));
 
         if (IS_STA_PORT) begin
-            attr_bad = xlate_done && on_page1 &&
-                ((dev0_q != cur_dev) || (protect_uma && (uma0_q != cur_uma)));
+            res.attr_bad = xlate_done && on_page1 &&
+                paddr_span_incompatible(dev0_q, cur_dev, uma0_q, cur_uma, protect_uma);
         end else begin
-            attr_bad = xlate_done && (
-                (on_page1 && ((dev0_q != cur_dev) || (protect_uma && (uma0_q != cur_uma)))) ||
+            res.attr_bad = xlate_done && (
+                (on_page1 && paddr_span_incompatible(dev0_q, cur_dev, uma0_q, cur_uma, protect_uma)) ||
                 (check_mmio_disallow && (on_page1 ? mmio0_q : cur_mmio)));
         end
 
-        pmh_req_valid   = !rat_clear && execute_valid && !exec_fault && xlate_active && !pf_latched && !replay_latched && dtlb_resp_miss &&
-            !(pmh_resp_valid && pmh_resp_fault);
-        pmh_req_linear  = dtlb_req_linear;
-        pmh_req_write   = IS_STA_PORT ? 1'b1 : req_is_write;
-        pmh_req_dirty   = IS_STA_PORT ? 1'b1 : req_is_dirty;
-        pmh_req_user    = req_user_mode;
-        pmh_req_nonspec = nonspec;
-        pmh_req_abort   = !xlate_active || !execute_valid || exec_fault || rat_clear || init_valid;
+        pmh_req = '{
+            valid:   !rat_clear && execute_valid && !exec_fault && xlate_active && !pf_latched && !replay_latched && dtlb_resp_miss &&
+                     !(pmh_resp.valid && pmh_resp.fault),
+            linear:  dtlb_req_linear,
+            write:   IS_STA_PORT ? 1'b1 : req_is_write,
+            dirty:   IS_STA_PORT ? 1'b1 : req_is_dirty,
+            user:    req_user_mode,
+            nonspec: nonspec,
+            cancel:  !xlate_active || !execute_valid || exec_fault || rat_clear || init_valid
+        };
     end
 
     // 41/42: latch first-page translation across 2-page splits and retain 1-cycle PMH #PF/replay responses.
@@ -201,7 +190,7 @@ module mob_xlate_port
                 if (pf_now) begin
                     latched_pf_q     <= 1'b1;
                     latched_pf_tag_q <= req_tag;
-                    latched_pf_err_q <= pf_err;
+                    latched_pf_err_q <= res.pf_err;
                     latched_pf_cr2_q <= dtlb_req_linear;
                 end
                 if (replay_now) begin

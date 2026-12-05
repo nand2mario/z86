@@ -55,7 +55,6 @@ module rs_ready
     output logic [ENTRIES-1:0]        rs_schedule_ready_early,
     input  logic [ENTRIES-1:0]        rs_release,
     input  logic [ENTRIES-1:0]        rs_live,
-    input  logic [ENTRIES-1:0]        rs_macro_match,
     input  logic [DISPATCH_PORTS-1:0] dispatch_valid,
     input  logic [$clog2(ENTRIES)-1:0] dispatch_index[DISPATCH_PORTS],
     input  logic                      ordered_issue,
@@ -385,7 +384,7 @@ module rs_ready
     end
     // Simulation checks: ROB credit and the mul/div macro reservation.
     logic unused_md_sim;
-    assign unused_md_sim = ^{md_reserved, rs_macro_match};
+    assign unused_md_sim = md_reserved;
     always_ff @(posedge clk) if (reset_n && !init_valid) begin
             for (int x = 0; x < ENTRIES; x++)
             if (rs_entries[x].valid) begin

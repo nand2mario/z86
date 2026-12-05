@@ -5,8 +5,7 @@
 module writeback_arbitrate
     import z86_pkg::*;
 #(
-    parameter int LANES              = WB_LANES,
-    parameter bit DEDICATED_P6_LANES = 1'b0
+    parameter int LANES = WB_LANES
 ) (
     input  logic clk,
     input  logic reset_n,
@@ -26,7 +25,7 @@ module writeback_arbitrate
 
     assign available = ~valid | ready | ~live;
 
-    if (DEDICATED_P6_LANES && LANES == 3) begin : dedicated_p6
+    if (LANES == 3) begin : dedicated_p6
         // Stages 81-82 (US5721855 Fig. 14 / Shen & Lipasti Fig. 7.14):
         // Dedicated P6 result buses:
         //   Lane 0 (Port 0, 64b+FP): WB_MULDIV > WB_INTEGER
@@ -129,7 +128,7 @@ module writeback_arbitrate
                         else $fatal(1, "Port 1 WB lane 1 produced non-zero upper bits [63:33]");
             end
         end
-    end else if (DEDICATED_P6_LANES && LANES == 2) begin : dedicated_p6_2lane
+    end else begin : dedicated_p6_2lane
         // Stages 81-82: 2-lane dedicated P6 result buses (KV260 LITE/MINI):
         //   Lane 0 (64b+FP): WB_MULDIV > rotating {WB_INTEGER, WB_INTEGER1}
         //     (keeps WB_MULDIV unconditional priority for ieu.sv muldiv/fp_pipe!)
@@ -228,115 +227,6 @@ module writeback_arbitrate
                 end
                 assert ($countones(grants) == $countones(selected) && (grants & ~requests) == '0)
                     else $fatal(1, "Invalid 2-lane dedicated completion producer grants");
-            end
-        end
-    end else begin : shared_rr
-        logic [2:0] num_avail;
-        logic [WB_SOURCES-1:0] req_rot, grant_rot;
-        assign num_avail = 3'($countones(available));
-
-        // Stages 81-82: compute producer grants in 3 LUT levels (rotate -> parallel
-        // prefix threshold per available count -> inverse rotate) instead of an
-        // 18-step nested serial loop, shortening `load_request -> wb_grants -> early_valid`.
-        always_comb begin : fast_grants
-            logic [WB_SOURCES-1:0] g_c1, g_c2, g_c3;
-            int rot_src, inv_off;
-            for (int offset = 0; offset < WB_SOURCES; offset++) begin
-                rot_src = int'(priority_q) + offset;
-                if (rot_src >= WB_SOURCES) rot_src -= WB_SOURCES;
-                req_rot[offset] = requests[rot_src];
-            end
-            for (int offset = 0; offset < WB_SOURCES; offset++) begin
-                logic [2:0] older_reqs;
-                older_reqs = 3'd0;
-                for (int older = 0; older < offset; older++)
-                    older_reqs = older_reqs + 3'(req_rot[older]);
-                g_c1[offset] = req_rot[offset] && (older_reqs < 3'd1);
-                g_c2[offset] = req_rot[offset] && (older_reqs < 3'd2);
-                g_c3[offset] = req_rot[offset] && (older_reqs < 3'd3);
-                if (!reset_n || num_avail == 3'd0)
-                    grant_rot[offset] = 1'b0;
-                else if (num_avail == 3'd1)
-                    grant_rot[offset] = g_c1[offset];
-                else if (num_avail == 3'd2)
-                    grant_rot[offset] = g_c2[offset];
-                else
-                    grant_rot[offset] = g_c3[offset];
-            end
-            for (int src = 0; src < WB_SOURCES; src++) begin
-                inv_off = src >= int'(priority_q) ? (src - int'(priority_q)) : (src + WB_SOURCES - int'(priority_q));
-                grants[src] = grant_rot[inv_off];
-            end
-        end
-
-        // Stages 81-82: map granted rotated producers in order onto available output lanes.
-        always_comb begin : arbitration
-            int source_index;
-            source_index = 0;
-            selected = '0;
-            source = '{default: 0};
-            priority_d = priority_q;
-            for (int offset = 0; offset < WB_SOURCES; offset++) begin
-                logic assigned;
-                assigned = 0;
-                source_index = int'(priority_q) + offset;
-                if (source_index >= WB_SOURCES) source_index -= WB_SOURCES;
-                for (int lane = 0; lane < LANES; lane++) begin
-                    if (reset_n && requests[source_index] && available[lane] && !selected[lane] && !assigned) begin
-                        selected[lane] = 1;
-                        source[lane] = 3'(source_index);
-                        assigned = 1;
-                        priority_d = source_index == WB_SOURCES - 1 ? 3'd0 : 3'(source_index + 1);
-                    end
-                end
-            end
-        end
-
-`ifndef SYNTHESIS
-        // Simulation equivalence check between parallel `fast_grants` and serial lane assignment.
-        // Evaluated on `@(posedge clk)` so four-state XSim settles transitive combinational assigns first.
-        always_ff @(posedge clk) if (reset_n && int'(priority_q) < WB_SOURCES) begin : verify_grants
-            logic [WB_SOURCES-1:0] ref_grants;
-            logic [LANES-1:0] ref_sel;
-            int s_idx;
-            ref_grants = '0;
-            ref_sel = '0;
-            for (int offset = 0; offset < WB_SOURCES; offset++) begin
-                logic took;
-                took = 0;
-                s_idx = int'(priority_q) + offset;
-                if (s_idx >= WB_SOURCES) s_idx -= WB_SOURCES;
-                for (int lane = 0; lane < LANES; lane++) begin
-                    if (reset_n && requests[s_idx] && available[lane] && !ref_sel[lane] && !took) begin
-                        ref_grants[s_idx] = 1;
-                        ref_sel[lane] = 1;
-                        took = 1;
-                    end
-                end
-            end
-            assert (grants === ref_grants)
-                else $fatal(1, "Fast WB grants diverged from reference arbiter");
-        end
-`endif
-
-        // 82->83: register granted writeback payloads and round-robin priority pointer.
-        always_ff @(posedge clk) begin
-            if (!reset_n) begin
-                valid <= '0;
-                payload <= '{default:'0};
-                priority_q <= 0;
-            end else begin
-                priority_q <= priority_d;
-                for (int lane = 0; lane < LANES; lane++) begin
-                    if (available[lane]) begin
-                        valid[lane] <= selected[lane];
-                        if (selected[lane]) payload[lane] <= candidates[source[lane]];
-                    end
-                end
-                assert ($countones(grants) == $countones(selected) && (grants & ~requests) == '0)
-                    else $fatal(1, "Invalid completion producer grants");
-                assert (int'(priority_q) < WB_SOURCES)
-                    else $fatal(1, "Invalid writeback priority");
             end
         end
     end

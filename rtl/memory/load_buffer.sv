@@ -5,10 +5,7 @@ module load_buffer
 #(
     parameter int LOADS             = NL,
     parameter int DATA_BYTES        = 4,
-    parameter bit ZERO_LATENCY_RESP = 1,
-    parameter bit USE_INDEXED_RESP  = 0,
     parameter bit USE_DATA_RAM      = 0,
-    parameter bit OMIT_RETRY_DATA   = 1'b0,
     parameter logic [31:0] CACHEABLE_LIMIT = 32'h0800_0000,
     parameter int INDEX_BITS        = $clog2(LOADS),
     parameter int COUNT_BITS        = $clog2(LOADS + 1)
@@ -25,7 +22,6 @@ module load_buffer
     input  uop_tag_t              address_tag,
     input  uop_tag_t              address_macrotag,
     input  logic [31:0]           address_value,
-    input  logic [31:0]           direct_address_value = 32'd0,
     input  logic [28:0]           address_next_qword,
     input  logic                  address_has_next_qword,
     input  logic [1:0]            address_size,
@@ -35,15 +31,12 @@ module load_buffer
     input  logic                  address_canceled,
     input  logic                  address_set_cf,
     input  logic                  address_counted,
-    input  logic                  address_checked,
     input  logic [63:0]           address_data,
-    input  logic [7:0]            address_have,
     input  logic                  forward_valid,
     input  logic [INDEX_BITS-1:0] forward_index,
     input  uop_tag_t              forward_tag,
     input  logic [63:0]           forward_data,
     input  logic [7:0]            forward_have,
-    input  logic                  forward_checked,
     input  logic                  accept_valid,
     input  logic [INDEX_BITS-1:0] accept_index,
     input  uop_tag_t              accept_tag,
@@ -64,9 +57,7 @@ module load_buffer
     input  uop_tag_t              retire_tag,
     input  logic [4:0]            retire_uops,
     input  logic [INDEX_BITS-1:0] comp_read_idx = '0,
-    input  logic [INDEX_BITS-1:0] retry_read_idx = '0,
     output logic [63:0]           comp_read_data,
-    output logic [63:0]           retry_read_data,
     output load_entry_t           entries[LOADS],
     output logic [LOADS-1:0]      wait_complete_out,
     output logic [COUNT_BITS-1:0] used,
@@ -109,7 +100,7 @@ module load_buffer
     logic [COUNT_BITS-1:0] release_count;
     logic [LOADS-1:0] releasing, address_match, accepting, publishing, forward_data_we;
     logic [LOADS-1:0] responding, completing;
-    logic [LOADS-1:0] waiting, wait_completing, row_wait_tag_hit, row_wait_will_complete;
+    logic [LOADS-1:0] waiting, wait_completing;
     (* keep = "true" *) logic any_row_wait_will_complete;
     logic [LOADS-1:0] row_ret_in32;
     logic [4:0]       row_ret_off5[LOADS];
@@ -129,9 +120,6 @@ module load_buffer
     logic [28:0] shared_accept_next_qw;
     logic [7:0]  shared_accepted_lanes;
     logic        shared_accept_wait_on, shared_accept_wait_off;
-    logic [63:0] shared_accept_merged_data;
-    logic [7:0]  shared_accept_merged_have;
-    logic        shared_accept_completing;
 
     // Shared single-instance Stage-81 LB_WAIT response merge (at most one row matches response_tag).
     logic [INDEX_BITS-1:0] resp_wait_index;
@@ -139,15 +127,6 @@ module load_buffer
     logic [63:0] shared_wait_data;
     logic [7:0]  shared_wait_have;
     assign shared_wait_data_k = shared_wait_data;
-
-    function automatic logic [7:0] byte_mask(input logic [1:0] size);
-        case (size)
-            0: return 8'h01;
-            1: return 8'h03;
-            2: return 8'h0f;
-            default: return 8'hff;
-        endcase
-    endfunction
 
     assign reserve_ready = reserve_count <= COUNT_BITS'(LOADS) - used;
     assign reserving = reserve_valid && reserve_ready && !clear;
@@ -182,7 +161,7 @@ module load_buffer
                 arr_idx = '0;
                 for (int r = 0; r < LOADS; r++)
                     if (address_match[r]) arr_idx |= INDEX_BITS'(r);
-                arr_we  = address_valid && (|address_match) && (address_canceled || address_checked);
+                arr_we  = address_valid && (|address_match) && address_canceled;
                 fwd_we  = |forward_data_we;
                 wait_we = |waiting;
             end
@@ -205,23 +184,18 @@ module load_buffer
                     end
                 end
             end
-            wire [INDEX_BITS-1:0] resp_ram_idx = USE_INDEXED_RESP ? response_slot_rep[0] : resp_wait_index;
+            wire [INDEX_BITS-1:0] resp_ram_idx = response_slot_rep[0];
             assign resp_wait_data_ram = (data_bank_q[resp_ram_idx] == 2'd1) ? fwd_ram[resp_ram_idx] :
                                         (data_bank_q[resp_ram_idx] == 2'd2) ? wait_ram[resp_ram_idx] :
                                         arr_ram[resp_ram_idx];
             assign comp_read_data     = (data_bank_q[comp_read_idx] == 2'd1) ? fwd_ram[comp_read_idx] :
                                         (data_bank_q[comp_read_idx] == 2'd2) ? wait_ram[comp_read_idx] :
                                         arr_ram[comp_read_idx];
-            assign retry_read_data    = OMIT_RETRY_DATA ? 64'd0 :
-                                        ((data_bank_q[retry_read_idx] == 2'd1) ? fwd_ram[retry_read_idx] :
-                                         (data_bank_q[retry_read_idx] == 2'd2) ? wait_ram[retry_read_idx] :
-                                         arr_ram[retry_read_idx]);
         end else begin : data_ff_direct
             logic unused_ff_direct;
-            assign unused_ff_direct   = ^{forward_index, response_slot_rep[0], retry_read_idx};
+            assign unused_ff_direct   = ^{forward_index, response_slot_rep[0]};
             assign resp_wait_data_ram = entries_data_q[resp_wait_index];
             assign comp_read_data     = entries_data_q[comp_read_idx];
-            assign retry_read_data    = OMIT_RETRY_DATA ? 64'd0 : entries_data_q[retry_read_idx];
         end
     endgenerate
 
@@ -279,27 +253,16 @@ module load_buffer
     end
 
     // C7 §7.6.2: data returns to the core while LB status is updated in
-    // parallel. When USE_INDEXED_RESP=1, dedicated low-fanout `response_slot_fast`
-    // directly indexes only phase/tag/wait_complete (~20 loads vs ~1,000 on `response_tag[19:16]`).
-    wire resp_is_load = USE_INDEXED_RESP ? (response_tag[31:29] == 3'b001) : 1'b1;
+    // parallel. Dedicated low-fanout `response_slot_fast` directly indexes only
+    // phase/tag/wait_complete (~20 loads vs ~1,000 on `response_tag[19:16]`).
+    wire resp_is_load = (response_tag[31:29] == 3'b001);
     wire [INDEX_BITS-1:0] resp_slot = response_tag[16 +: INDEX_BITS];
     wire resp_slot_wait_complete = a20_enable ? wait_complete_on_q[response_slot_fast] : wait_complete_off_q[response_slot_fast];
-    assign any_row_wait_will_complete = USE_INDEXED_RESP ?
-        (resp_is_load && (entries[response_slot_fast].phase == LB_WAIT) &&
-         (entries[response_slot_fast].tag == response_tag[15:0]) && resp_slot_wait_complete) :
-        (|row_wait_will_complete);
+    assign any_row_wait_will_complete =
+        resp_is_load && (entries[response_slot_fast].phase == LB_WAIT) &&
+        (entries[response_slot_fast].tag == response_tag[15:0]) && resp_slot_wait_complete;
     assign response_complete = response_valid && any_row_wait_will_complete;
-
-    // 81: compute waiting response slot index separately from data-RAM readout.
-    always_comb begin : resp_wait_idx_enc
-        if (USE_INDEXED_RESP) begin
-            resp_wait_index = response_slot_rep[1];
-        end else begin
-            resp_wait_index = '0;
-            for (int row = 0; row < LOADS; row++)
-                if (row_wait_tag_hit[row]) resp_wait_index |= INDEX_BITS'(row);
-        end
-    end
+    assign resp_wait_index   = response_slot_rep[1];
     // 81/82: select the unique LB_WAIT row matching `response_tag` and run a single 64-bit byte merge.
     always_comb begin : shared_wait_merge
         logic [7:0] w_req;
@@ -307,7 +270,7 @@ module load_buffer
         logic [3:0] w_off;
         logic [RESP_IDX_BITS-1:0] w_byte_idx;
         resp_wait_entry = entries[resp_wait_index];
-        w_req = byte_mask(resp_wait_entry.size);
+        w_req = size_to_byte_mask(resp_wait_entry.size);
         w_log_bit20[0] = resp_wait_entry.address[20];
         w_log_bit20[1] = resp_wait_entry.address[2] ? resp_wait_entry.next_qword[17] : resp_wait_entry.address[20];
         w_log_bit20[2] = resp_wait_entry.next_qword[17];
@@ -330,9 +293,9 @@ module load_buffer
 
     // 81/82: format WB candidate from the single shared `wait_merge` result.
     // Drive `.tag` directly from registered `response_tag` and compute `.data`
-    // off the tag-compare cone when USE_INDEXED_RESP=1 for 3-cycle load-to-AGU timing.
+    // off the tag-compare cone for 3-cycle load-to-AGU timing.
     always_comb begin : response_bypass
-        response_index = USE_INDEXED_RESP ? response_slot_rep[2] : (any_row_wait_will_complete ? resp_wait_index : '0);
+        response_index = response_slot_rep[2];
         response_candidate = '0;
         response_candidate.tag = uop_tag_t'(response_tag);
         case (resp_wait_entry.size)
@@ -348,32 +311,24 @@ module load_buffer
                 response_candidate.local_flags = '{value: 6'h01, valid: 6'h01};
             else if (resp_wait_entry.size == 2'd3)
                 response_candidate.local_flags = '{value: 6'h00, valid: 6'h01};
-        end else if (!USE_INDEXED_RESP) begin
-            response_candidate.data = 64'd0;
         end
     end
 
     // 42: single shared accept matcher and LB_WAIT precomputation indexed by `accept_index`.
-    // A <=8-byte load spans at most 2 consecutive QWORDs (distinct in bit 3) or 3 consecutive
-    // DWORDs (distinct in bits [3:2]), so 2-bit low-address matching identifies the accepted
-    // fragment with zero 28-bit CARRY8 comparators (cross-checked by full 28-bit sim assert).
-    // Bypass `address_entry[accept_index]` via registered `a_row.phase == LB_RESERVED` for
-    // address/next_qword/size/have so late `address_valid` never drives a 16:1 MUXF8 into
-    // `wait_complete_{on,off}_q`.
+    // Every accepted load is already registered in `LB_READY` (arrivals transition to `LB_READY`
+    // in Stage 41 and dispatch via `arrival_direct_q` in Stage 42), so no `LB_RESERVED` bypass
+    // exists on the accept cone.
     always_comb begin : shared_accept_match
         load_entry_t a_row;
-        logic [1:0]  a_size;
         logic [7:0]  a_req, pre_have, cov_on, cov_off;
         logic        qw0_eq, qw1_eq, d2_same, d2_opp, a_resp_wide;
-        logic [2:0]  block_m, a_log_bit20, a_phys_bit20;
+        logic [2:0]  block_m, a_log_bit20;
         logic [3:0]  a_off;
-        logic [RESP_IDX_BITS-1:0] a_byte_idx;
         a_row        = entries[accept_index];
-        a_size       = (a_row.phase == LB_RESERVED) ? address_size : a_row.size;
-        a_req        = byte_mask(a_size);
+        a_req        = size_to_byte_mask(a_row.size);
         a_resp_wide  = (DATA_BYTES == 8) && accept_wide;
-        shared_accept_addr_base = (a_row.phase == LB_RESERVED) ? direct_address_value : a_row.address;
-        shared_accept_next_qw   = (a_row.phase == LB_RESERVED) ? arr_next_qword : a_row.next_qword;
+        shared_accept_addr_base = a_row.address;
+        shared_accept_next_qw   = a_row.next_qword;
         qw0_eq  = shared_accept_addr_base[3] == accept_address[3];
         qw1_eq  = ~qw0_eq;
         d2_same = a_resp_wide || (shared_accept_addr_base[2] == accept_address[2]);
@@ -384,31 +339,16 @@ module load_buffer
         a_log_bit20[0] = shared_accept_addr_base[20];
         a_log_bit20[1] = shared_accept_addr_base[2] ? shared_accept_next_qw[17] : shared_accept_addr_base[20];
         a_log_bit20[2] = shared_accept_next_qw[17];
-        a_phys_bit20[0] = a20_enable && a_log_bit20[0];
-        a_phys_bit20[1] = a20_enable && a_log_bit20[1];
-        a_phys_bit20[2] = a20_enable && a_log_bit20[2];
-        shared_accept_merged_data = ZERO_LATENCY_RESP ? address_entry[accept_index].data : 64'd0;
-        shared_accept_merged_have = ZERO_LATENCY_RESP ? address_entry[accept_index].have : 8'd0;
-        pre_have = forward_data_we[accept_index] ? forward_have :
-                   (a_row.phase == LB_RESERVED) ? (address_checked ? address_have : 8'd0) : a_row.have;
+        pre_have = forward_data_we[accept_index] ? forward_have : a_row.have;
         a_off = 4'd0;
-        a_byte_idx = '0;
         for (int lane = 0; lane < 8; lane++) begin
             a_off = {2'b00, shared_accept_addr_base[1:0]} + 4'(lane);
             shared_accepted_lanes[lane] = block_m[a_off[3:2]];
-            if (ZERO_LATENCY_RESP && a_req[lane] && !address_entry[accept_index].have[lane] &&
-                shared_accepted_lanes[lane] && a_phys_bit20[a_off[3:2]] == accept_address[20]) begin
-                a_byte_idx = RESP_IDX_BITS'({a_resp_wide &&
-                    (shared_accept_addr_base[2] ^ a_off[2]), a_off[1:0]});
-                shared_accept_merged_data[lane*8+:8] = response_data[a_byte_idx*8+:8];
-                shared_accept_merged_have[lane] = 1'b1;
-            end
             cov_on[lane]  = pre_have[lane] ||
                 (shared_accepted_lanes[lane] && a_log_bit20[a_off[3:2]] == accept_address[20]);
             cov_off[lane] = pre_have[lane] ||
                 (shared_accepted_lanes[lane] && !accept_address[20]);
         end
-        shared_accept_completing = ZERO_LATENCY_RESP && ((shared_accept_merged_have & a_req) == a_req);
         shared_accept_wait_on    = (cov_on  & a_req) == a_req;
         shared_accept_wait_off   = (cov_off & a_req) == a_req;
     end
@@ -432,37 +372,32 @@ module load_buffer
     for (genvar row = 0; row < LOADS; row++) begin : rows
         logic [INDEX_BITS-1:0] allocation_lane;
         logic [7:0] required_bytes;
-        logic accept_row_ready, accept_responding, reserving_row, addr_capture_row;
+        logic accept_row_ready, reserving_row, addr_capture_row;
         (* keep = "true" *) logic address_data_we;
         assign allocation_lane = lb_sub_wrap(INDEX_BITS'(row), tail);
         assign reserving_row = reserving && COUNT_BITS'(allocation_lane) < reserve_count;
-        assign required_bytes = byte_mask(address_entry[row].size);
+        assign required_bytes = size_to_byte_mask(address_entry[row].size);
         assign address_match[row] = entries[row].phase == LB_RESERVED && entries[row].tag == address_tag;
         assign addr_capture_row = address_valid && address_match[row];
-        // MOB guarantees accept_valid only targets forward-checked rows; keep forward_checked
-        // off the Stage-42 accept_row_ready cone and verify the contract in simulation below.
-        assign accept_row_ready = accept_index == INDEX_BITS'(row) && address_entry[row].phase == LB_READY &&
+        // MOB guarantees accept_valid only targets forward-checked LB_READY rows.
+        assign accept_row_ready = accept_index == INDEX_BITS'(row) && entries[row].phase == LB_READY &&
             entries[row].tag == accept_tag;
         assign accepting[row] = accept_valid && accept_row_ready;
         assign publishing[row] = publish_valid && publish_index == INDEX_BITS'(row) &&
             (entries[row].phase == LB_COMPLETE || wait_completing[row]) && entries[row].tag == publish_tag;
 
-        wire row_tag_match = USE_INDEXED_RESP ?
-            (resp_is_load && (INDEX_BITS'(row) == resp_slot) && (entries[row].tag == response_tag[15:0])) :
-            (32'(entries[row].tag) == response_tag);
-        assign row_wait_tag_hit[row] = entries[row].phase == LB_WAIT && row_tag_match;
-        assign row_wait_will_complete[row] = row_wait_tag_hit[row] &&
+        wire row_tag_match = resp_is_load && (INDEX_BITS'(row) == resp_slot) &&
+            (entries[row].tag == response_tag[15:0]);
+        wire row_wait_hit = (entries[row].phase == LB_WAIT) && row_tag_match;
+        assign waiting[row] = response_valid && row_wait_hit;
+        assign wait_completing[row] = waiting[row] &&
             (a20_enable ? wait_complete_on_q[row] : wait_complete_off_q[row]);
-        assign waiting[row] = response_valid && row_wait_tag_hit[row];
-        assign wait_completing[row] = response_valid && row_wait_will_complete[row];
 
-        assign address_data_we = address_valid && address_match[row] && (address_canceled || address_checked);
+        assign address_data_we = address_valid && address_match[row] && address_canceled;
         assign forward_data_we[row] = forward_valid && forward_index == INDEX_BITS'(row) &&
             entries[row].phase == LB_READY && entries[row].tag == forward_tag;
 
-        // Stage 41: capture AGU address, LOAD.NZ cancellation, and optional same-cycle store-forward result.
-        // Gate the 64-bit `arr_data` mux through single-bit `address_data_we` (`keep`) so
-        // `address_canceled`, `address_counted`, and `address_checked` do not fan out 1,024 ways.
+        // Stage 41: capture AGU address and LOAD.NZ cancellation (forwarding runs in Stage 42).
         always_comb begin : address_capture
             address_entry[row] = entries[row];
             if (address_valid && address_match[row]) begin
@@ -480,33 +415,23 @@ module load_buffer
                     address_entry[row].forward_checked = 1;
                     address_entry[row].have = 8'hff;
                     address_entry[row].phase = LB_COMPLETE;
-                end else if (address_checked) begin
-                    address_entry[row].forward_checked = 1;
-                    address_entry[row].have = address_have;
-                    if ((address_have & byte_mask(address_size)) == byte_mask(address_size))
-                        address_entry[row].phase = LB_COMPLETE;
                 end
             end
             address_entry[row].data = address_data_we ? arr_data : entries[row].data;
         end
-        assign accept_responding = ZERO_LATENCY_RESP && response_valid && row_tag_match;
 
 `ifndef SYNTHESIS
         // Simulation-only reference check verifying precomputed wait flags, registered-response contract, and shared wait merge.
-        if (!ZERO_LATENCY_RESP) begin : check_registered_resp
-            always_ff @(posedge clk) if (reset_n && !clear && accepting[row]) begin
-                assert (!(response_valid && row_tag_match))
-                    else $fatal(1, "LB zero-latency same-edge response arrived with ZERO_LATENCY_RESP=0");
-                assert (!waiting[row])
-                    else $fatal(1, "LB row simultaneously accepting and waiting with ZERO_LATENCY_RESP=0");
-            end
+        always_ff @(posedge clk) if (reset_n && !clear && accepting[row]) begin
+            assert (!(response_valid && row_tag_match))
+                else $fatal(1, "LB zero-latency same-edge response arrived");
+            assert (!waiting[row])
+                else $fatal(1, "LB row simultaneously accepting and waiting");
         end
-        if (USE_INDEXED_RESP) begin : check_indexed_resp
-            always_ff @(posedge clk) if (reset_n && !clear && response_valid && resp_is_load &&
-                                         entries[row].phase == LB_WAIT && entries[row].tag == response_tag[15:0]) begin
-                assert (INDEX_BITS'(row) == resp_slot)
-                    else $fatal(1, "LB indexed response slot %0d diverged from waiting row %0d", resp_slot, row);
-            end
+        always_ff @(posedge clk) if (reset_n && !clear && response_valid && resp_is_load &&
+                                     entries[row].phase == LB_WAIT && entries[row].tag == response_tag[15:0]) begin
+            assert (INDEX_BITS'(row) == resp_slot)
+                else $fatal(1, "LB indexed response slot %0d diverged from waiting row %0d", resp_slot, row);
         end
         logic [7:0] response_lanes;
         logic response_bit20, response_wide;
@@ -519,24 +444,20 @@ module load_buffer
         assign sim_phys_bit20[2] = a20_enable && address_entry[row].next_qword[17];
         always_ff @(posedge clk) if (reset_n && !clear && accepting[row]) begin
             logic ref_qw0, ref_qw1;
-            assert (address_entry[row].forward_checked || (forward_data_we[row] && forward_checked))
+            assert (entries[row].forward_checked || forward_data_we[row])
                 else $fatal(1, "LB accept fired before forward_checked");
-            ref_qw0 = {address_entry[row].address[31:21], address_entry[row].address[19:3]} ==
+            ref_qw0 = {entries[row].address[31:21], entries[row].address[19:3]} ==
                       {accept_address[31:21], accept_address[19:3]};
-            ref_qw1 = {address_entry[row].next_qword[28:18], address_entry[row].next_qword[16:0]} ==
+            ref_qw1 = {entries[row].next_qword[28:18], entries[row].next_qword[16:0]} ==
                       {accept_address[31:21], accept_address[19:3]};
-            assert (shared_accept_addr_base == address_entry[row].address &&
-                    shared_accept_next_qw == address_entry[row].next_qword &&
-                    ((entries[row].phase == LB_RESERVED ? address_size : entries[row].size) == address_entry[row].size) &&
-                    ((entries[row].phase == LB_RESERVED ? (address_checked ? address_have : 8'd0) : entries[row].have) == address_entry[row].have) &&
-                    (ref_qw0 || ref_qw1))
-                else $fatal(1, "LB direct accept address shortcut diverged from address_entry");
+            assert (ref_qw0 || ref_qw1)
+                else $fatal(1, "LB accept address disagreed with LB_READY row");
         end
         always_ff @(posedge clk) if (reset_n && !clear && entries[row].phase == LB_WAIT) begin
             logic [7:0] ref_req, ref_on, ref_off;
             logic [2:0] ref_b20;
             logic [3:0] ref_off4;
-            ref_req = byte_mask(entries[row].size);
+            ref_req = size_to_byte_mask(entries[row].size);
             ref_b20[0] = entries[row].address[20];
             ref_b20[1] = entries[row].address[2] ? entries[row].next_qword[17] : entries[row].address[20];
             ref_b20[2] = entries[row].next_qword[17];
@@ -591,20 +512,15 @@ module load_buffer
             };
             if (forward_data_we[row]) begin
                 non_accept_dyn.have = forward_have;
-                non_accept_dyn.forward_checked = forward_checked;
-                if (forward_checked && (forward_have & required_bytes) == required_bytes)
+                non_accept_dyn.forward_checked = 1'b1;
+                if ((forward_have & required_bytes) == required_bytes)
                     non_accept_dyn.phase = LB_COMPLETE;
             end
             accept_dyn = non_accept_dyn;
             accept_dyn.fragment_lanes = shared_accepted_lanes;
             accept_dyn.fragment_bit20 = accept_address[20];
             accept_dyn.fragment_wide  = (DATA_BYTES == 8) && accept_wide;
-            if (accept_responding) begin
-                accept_dyn.have  = shared_accept_merged_have;
-                accept_dyn.phase = shared_accept_completing ? LB_COMPLETE : LB_READY;
-            end else begin
-                accept_dyn.phase = LB_WAIT;
-            end
+            accept_dyn.phase          = LB_WAIT;
 
             if (waiting[row]) begin
                 non_accept_dyn.have  = shared_wait_have;
@@ -622,24 +538,14 @@ module load_buffer
         end
 
         // Stage 41/42: update 64-bit LB data payload independently of Stage-21 reservation,
-        // Stage-83 publication, Stage-93 retirement, and speculative clear. When
-        // ZERO_LATENCY_RESP == 0 (all MOB instances), `accepting` and `waiting` are
-        // mutually exclusive and `accept_responding` is identically 0, keeping `accepting`
-        // (and Stage-41/42 store-forwarding -> direct_valid) off `entries_data_q/CE`.
+        // Stage-42 accept, Stage-83 publication, Stage-93 retirement, and speculative clear.
         always_comb begin : update_data
             logic [63:0] non_accept_data;
             non_accept_data = address_entry[row].data;
             if (forward_data_we[row]) non_accept_data = forward_data_k;
             if (waiting[row]) non_accept_data = shared_wait_data_k;
-            if (ZERO_LATENCY_RESP) begin
-                data_d[row] = (accepting[row] && accept_responding) ?
-                    shared_accept_merged_data : non_accept_data;
-                data_we[row] = address_data_we || forward_data_we[row] ||
-                    (accepting[row] ? accept_responding : waiting[row]);
-            end else begin
-                data_d[row]  = non_accept_data;
-                data_we[row] = address_data_we || forward_data_we[row] || waiting[row];
-            end
+            data_d[row]  = non_accept_data;
+            data_we[row] = address_data_we || forward_data_we[row] || waiting[row];
         end
 
         // Stage 21/41/42/93: register 22-bit dynamic LB status and precomputed wait flags.
@@ -768,16 +674,10 @@ module load_buffer
             assert (occupied == int'(used) && used <= COUNT_BITS'(LOADS))
             else $fatal(1, "Load occupancy mismatch");
             if (USE_DATA_RAM) begin
-                assert (!ZERO_LATENCY_RESP)
-                    else $fatal(1, "LB USE_DATA_RAM requires ZERO_LATENCY_RESP=0");
                 if (entries[comp_read_idx].phase == LB_COMPLETE)
                     assert (comp_read_data === entries_data_q[comp_read_idx])
                         else $fatal(1, "LB USE_DATA_RAM comp_read_data mismatch idx=%0d got=%h ref=%h",
                                     comp_read_idx, comp_read_data, entries_data_q[comp_read_idx]);
-                if (!OMIT_RETRY_DATA && entries[retry_read_idx].phase == LB_READY && (|entries[retry_read_idx].have))
-                    assert (retry_read_data === entries_data_q[retry_read_idx])
-                        else $fatal(1, "LB USE_DATA_RAM retry_read_data mismatch idx=%0d got=%h ref=%h",
-                                    retry_read_idx, retry_read_data, entries_data_q[retry_read_idx]);
                 if (response_valid && entries[resp_wait_index].phase == LB_WAIT && (|entries[resp_wait_index].have))
                     assert (resp_wait_data_ram === entries_data_q[resp_wait_index])
                         else $fatal(1, "LB USE_DATA_RAM resp_wait_data mismatch idx=%0d got=%h ref=%h",

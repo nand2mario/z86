@@ -15,7 +15,6 @@
 module ms
     import z86_pkg::*;
     import z86_uop_alias_pkg::*;
-    import z86_uop_decode_pkg::*;
     import z86_uop_predecode_pkg::*;
 (
     input  logic        clk,
@@ -132,7 +131,6 @@ module ms_unit
     import z86_pkg::*;
     import z86_microcode_image_pkg::*;
     import z86_uop_alias_pkg::*;
-    import z86_uop_decode_pkg::*;
     import z86_uop_predecode_pkg::*;
 (
     input  logic        clk,

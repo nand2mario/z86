@@ -5,9 +5,7 @@
 module macro_table
     import z86_pkg::*;
 #(
-    parameter int LANES = 1,
-    parameter bit USE_SCAN_PORTS = 1'b0,
-    parameter bit SYNC_BRAM = 1'b0
+    parameter int LANES = 1
 ) (
     input  logic       clk,
     input  logic       reset_n,
@@ -189,7 +187,7 @@ module macro_table
     assign payload_index[3] = retirement_use_slots ? retirement_slot2 : rob_slot(retirement_tag2, bias);
     assign payload_index[4] = dispatch_index;
     for (genvar port_index = 0; port_index < PAYLOAD_READS; port_index++) begin : payload_reads
-        if (SYNC_BRAM && (port_index >= 1 && port_index <= 3)) begin : sync_ret_sel
+        if (port_index >= 1 && port_index <= 3) begin : sync_ret_sel
             assign payload[port_index] = (LANES == 1) ? payload_bank[port_index][0]
                 : payload_bank[port_index][ret_writer_q[port_index - 1]];
         end else begin : async_sel
@@ -198,9 +196,9 @@ module macro_table
         end
     end
     assign tag_index[0] = payload_index[0];
-    assign tag_index[1] = USE_SCAN_PORTS ? scan_slot  : payload_index[1];
-    assign tag_index[2] = USE_SCAN_PORTS ? scan_slot1 : payload_index[2];
-    assign tag_index[3] = USE_SCAN_PORTS ? scan_slot2 : payload_index[3];
+    assign tag_index[1] = scan_slot;
+    assign tag_index[2] = scan_slot1;
+    assign tag_index[3] = scan_slot2;
     for (genvar port_index = 4; port_index < PAYLOAD_READS; port_index++) begin : upper_tag_indices
         assign tag_index[port_index] = payload_index[port_index];
     end
@@ -213,9 +211,7 @@ module macro_table
     assign dispatch_pred_word = (LANES == 1) ? pred_bank[0]
         : pred_bank[payload_writer[dispatch_index[ROB_IDX_BITS-1:0]]];
     assign dispatch_streaming = stream_q.valid && stream_q.tag == dispatch_tag;
-    assign dispatch_valid = SYNC_BRAM ?
-        (!dispatch_streaming && ctrl_q[dispatch_index[ROB_IDX_BITS-1:0]].valid) :
-        (ctrl_q[dispatch_index[ROB_IDX_BITS-1:0]].valid && tag_read[4] == dispatch_tag);
+    assign dispatch_valid = !dispatch_streaming && ctrl_q[dispatch_index[ROB_IDX_BITS-1:0]].valid;
     assign dispatch_predicted = dispatch_valid && payload[4].branch ?
         dispatch_pred_word : 0;
     assign dispatch_conditional = dispatch_valid && payload[4].branch &&
@@ -245,44 +241,21 @@ module macro_table
     // Streamed instructions may allocate while older table rows are still live.
     // Retirement oldest is the ROB-head bounded macro until those rows drain.
     assign oldest = ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid ?
-        descriptor(ctrl_q[head_index[ROB_IDX_BITS-1:0]], SYNC_BRAM ? head_tag : tag_read[0], payload[0]) : stream_q;
-    if (USE_SCAN_PORTS) begin : gen_scan_and_queued
-        logic [ROB_IDX_BITS-1:0] sc0, sc1, sc2;
-        assign sc0 = scan_slot[ROB_IDX_BITS-1:0];
-        assign sc1 = scan_slot1[ROB_IDX_BITS-1:0];
-        assign sc2 = scan_slot2[ROB_IDX_BITS-1:0];
-        if (SYNC_BRAM) begin : sync_scan_owns
-            assign scan_macro = (ctrl_q[sc0].valid && scan_owns[0]) ?
-                scan_descriptor(ctrl_q[sc0], scan_tag) : stream_q;
-            assign scan_macro1 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
-                ((ctrl_q[sc1].valid && scan_owns[1]) ? scan_descriptor(ctrl_q[sc1], scan_tag1) : '0);
-            assign scan_macro2 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
-                ((ctrl_q[sc2].valid && scan_owns[2]) ? scan_descriptor(ctrl_q[sc2], scan_tag2) : '0);
-        end else begin : async_scan_tags
-            assign scan_macro = (ctrl_q[sc0].valid && tag_read[1] == scan_tag) ?
-                scan_descriptor(ctrl_q[sc0], tag_read[1]) : stream_q;
-            assign scan_macro1 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
-                scan_descriptor(ctrl_q[sc1], tag_read[2]);
-            assign scan_macro2 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
-                scan_descriptor(ctrl_q[sc2], tag_read[3]);
-        end
+        descriptor(ctrl_q[head_index[ROB_IDX_BITS-1:0]], head_tag, payload[0]) : stream_q;
+    logic [ROB_IDX_BITS-1:0] sc0, sc1, sc2;
+    assign sc0 = scan_slot[ROB_IDX_BITS-1:0];
+    assign sc1 = scan_slot1[ROB_IDX_BITS-1:0];
+    assign sc2 = scan_slot2[ROB_IDX_BITS-1:0];
+    assign scan_macro = (ctrl_q[sc0].valid && scan_owns[0]) ?
+        scan_descriptor(ctrl_q[sc0], scan_tag) : stream_q;
+    assign scan_macro1 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
+        ((ctrl_q[sc1].valid && scan_owns[1]) ? scan_descriptor(ctrl_q[sc1], scan_tag1) : '0);
+    assign scan_macro2 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
+        ((ctrl_q[sc2].valid && scan_owns[2]) ? scan_descriptor(ctrl_q[sc2], scan_tag2) : '0);
 
-        assign retirement_macro  = retirement_stream[0] ? stream_q : payload_only_descriptor(payload[1]);
-        assign retirement_macro1 = retirement_stream[1] ? stream_q : payload_only_descriptor(payload[2]);
-        assign retirement_macro2 = retirement_stream[2] ? stream_q : payload_only_descriptor(payload[3]);
-    end else begin : gen_legacy_retire
-        assign scan_macro  = '0;
-        assign scan_macro1 = '0;
-        assign scan_macro2 = '0;
-        assign retirement_macro = (ctrl_q[payload_index[1][ROB_IDX_BITS-1:0]].valid &&
-            tag_read[1] == retirement_tag) ?
-            descriptor(ctrl_q[payload_index[1][ROB_IDX_BITS-1:0]], tag_read[1], payload[1]) : stream_q;
-        // Pairing scans younger table rows only while the oldest owner is bounded.
-        assign retirement_macro1 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
-            descriptor(ctrl_q[payload_index[2][ROB_IDX_BITS-1:0]], tag_read[2], payload[2]);
-        assign retirement_macro2 = (stream_q.valid && !ctrl_q[head_index[ROB_IDX_BITS-1:0]].valid) ? '0 :
-            descriptor(ctrl_q[payload_index[3][ROB_IDX_BITS-1:0]], tag_read[3], payload[3]);
-    end
+    assign retirement_macro  = retirement_stream[0] ? stream_q : payload_only_descriptor(payload[1]);
+    assign retirement_macro1 = retirement_stream[1] ? stream_q : payload_only_descriptor(payload[2]);
+    assign retirement_macro2 = retirement_stream[2] ? stream_q : payload_only_descriptor(payload[3]);
 
     // Full descriptor views for independent ownership monitors only.
 `ifndef SYNTHESIS
@@ -296,187 +269,135 @@ module macro_table
     // synthesis translate_on
 `endif
 
-    // 21L write / 92L->93H sync SDP BRAM reads for retirement (when SYNC_BRAM=1) or
-    // distributed LUTRAM banks (when SYNC_BRAM=0 for standalone unit tests).
-    // Keep P1 JEU dispatch port (`disp_ram`) in distributed LUTRAM at Stage 32H to
-    // avoid cross-chip Stage-31L RS-scheduler -> macro_table `disp_writer_q` paths.
-    if (SYNC_BRAM) begin : sync_bram_writers
-        // 92L: register bank-writer selectors alongside sync retirement BRAM addresses.
-        // Use explicit scalar indices (avoids 4-state xsim bug on nested unpacked-array slices).
-        always_ff @(posedge clk) begin : reg_bram_writers
-            ret_writer_q[0] <= payload_writer[next_ret_idx0];
-            ret_writer_q[1] <= payload_writer[next_ret_idx1];
-            ret_writer_q[2] <= payload_writer[next_ret_idx2];
-        end
-        assign disp_writer_q = '0;
-    end else begin : async_unused_writers
-        for (genvar k = 0; k < 3; k++) begin : zero_ret_w
-            assign ret_writer_q[k] = '0;
-        end
-        assign disp_writer_q = '0;
+    // 21L write / 92L->93H sync SDP BRAM reads for retirement; P1 JEU dispatch port
+    // stays in distributed LUTRAM at Stage 32H.
+    // 92L: register bank-writer selectors alongside sync retirement BRAM addresses.
+    // Use explicit scalar indices (avoids 4-state xsim bug on nested unpacked-array slices).
+    always_ff @(posedge clk) begin : reg_bram_writers
+        ret_writer_q[0] <= payload_writer[next_ret_idx0];
+        ret_writer_q[1] <= payload_writer[next_ret_idx1];
+        ret_writer_q[2] <= payload_writer[next_ret_idx2];
     end
+    assign disp_writer_q = '0;
     for (genvar lane = 0; lane < LANES; lane++) begin : payload_banks
-        if (SYNC_BRAM) begin : sync_bram_banks
-            // 51b <= 72b (1 RAMB36 per port/lane -> 9 RAMB36 total for retirement_macro0..2).
-            typedef struct packed {
-                logic [31:0] pc;
-                logic [10:0] fop11;
-                logic [4:0]  length;
-                logic        md;
-                logic        branch;
-                logic        fault_prefix;
-            } ret_macro_bram_t;
-            // 68b <= 72b (1 RAMB36 per lane -> 3 RAMB36 total for P1 JEU dispatch).
-            typedef struct packed {
-                logic [31:0] branch_target;
-                logic [31:0] prediction;
-                logic [1:0]  branch_type;
-                logic        branch;
-                logic        conditional;
-            } disp_macro_bram_t;
-            ret_macro_bram_t  w_ret_m;
-            disp_macro_bram_t w_disp_m;
-            logic             w_en;
-            logic [ROB_IDX_BITS-1:0] w_slot;
-            assign w_en   = reset_n && reserve_valid[lane] && !reserve_payload[lane].streaming;
-            assign w_slot = reserve_index[lane][ROB_IDX_BITS-1:0];
-            assign w_ret_m = '{
-                pc:           reserve_payload[lane].pc,
-                fop11:        reserve_payload[lane].fop11,
-                length:       reserve_payload[lane].length,
-                md:           reserve_payload[lane].md,
-                branch:       reserve_payload[lane].branch,
-                fault_prefix: reserve_payload[lane].fault_prefix
-            };
-            assign w_disp_m = '{
-                branch_target: reserve_payload[lane].branch_target,
-                prediction:    reserve_prediction[lane],
-                branch_type:   reserve_payload[lane].branch_type,
-                branch:        reserve_payload[lane].branch,
-                conditional:   reserve_payload[lane].conditional
-            };
-            for (genvar rp = 0; rp < 3; rp++) begin : sync_ret_reads
-                if (rp < RETIRE_LANES) begin : active_ret_bram
-                    (* ram_style = "block" *) logic [$bits(ret_macro_bram_t)-1:0] ret_ram[NR];
-                    logic [$bits(ret_macro_bram_t)-1:0] rdata_q;
-                    logic [ROB_IDX_BITS-1:0] r_idx;
-                    ret_macro_bram_t rm;
-                    assign r_idx = (rp == 0) ? next_ret_idx0 : (rp == 1) ? next_ret_idx1 : next_ret_idx2;
+        // 51b <= 72b (1 RAMB36 per port/lane -> 9 RAMB36 total for retirement_macro0..2).
+        typedef struct packed {
+            logic [31:0] pc;
+            logic [10:0] fop11;
+            logic [4:0]  length;
+            logic        md;
+            logic        branch;
+            logic        fault_prefix;
+        } ret_macro_bram_t;
+        // 68b <= 72b (1 RAMB36 per lane -> 3 RAMB36 total for P1 JEU dispatch).
+        typedef struct packed {
+            logic [31:0] branch_target;
+            logic [31:0] prediction;
+            logic [1:0]  branch_type;
+            logic        branch;
+            logic        conditional;
+        } disp_macro_bram_t;
+        ret_macro_bram_t  w_ret_m;
+        disp_macro_bram_t w_disp_m;
+        logic             w_en;
+        logic [ROB_IDX_BITS-1:0] w_slot;
+        assign w_en   = reset_n && reserve_valid[lane] && !reserve_payload[lane].streaming;
+        assign w_slot = reserve_index[lane][ROB_IDX_BITS-1:0];
+        assign w_ret_m = '{
+            pc:           reserve_payload[lane].pc,
+            fop11:        reserve_payload[lane].fop11,
+            length:       reserve_payload[lane].length,
+            md:           reserve_payload[lane].md,
+            branch:       reserve_payload[lane].branch,
+            fault_prefix: reserve_payload[lane].fault_prefix
+        };
+        assign w_disp_m = '{
+            branch_target: reserve_payload[lane].branch_target,
+            prediction:    reserve_prediction[lane],
+            branch_type:   reserve_payload[lane].branch_type,
+            branch:        reserve_payload[lane].branch,
+            conditional:   reserve_payload[lane].conditional
+        };
+        for (genvar rp = 0; rp < 3; rp++) begin : sync_ret_reads
+            if (rp < RETIRE_LANES) begin : active_ret_bram
+                (* ram_style = "block" *) logic [$bits(ret_macro_bram_t)-1:0] ret_ram[NR];
+                logic [$bits(ret_macro_bram_t)-1:0] rdata_q;
+                logic [ROB_IDX_BITS-1:0] r_idx;
+                ret_macro_bram_t rm;
+                assign r_idx = (rp == 0) ? next_ret_idx0 : (rp == 1) ? next_ret_idx1 : next_ret_idx2;
 `ifndef SYNTHESIS
-                    initial for (int i = 0; i < NR; i++) ret_ram[i] = '0;
+                initial for (int i = 0; i < NR; i++) ret_ram[i] = '0;
 `endif
-                    // 21L write / 92L->93H sync SDP BRAM read for retirement macro context.
-                    always_ff @(posedge clk) begin : ret_macro_rw
-                        if (w_en) ret_ram[w_slot] <= w_ret_m;
-                        rdata_q <= ret_ram[r_idx];
-                    end
-                    assign rm = ret_macro_bram_t'(rdata_q);
-                    assign payload_bank[1 + rp][lane] = '{
-                        pc:            rm.pc,
-                        branch_target: {21'd0, rm.fop11},
-                        md:            rm.md,
-                        branch:        rm.branch,
-                        conditional:   1'b0,
-                        fault_prefix:  rm.fault_prefix,
-                        branch_type:   2'b00,
-                        length:        rm.length
-                    };
-                end else begin : unused_ret_bram
-                    assign payload_bank[1 + rp][lane] = '0;
+                // 21L write / 92L->93H sync SDP BRAM read for retirement macro context.
+                always_ff @(posedge clk) begin : ret_macro_rw
+                    if (w_en) ret_ram[w_slot] <= w_ret_m;
+                    rdata_q <= ret_ram[r_idx];
                 end
+                assign rm = ret_macro_bram_t'(rdata_q);
+                assign payload_bank[1 + rp][lane] = '{
+                    pc:            rm.pc,
+                    branch_target: {21'd0, rm.fop11},
+                    md:            rm.md,
+                    branch:        rm.branch,
+                    conditional:   1'b0,
+                    fault_prefix:  rm.fault_prefix,
+                    branch_type:   2'b00,
+                    length:        rm.length
+                };
+            end else begin : unused_ret_bram
+                assign payload_bank[1 + rp][lane] = '0;
             end
-            (* ram_style = "distributed" *) logic [$bits(disp_macro_bram_t)-1:0] disp_ram[NR];
-            disp_macro_bram_t dm;
-            // 21L write / 32H async LUTRAM read for P1 JEU dispatch branch context (1 read port).
-            always_ff @(posedge clk) begin : disp_macro_w
-                if (w_en) disp_ram[w_slot] <= w_disp_m;
-            end
-            assign dm = disp_macro_bram_t'(disp_ram[dispatch_index[ROB_IDX_BITS-1:0]]);
-            assign payload_bank[4][lane] = '{
-                pc:            32'd0,
-                branch_target: dm.branch_target,
-                md:            1'b0,
-                branch:        dm.branch,
-                conditional:   dm.conditional,
-                fault_prefix:  1'b0,
-                branch_type:   dm.branch_type,
-                length:        5'd0
-            };
-            assign pred_bank[lane] = dm.prediction;
-`ifdef SYNTHESIS
-            assign payload_bank[0][lane] = '0;
-            for (genvar tp = 0; tp < TAG_READS; tp++) begin : no_tag_ram_synth
-                assign tag_bank[tp][lane] = 16'd0;
-            end
-`else
-            // synthesis translate_off
-            payload_t sim_words[NR];
-            uop_tag_t sim_tags[NR];
-            always_ff @(posedge clk) begin
-                if (w_en) begin
-                    sim_words[w_slot] <= payload_t'{reserve_payload[lane].pc,
-                        reserve_payload[lane].branch ? reserve_payload[lane].branch_target : {21'd0, reserve_payload[lane].fop11},
-                        reserve_payload[lane].md,
-                        reserve_payload[lane].branch,
-                        reserve_payload[lane].conditional, reserve_payload[lane].fault_prefix,
-                        reserve_payload[lane].branch_type, reserve_payload[lane].length};
-                    sim_tags[w_slot] <= reserve_payload[lane].tag;
-                end
-            end
-            assign payload_bank[0][lane] = sim_words[payload_index[0][ROB_IDX_BITS-1:0]];
-            for (genvar ob = 5; ob < PAYLOAD_READS; ob++) begin : sim_obs_reads
-                assign payload_bank[ob][lane] = sim_words[payload_index[ob][ROB_IDX_BITS-1:0]];
-            end
-            for (genvar tp = 0; tp < TAG_READS; tp++) begin : sim_tag_reads
-                assign tag_bank[tp][lane] = sim_tags[tag_index[tp][ROB_IDX_BITS-1:0]];
-            end
-            for (genvar row = 0; row < NR; row++) begin : monitor
-                assign monitor_payload[lane][row] = sim_words[row];
-            end
-            // synthesis translate_on
-`endif
-        end else begin : async_lutram_banks
-            (* ram_style = "distributed" *) logic [$bits(payload_t)-1:0] words[NR];
-            (* ram_style = "distributed" *) logic [31:0] pred_words[NR];
-            (* ram_style = "distributed" *) logic [15:0] tag_words[NR];
-            always_ff @(posedge clk) begin
-                if (reset_n && reserve_valid[lane] && !reserve_payload[lane].streaming) begin
-                    words[reserve_index[lane][ROB_IDX_BITS-1:0]] <= payload_t'{reserve_payload[lane].pc,
-                        reserve_payload[lane].branch ? reserve_payload[lane].branch_target : {21'd0, reserve_payload[lane].fop11},
-                        reserve_payload[lane].md,
-                        reserve_payload[lane].branch,
-                        reserve_payload[lane].conditional, reserve_payload[lane].fault_prefix,
-                        reserve_payload[lane].branch_type, reserve_payload[lane].length};
-                    pred_words[reserve_index[lane][ROB_IDX_BITS-1:0]] <= reserve_prediction[lane];
-                    tag_words[reserve_index[lane][ROB_IDX_BITS-1:0]] <= reserve_payload[lane].tag;
-                end
-            end
-            for (genvar port_index = 0; port_index < PAYLOAD_READS; port_index++) begin : reads
-                if (port_index == 0) begin : head_read
-`ifdef SYNTHESIS
-                    // Hardware `oldest` consumes only `ctrl_q` + `tag_read[0]` + `stream_q`;
-                    // drop the unused 75-bit × LANES LUTRAM read port in synthesis.
-                    assign payload_bank[0][lane] = '0;
-`else
-                    assign payload_bank[0][lane] = payload_t'(words[payload_index[0][ROB_IDX_BITS-1:0]]);
-`endif
-                end else begin : active_read
-                    assign payload_bank[port_index][lane] = payload_t'(words[payload_index[port_index][ROB_IDX_BITS-1:0]]);
-                end
-            end
-            assign pred_bank[lane] = pred_words[dispatch_index[ROB_IDX_BITS-1:0]];
-            for (genvar tp = 0; tp < TAG_READS; tp++) begin : tag_port_reads
-                assign tag_bank[tp][lane] = tag_words[tag_index[tp][ROB_IDX_BITS-1:0]];
-            end
-            // Constant-index views below must not add NR hardware RAM read ports.
-`ifndef SYNTHESIS
-            // synthesis translate_off
-            for (genvar row = 0; row < NR; row++) begin : monitor
-                assign monitor_payload[lane][row] = payload_t'(words[row]);
-            end
-            // synthesis translate_on
-`endif
         end
+        (* ram_style = "distributed" *) logic [$bits(disp_macro_bram_t)-1:0] disp_ram[NR];
+        disp_macro_bram_t dm;
+        // 21L write / 32H async LUTRAM read for P1 JEU dispatch branch context (1 read port).
+        always_ff @(posedge clk) begin : disp_macro_w
+            if (w_en) disp_ram[w_slot] <= w_disp_m;
+        end
+        assign dm = disp_macro_bram_t'(disp_ram[dispatch_index[ROB_IDX_BITS-1:0]]);
+        assign payload_bank[4][lane] = '{
+            pc:            32'd0,
+            branch_target: dm.branch_target,
+            md:            1'b0,
+            branch:        dm.branch,
+            conditional:   dm.conditional,
+            fault_prefix:  1'b0,
+            branch_type:   dm.branch_type,
+            length:        5'd0
+        };
+        assign pred_bank[lane] = dm.prediction;
+`ifdef SYNTHESIS
+        assign payload_bank[0][lane] = '0;
+        for (genvar tp = 0; tp < TAG_READS; tp++) begin : no_tag_ram_synth
+            assign tag_bank[tp][lane] = 16'd0;
+        end
+`else
+        // synthesis translate_off
+        payload_t sim_words[NR];
+        uop_tag_t sim_tags[NR];
+        always_ff @(posedge clk) begin
+            if (w_en) begin
+                sim_words[w_slot] <= payload_t'{reserve_payload[lane].pc,
+                    reserve_payload[lane].branch ? reserve_payload[lane].branch_target : {21'd0, reserve_payload[lane].fop11},
+                    reserve_payload[lane].md,
+                    reserve_payload[lane].branch,
+                    reserve_payload[lane].conditional, reserve_payload[lane].fault_prefix,
+                    reserve_payload[lane].branch_type, reserve_payload[lane].length};
+                sim_tags[w_slot] <= reserve_payload[lane].tag;
+            end
+        end
+        assign payload_bank[0][lane] = sim_words[payload_index[0][ROB_IDX_BITS-1:0]];
+        for (genvar ob = 5; ob < PAYLOAD_READS; ob++) begin : sim_obs_reads
+            assign payload_bank[ob][lane] = sim_words[payload_index[ob][ROB_IDX_BITS-1:0]];
+        end
+        for (genvar tp = 0; tp < TAG_READS; tp++) begin : sim_tag_reads
+            assign tag_bank[tp][lane] = sim_tags[tag_index[tp][ROB_IDX_BITS-1:0]];
+        end
+        for (genvar row = 0; row < NR; row++) begin : monitor
+            assign monitor_payload[lane][row] = sim_words[row];
+        end
+        // synthesis translate_on
+`endif
     end
 
     // 21L reserve/close, 93 release, recovery clear: persistent stream context.

@@ -1,6 +1,7 @@
 // Construct one physical DWORD/QWORD fragment from registered LB byte coverage (1..8 bytes).
 module load_fragment
     import z86_pkg::*;
+    import z86_memory_pkg::*;
 #(
     parameter int DATA_BYTES = 4,
     parameter logic [31:0] CACHEABLE_LIMIT = 32'h0800_0000
@@ -34,12 +35,7 @@ module load_fragment
     // from the 32-bit `first_address -> l2_cacheable` cone.
     always_comb begin : select_fragment
         eff_next_qword = has_next_qword ? next_qword : (address[31:3] + 29'd1);
-        case (size)
-            2'd0: required_mask = 8'h01;
-            2'd1: required_mask = 8'h03;
-            2'd2: required_mask = 8'h0f;
-            default: required_mask = 8'hff;
-        endcase
+        required_mask = size_to_byte_mask(size);
         missing = required_mask & ~have;
         needed = |missing;
         first_byte = 3'd0;

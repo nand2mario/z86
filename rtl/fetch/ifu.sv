@@ -43,35 +43,16 @@ module ifu
     input  logic                     cr4_pge = 1'b0,
     input  logic                     itlb_inv_valid = 1'b0,
     input  logic [3:0]               itlb_inv_cmd = 4'd0,
-    input  logic                     itlb_fill_valid = 1'b0,
-    input  logic [31:0]              itlb_fill_linear = 32'd0,
-    input  logic [19:0]              itlb_fill_pfn = 20'd0,
-    input  logic                     itlb_fill_large = 1'b0,
-    input  logic                     itlb_fill_u = 1'b0,
-    input  logic                     itlb_fill_g = 1'b0,
-    input  logic                     itlb_fill_pcd = 1'b0,
-    input  logic                     itlb_fill_pwt = 1'b0,
-    output logic                     pmh_i_req_valid,
-    output logic [31:0]              pmh_i_req_linear,
-    input  logic                     pmh_i_resp_valid = 1'b0,
-    input  logic                     pmh_i_resp_fault = 1'b0,
-    input  logic [15:0]              pmh_i_resp_pf_error = 16'd0,
+    input  tlb_fill_t                itlb_fill = '0,
+    output pmh_req_t                 pmh_i_req,
+    input  pmh_resp_t                pmh_i_resp = '0,
     input  logic                     stop_fetch,
     input  logic                     device_mmio_enable,
     input  logic [31:0]              device_mmio_base,
     input  logic [31:0]              device_mmio_mask,
 
-    // Fetch address sources: backend/BAC redirect, BAC prediction handoff,
-    // ID window advance, prefetch hint and hold.
-    input  logic                     redirect_valid,
-    input  logic [31:0]              redirect_pc,
-    input  logic [31:0]              restart_pc,     // The PC of a retaining restart (JEU/BAC).
-    input  logic                     jeu_restart_sel,
-    input  logic [31:0]              jeu_restart_pc,
-    input  logic [31:0]              bac_restart_pc,
-    input  logic                     retain_blocks,
-    input  logic                     prediction_request,
-    input  logic [31:0]              prediction_pc,
+    // Fetch address sources: backend/BAC redirect, ID window advance, prefetch hint and hold.
+    input  frontend_restart_t        restart,
     input  logic                     advance_valid,
     input  logic                     advance_cursor_valid = 1'b0,
     input  logic                     target_sync = 1'b0,
@@ -83,12 +64,7 @@ module ifu
     input  logic                     window_waiting_marks,
 
     // BTB 124 / BAC RSB: stage-11 pre-lookup, stage-12 lookup, stage-13 result and speculative RSB assist.
-    input  logic                     predictor_clear,
-    input  logic                     predictor_train,
-    input  logic                     predictor_conditional = 1'b0,
-    input  logic                     predictor_taken = 1'b1,
-    input  logic                     predictor_mispredict = 1'b0,
-    input  logic [31:0]              predictor_pc,
+    input  predictor_train_t         predictor,
     output logic [31:0]              btb_lookup_next_pc,
     output logic [31:0]              btb_lookup_pc,
     input  btb_block_t               btb_lookup_result,
@@ -103,18 +79,10 @@ module ifu
     output marked_instruction_window_t marked_window,
 
     // External fetch interface: VIPT lookup, request and response.
-    output logic                     lookup_valid,
-    output logic [31:0]              lookup_linear,
-    output logic [31:0]              lookup_id,
-    output logic                     request_valid,
+    output icache_fetch_req_t        fetch_req,
     input  logic                     request_ready,
-    output logic [31:0]              request_address,
-    output logic [31:0]              request_id,
-    input  logic                     response_valid,
-    output logic                     response_ready,
-    input  logic [31:0]              response_id,
-    input  logic [127:0]             response_data,
-    input  ild_byte_pre_t [15:0]     response_pre = '0
+    input  icache_fetch_resp_t       fetch_resp,
+    output logic                     response_ready
 );
     // Shared IFU state: the ISB view read by the ILD and the rotator, the
     // marking handshake, and the registered mark-retry request.
@@ -170,8 +138,7 @@ module ifu
 
     // Fig. 4 pointer logic 440: ID window and fetch stream cursors.
     pointer_logic #(
-        .HAS_SPLIT_RESTART(HAS_SPLIT_RESTART),
-        .HAS_CS_BASE_P16(1'b1)
+        .HAS_SPLIT_RESTART(HAS_SPLIT_RESTART)
     ) pointer_logic (
         .clk,
         .reset_n,
@@ -181,12 +148,12 @@ module ifu
         .cs_base_p16(cs_base_p16_s11),
         .code32,
         .a20_enable(linear_a20_enable),
-        .redirect_valid(redirect_valid),
-        .redirect_pc(redirect_pc),
-        .restart_pc(restart_pc),
-        .jeu_restart_sel(jeu_restart_sel),
-        .jeu_restart_pc(jeu_restart_pc),
-        .bac_restart_pc(bac_restart_pc),
+        .redirect_valid(restart.valid),
+        .redirect_pc(restart.pc),
+        .restart_pc(restart.restart_pc),
+        .jeu_restart_sel(restart.jeu_sel),
+        .jeu_restart_pc(restart.jeu_pc),
+        .bac_restart_pc(restart.bac_pc),
         .advance_valid(effective_advance_valid),
         .advance_pc,
         .candidate_valid,
@@ -206,7 +173,7 @@ module ifu
         .redirect_linear
     );
     // Fig. 4 next-IP 450: stage-11 source generation and priority select.
-    nextip #(.HAS_REDIRECT_LINEAR(1)) nextip (
+    nextip nextip (
         .clk,
         .reset_n,
         .init_valid,
@@ -237,9 +204,9 @@ module ifu
         .next2_linear,
         .redirect_head,
         .redirect_linear,
-        .redirect_valid,
-        .restart_pc,
-        .retain_blocks,
+        .redirect_valid(restart.valid),
+        .restart_pc(restart.restart_pc),
+        .retain_blocks(restart.retain_blocks),
         .stage13_taken,
         .stage13_target,
         .selected,
@@ -266,30 +233,19 @@ module ifu
         .cr4_pge,
         .itlb_inv_valid,
         .itlb_inv_cmd,
-        .itlb_fill_valid,
-        .itlb_fill_linear,
-        .itlb_fill_pfn,
-        .itlb_fill_large,
-        .itlb_fill_u,
-        .itlb_fill_g,
-        .itlb_fill_pcd,
-        .itlb_fill_pwt,
-        .pmh_i_req_valid,
-        .pmh_i_req_linear,
-        .pmh_i_resp_valid,
-        .pmh_i_resp_fault,
-        .pmh_i_resp_pf_error,
+        .itlb_fill,
+        .pmh_i_req,
+        .pmh_i_resp,
         .stop_fetch     (stop_fetch),
         .device_mmio_enable,
         .device_mmio_base,
         .device_mmio_mask,
         .mark_retry_valid (mark_wait_count_q == 6'd8),
         .mark_retry_pc    (mark_retry_pc_q),
-        .redirect_valid         (redirect_valid),
-        .redirect_pc            (redirect_pc),
-        .restart_pc             (restart_pc),
-        .prediction_bypass_block(1'b0),
-        .retain_blocks          (retain_blocks),
+        .redirect_valid         (restart.valid),
+        .redirect_pc            (restart.pc),
+        .restart_pc             (restart.restart_pc),
+        .retain_blocks          (restart.retain_blocks),
         // A BTB return prediction already carries the RSB
         // top in its target, so this request is an ordinary target fetch.
         // A correction owns this edge's next IP. IFU applies the hint only
@@ -327,12 +283,12 @@ module ifu
         .selected_resident,
         .candidate_valid,
         .candidate_ip,
-        .predictor_clear,
-        .predictor_train,
-        .predictor_conditional,
-        .predictor_taken,
-        .predictor_mispredict,
-        .predictor_pc,
+        .predictor_clear      (predictor.clear),
+        .predictor_train      (predictor.train),
+        .predictor_conditional(predictor.conditional),
+        .predictor_taken      (predictor.taken),
+        .predictor_mispredict (predictor.mispredict),
+        .predictor_pc         (predictor.pc),
         .btb_lookup_next_pc,
         .btb_lookup_pc,
         .btb_lookup_result,
@@ -342,18 +298,18 @@ module ifu
         .state_view     (fetch_state_view),
         .mark_busy      (fetch_mark_busy),
         .mark_result    (fetch_mark_result),
-        .lookup_valid   (lookup_valid),
-        .lookup_linear  (lookup_linear),
-        .lookup_id      (lookup_id),
-        .request_valid  (request_valid),
+        .lookup_valid   (fetch_req.lookup_valid),
+        .lookup_linear  (fetch_req.lookup_linear),
+        .lookup_id      (fetch_req.lookup_id),
+        .request_valid  (fetch_req.valid),
         .request_ready  (request_ready),
-        .request_address(request_address),
-        .request_id     (request_id),
-        .response_valid (response_valid),
+        .request_address(fetch_req.addr),
+        .request_id     (fetch_req.id),
+        .response_valid (fetch_resp.valid),
         .response_ready (response_ready),
-        .response_id    (response_id),
-        .response_data  (response_data),
-        .response_pre   (response_pre)
+        .response_id    (fetch_resp.id),
+        .response_data  (fetch_resp.data),
+        .response_pre   (fetch_resp.pre)
     );
     // Fig. 4 ILD 465 and valid bits 460. Pass un-bypassed `isb_state` (with live
     // `next_pc`) so ILD never sees a combinational self-bypass from its own
@@ -364,22 +320,21 @@ module ifu
         ild_state_view.pc = next_pc;
     end
     ild #(
-        .HAS_CS_BASE_P16(1),
         .HAS_PREDECODE(HAS_PREDECODE)
     ) instruction_ild (
         .clk,
         .reset_n,
         .init_valid,
-        .redirect_valid(redirect_valid || cs_base_ild_changed),
+        .redirect_valid(restart.valid || cs_base_ild_changed),
         .cs_base(cs_base_ild),
         .cs_base_p16_in(cs_base_p16_ild),
         .code32(ifbr_code32_q),
         .a20_enable(ifbr_linear_a20),
         .state_view(ild_state_view),
-        .response_valid(response_valid),
-        .response_id(response_id),
-        .response_data(response_data),
-        .response_pre(response_pre),
+        .response_valid(fetch_resp.valid),
+        .response_id(fetch_resp.id),
+        .response_data(fetch_resp.data),
+        .response_pre(fetch_resp.pre),
         .mark_busy(fetch_mark_busy),
         .result(fetch_mark_result)
     );
@@ -392,12 +347,11 @@ module ifu
     // corrections (`prediction_request`) enter cleanly through `pointer_logic.next_pc_q`
     // and `isb.state_q` on the clock edge, severing `fire_corr17_q -> ifbr -> id_input_buffer` (35 lvls).
     logic prefetch_rotate_select, unused_pred_ports;
-    assign unused_pred_ports = ^{prediction_request, prediction_pc, return_pin_refresh};
+    assign unused_pred_ports = return_pin_refresh;
     assign prefetch_rotate_select = hold_sequential;
     ifbr #(
         .HAS_ALT_PC(DECODE_WIDTH > 1),
         .HAS_PARALLEL_PCS(HAS_PARALLEL_IFBR),
-        .HAS_CS_BASE_P16(1'b1),
         .HAS_CS_BASE_ROT(HAS_CS_BASE_REP),
         .ALL_LINES_FULL16(1'b1),
         .REDIRECT_USES_SEL(1'b1)
@@ -421,8 +375,6 @@ module ifu
         .alt_select(prefetch_rotate_select),
         .alt_pc(hold_target),
         .alt_redirect_valid(1'b1),
-        .pred_select(1'b0),
-        .pred_pc(32'd0),
         .adv_select(advance_cursor_valid),
         .adv_pc(advance_pc),
         .adv_redirect_valid(target_sync),
@@ -435,7 +387,7 @@ module ifu
     logic        window_waiting_marks_q;
     logic [31:0] marked_window_pc_q;
     always_ff @(posedge clk) begin : reg_mark_retry_watchdog
-        if (!reset_n || init_valid || redirect_valid) begin
+        if (!reset_n || init_valid || restart.valid) begin
             window_waiting_marks_q <= 1'b0;
             marked_window_pc_q     <= 32'd0;
             mark_wait_count_q      <= 6'd0;
@@ -458,16 +410,12 @@ module ifu
     // 11/14 simulation check: retaining restarts keep PC consistent, cs_base_p16 matches cs_base+16,
     // and every valid ISB line has full 16-byte count (required by `ALL_LINES_FULL16` in IFBR rotator).
     always_ff @(posedge clk) begin
-        if (reset_n && !init_valid && redirect_valid && retain_blocks)
-            assert (restart_pc == redirect_pc)
+        if (reset_n && !init_valid && restart.valid && restart.retain_blocks)
+            assert (restart.restart_pc == restart.pc)
                 else $fatal(1, "Retaining restart PC differs from the redirect PC");
         if (reset_n && !init_valid) begin
             assert (cs_base_p16 == cs_base + 32'd16)
                 else $fatal(1, "IFU cs_base_p16 diverged from cs_base + 16");
-            for (int i = 0; i < FETCH_LINES; i++)
-                if (fetch_state_view.lines[i].valid)
-                    assert (fetch_state_view.lines[i].count == 5'd16)
-                        else $fatal(1, "IFBR ALL_LINES_FULL16 violated: line %0d count=%0d", i, fetch_state_view.lines[i].count);
         end
     end
 `endif

@@ -22,7 +22,6 @@ module segment_state
     input  logic             checkpoint_publish,
     input  logic             command_valid,
     input  segment_command_t command,
-    input  logic             use_committed_cs = 1'b0,
     input  logic [3:0]       source,
     input  logic [3:0]       destination,
     input  logic [3:0]       p2_index = 4'd0,
@@ -235,7 +234,6 @@ module segment_state
                 end
                 SEG_COPY: dest_next = source_value;
                 SEG_LEGACY_REAL: begin
-                    if (use_committed_cs) dest_next = committed_cs_q;
                     dest_next.selector = field_value[15:0];
                     dest_next.base     = {12'd0, field_value[15:0], 4'd0};
                     if (vm86_mode) begin
@@ -520,9 +518,8 @@ module segment_state
             assert (($isunknown(p2_index)    || p2_seg     == active_lseg[p2_index]) &&
                     ($isunknown(p3_index)    || p3_seg     == active_lseg[p3_index]) &&
                     ($isunknown(source)      || source_seg == active_lseg[source]) &&
-                    ($isunknown(destination) || (SINGLE_RW_PORT && (!cmd_we || (command inside {SEG_BUILD_DESC, SEG_COPY}) || use_committed_cs)) ||
-                     dest_base == active_lseg[destination]) &&
-                    (!cmd_we || !use_committed_cs || (destination == LSEG_CS && !active)))
+                    ($isunknown(destination) || (SINGLE_RW_PORT && (!cmd_we || (command inside {SEG_BUILD_DESC, SEG_COPY}))) ||
+                     dest_base == active_lseg[destination]))
                 else $fatal(1, "LUTRAM segment_state port diverged from reference LSeg");
             assert (committed_cs == committed[SEG_CS] && active_cs == active_lseg[LSEG_CS] &&
                     committed_ss_b == committed[2].access[14] && active_ss_b == active_lseg[LSEG_SS].access[14] &&

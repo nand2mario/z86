@@ -9,7 +9,6 @@ module result_buffer
     parameter int READ_PORTS       = 24,
     parameter int SOURCE_LANES     = 1,
     parameter bit WB_LANE1_33BIT   = 1'b0,
-    parameter bit ANY_OLDER_FAULT  = 1'b0,
     parameter logic [READ_PORTS-1:0] PORT_ACTIVE_MASK = '1
 ) (
     input  logic clk,
@@ -50,8 +49,6 @@ module result_buffer
     // Execution/recovery membership queries and retirement metadata.
     input  uop_tag_t   query_tag[READ_PORTS],
     output rob_owner_t query[READ_PORTS],
-    input  uop_tag_t   query_macro_tag,
-    output logic       query_macro_match[READ_PORTS],
     input  uop_tag_t   dispatch_macro_tag[DISPATCH_PORTS] = '{default: '0},
     output uop_tag_t   dispatch_macro_out[DISPATCH_PORTS],
 
@@ -181,11 +178,8 @@ module result_buffer
     } retirement_target_t;
     row_status_t status_q[NR], status_d[NR];
     (* shreg_extract = "no" *) row_meta_t meta_q[NR];
-    // Full-tag macro FFs are only required when ANY_OLDER_FAULT == 0 (unit tests)
-    // or for simulation monitors; in synthesis with ANY_OLDER_FAULT == 1, oldest_macro_tag
-    // reads from retirement_banks.macro_words LUTRAM, saving 640 FFs and 80x16b compares.
-    uop_tag_t meta_macro_q[NR];
 `ifndef SYNTHESIS
+    uop_tag_t meta_macro_q[NR];
     uop_tag_t sim_tag_q[NR];
     logic [7:0] sim_fault_q[NR];
 `endif
@@ -231,7 +225,7 @@ module result_buffer
 `else
             tag: 16'd0,
             fault: 8'd0,
-            macrotag: ANY_OLDER_FAULT ? 16'd0 : meta_macro_q[row],
+            macrotag: 16'd0,
 `endif
             u: meta_q[row].u
         };
@@ -415,8 +409,6 @@ module result_buffer
                 retirement_writer[row] <= row_install_lane[row];
 `ifndef SYNTHESIS
                 meta_macro_q[row] <= install_macro[row_install_lane[row]];
-`else
-                if (!ANY_OLDER_FAULT) meta_macro_q[row] <= install_macro[row_install_lane[row]];
 `endif
             end
         end
@@ -646,7 +638,6 @@ module result_buffer
     (* max_fanout = 32 *) uop_tag_t oldest_tag_q;
     logic [5:0] used_d;
     logic [5:0] uninstalled, uninstalled_d;
-    logic [NR-1:0] macro_matches;
     function automatic int slot(input uop_tag_t tag);
         return int'(rob_slot(tag, tag_bias));
     endfunction
@@ -655,16 +646,9 @@ module result_buffer
         // Tags cannot wrap in an epoch; compare every generation bit.
         return has_installed_q && tag >= head_identity && tag < installed_end_identity;
     endfunction
-    // Scheduling needs membership in one active multiply/divide macro, not
-    // eight independently selected copies of its full identity. Compare once
-    // per resident row, then select one bit under the ordinary live-tag check.
-    for (genvar row = 0; row < NR; row++) begin : macro_comparisons
-        assign macro_matches[row] = ANY_OLDER_FAULT ? 1'b0 : (control_q[row].macrotag == query_macro_tag);
-    end
     for (genvar port_index = 0; port_index < READ_PORTS; port_index++) begin : reads
         if (!PORT_ACTIVE_MASK[port_index]) begin : inactive_read_port
-            assign query[port_index]             = '0;
-            assign query_macro_match[port_index] = 1'b0;
+            assign query[port_index] = '0;
         end else begin : active_read_port
         logic [ROB_IDX_BITS-1:0] row_index;
         logic live;
@@ -687,7 +671,6 @@ module result_buffer
                 mask: control_q[row_index].u.mask
             };
         end
-        assign query_macro_match[port_index] = live && macro_matches[row_index];
         end
     end
     // 22H: indexed speculative data/flag reads. Keep full identity and fault qualification
@@ -900,18 +883,15 @@ module result_buffer
     // Compare 6-bit ROB-ring circular interval masks and reduce per-row vectors with
     // balanced OR trees (2 LUT levels instead of a 10-level linear daisy chain).
     always_comb begin : observations
-        logic [NR-1:0] mem_fault_vec, sta_fault_vec, mem_older_vec, sta_older_vec, any_inc_vec, any_fault_vec;
-        logic mem_older_block, sta_older_block, any_incomplete, any_fault;
+        logic [NR-1:0] mem_older_vec, sta_older_vec, any_inc_vec;
+        logic mem_older_block, sta_older_block, any_incomplete;
         logic mem_older_all, mem_older_none, sta_older_all, sta_older_none;
         logic [5:0] mem_req_off, sta_req_off, mem_end, sta_end;
         logic mem_wrap, sta_wrap;
         uop_tag_t mem_diff, sta_diff;
-        mem_fault_vec = '0;
-        sta_fault_vec = '0;
         mem_older_vec = '0;
         sta_older_vec = '0;
         any_inc_vec   = '0;
-        any_fault_vec = '0;
         older_pending_load = 0;
         older_pending_divide = 0;
         mem_diff       = memory_req_tag - head_identity;
@@ -934,16 +914,8 @@ module result_buffer
                                         (ge_head_vec[row] && 6'(row) < sta_end);
             older_than_mem = mem_older_all || (!mem_older_none && mem_in_iv);
             older_than_sta = sta_older_all || (!sta_older_none && sta_in_iv);
-            // Execution already captured this identity and checks its live µop tag.
-            // When ANY_OLDER_FAULT is set (full CPU), any older faulting uop guarantees
-            // retirement traps and flushes younger macros, eliminating 40x2x16b macro compares.
-            mem_fault_vec[row] = status_q[row].valid && status_q[row].has_fault && older_than_mem &&
-                (ANY_OLDER_FAULT || (control_q[row].macrotag == memory_macro_tag));
-            sta_fault_vec[row] = status_q[row].valid && status_q[row].has_fault && older_than_sta &&
-                (ANY_OLDER_FAULT || (control_q[row].macrotag == sta_macro_tag));
             any_inc_vec[row]   = status_q[row].valid && !status_q[row].done &&
                 (control_q[row].u.kind != U_STD);
-            any_fault_vec[row] = status_q[row].valid && status_q[row].has_fault;
             row_blocks         = status_q[row].valid &&
                 (status_q[row].has_fault || (!status_q[row].done && control_q[row].u.kind != U_STD));
             mem_older_vec[row] = older_than_mem && row_blocks;
@@ -965,25 +937,25 @@ module result_buffer
             end
 `endif
         end
-        memory_macro_fault = ANY_OLDER_FAULT ? (oldest_fault_valid_q && (oldest_fault_tag_q < memory_req_tag)) : (|mem_fault_vec);
-        sta_macro_fault    = (ANY_OLDER_FAULT && SHARED_AGU) ? memory_macro_fault :
-                             ANY_OLDER_FAULT ? (oldest_fault_valid_q && (oldest_fault_tag_q < sta_req_tag))    : (|sta_fault_vec);
+        // Any older faulting uop guarantees retirement traps and flushes younger macros.
+        memory_macro_fault = oldest_fault_valid_q && (oldest_fault_tag_q < memory_req_tag);
+        sta_macro_fault    = SHARED_AGU ? memory_macro_fault :
+                             (oldest_fault_valid_q && (oldest_fault_tag_q < sta_req_tag));
         any_incomplete     = |any_inc_vec;
-        any_fault          = ANY_OLDER_FAULT ? oldest_fault_valid_q : (|any_fault_vec);
         mem_older_block    = |mem_older_vec;
         sta_older_block    = |sta_older_vec;
         memory_nonspec = has_installed_q && (memory_macro_tag == oldest_macro_tag) && !mem_older_block;
-        sta_nonspec    = (ANY_OLDER_FAULT && SHARED_AGU) ? memory_nonspec :
+        sta_nonspec    = SHARED_AGU ? memory_nonspec :
                          (has_installed_q && (sta_macro_tag == oldest_macro_tag) && !sta_older_block);
         // Once a resident uop faults under replay_serialize, younger dependent
         // uops in the same macro intentionally stay unready in RS (producer
         // fault != 0); release exec_idle so the remaining uops can close the
         // macro in macro_table and let stage 93 retire the fault.
-        exec_idle      = (uninstalled == 6'd0) && (!any_incomplete || any_fault);
-        any_fault_out  = any_fault;
+        exec_idle      = (uninstalled == 6'd0) && (!any_incomplete || oldest_fault_valid_q);
+        any_fault_out  = oldest_fault_valid_q;
     end
 `ifndef SYNTHESIS
-    always_ff @(posedge clk) if (reset_n && !clear && ANY_OLDER_FAULT) begin
+    always_ff @(posedge clk) if (reset_n && !clear) begin
         logic ref_any, ref_mem, ref_sta;
         ref_any = 1'b0;
         ref_mem = 1'b0;
@@ -1195,9 +1167,7 @@ module result_buffer
         uop_tag_t head_next_macro;
         head_next_valid = (used != (release_valid ? 6'(release_count) : 6'd0)) &&
             status_q[head_next_noclear_c[ROB_IDX_BITS-1:0]].valid;
-        head_next_macro = ANY_OLDER_FAULT ?
-            oldest_macro_bank[retirement_writer[head_next_noclear_c[ROB_IDX_BITS-1:0]]] :
-            control_q[head_next_noclear_c[ROB_IDX_BITS-1:0]].macrotag;
+        head_next_macro = oldest_macro_bank[retirement_writer[head_next_noclear_c[ROB_IDX_BITS-1:0]]];
         for (int lane = 0; lane < LANES; lane++) begin
             if (install_valid[lane] && inst_slot[lane] == head_next_noclear_c) begin
                 head_next_valid = 1'b1;

@@ -26,7 +26,7 @@ module execute_muldiv
     output logic               drained
 );
     logic is_mul, is_div, div_req_valid, div_req_ready, div_resp_valid;
-    logic div_resp_ready, div_fault, div_overflow;
+    logic div_resp_ready, div_fault;
     logic out_ready, mul_pipe_en, mul_req_valid;
     logic [1:0] request_size, div_size_q;
     logic [31:0] upper, div_lo, div_hi;
@@ -72,12 +72,11 @@ module execute_muldiv
          payload.u.size == 1 ? {16'd0, payload.a[31:16]} : payload.a[63:32]) :
         is_div && md_mode(payload.u.op) == DIV_BYTE ? {24'd0, payload.a[15:8]} : 32'd0;
 
-    muldiv #(.ENABLE_MUL(1'b0)) arithmetic (
+    muldiv arithmetic (
         .clk,
         .reset_n,
         .req_valid(div_req_valid),
         .req_ready(div_req_ready),
-        .divide(1'b1),
         .is_signed(payload.u.op[1]),
         .size(request_size),
         .a(payload.a[31:0]),
@@ -89,8 +88,7 @@ module execute_muldiv
         .lo(div_lo),
         .hi(div_hi),
         .resp_tag(div_resp_tag),
-        .fault(div_fault),
-        .overflow(div_overflow)
+        .fault(div_fault)
     );
 
     // 33: capture divider request metadata across iterative DIV7 execution.
@@ -200,7 +198,7 @@ module execute_muldiv
             end else begin
                 candidate.data = {32'd0, div_lo};
             end
-            candidate.flags = div_overflow ? 32'h801 : 32'd0;
+            candidate.flags = 32'd0;
             candidate.flag_mask = div_mask_q;
             candidate.fault = div_fault ? 8'd1 : 8'd0;
         end else begin

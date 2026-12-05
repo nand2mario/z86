@@ -21,7 +21,8 @@ module rob
     parameter int ROB_READ_PORTS = 27,
     parameter int RP_DISPATCH = 6,
     parameter int RP_REDIRECT = 5,
-    parameter logic [ROB_READ_PORTS-1:0] PORT_ACTIVE_MASK = '1
+    parameter logic [ROB_READ_PORTS-1:0] PORT_ACTIVE_MASK = '1,
+    parameter bit ENABLE_LEGACY_619 = 1'b0
 ) (
     // Clock, reset and fixture initialization.
     input  logic        clk,
@@ -60,8 +61,6 @@ module rob
     input  logic                dispatch_macro_use_slot,
     input  logic [5:0]          dispatch_macro_slot_p1,
     input  logic [5:0]          next_dispatch_macro_slot_p1 = 6'd0,
-    input  uop_tag_t            md_owner_macro,
-    output logic                rob_query_macro_match[ROB_READ_PORTS],
     output uop_tag_t            rob_oldest_macro_tag,
     output uop_tag_t            rob_oldest_tag,
     input  logic [WB_LANES-1:0] wb_broadcast,
@@ -145,11 +144,6 @@ module rob
     output logic        sb_commit_range_raw,
     output logic        sb_commit_checkpoint_raw,
     output logic        segment_discard,
-    output logic        segment_legacy_valid,
-    output uop_tag_t    segment_legacy_tag,
-    output uop_tag_t    segment_legacy_macro,
-    input  logic        far_branch_valid,
-    input  uop_tag_t    far_branch_tag,
     input  logic        cr0_write_valid,
     input  logic [31:0] cr0_write_data,
     output logic [31:0] cr0,
@@ -198,7 +192,6 @@ module rob
     output logic        retirement_data_pending,
     input  logic        diagnostic_events,
     input  logic        single_step,
-    input  logic [31:0] event_flags,
     output logic        fault_request,
     output logic        assist_request,
     output logic [4:0]  assist_length,
@@ -221,14 +214,23 @@ module rob
     input  logic [7:0]  event_ack_vector,
     output logic        triple_fault_reset,
     output logic        event_delivered,
-    // Self-modifying-code clear control (US5721855 Fig. 4 / US5434987).
-    input  logic        smc_flush = 1'b0,
-    input  logic        smc_hold = 1'b0,
-    input  logic        smc_busy = 1'b0,
+    // Self-modifying-code clear & Stage-93->11 redirect staging (US5721855 Fig. 4 / Fig. 16).
+    input  logic        smc_senior_wait = 1'b0,
+    input  logic        smc_senior_hit = 1'b0,
+    input  logic        smc_drain_ready = 1'b0,
     input  logic        smc_block_pair = 1'b0,
-    input  logic        smc_force_single = 1'b0,
-    input  logic        smc_done = 1'b0,
-    output logic        smc_at_boundary,
+    input  logic        stream_clear = 1'b0,
+    input  logic        recovery_release = 1'b0,
+    output logic        smc_flush,
+    output logic        smc_busy,
+    output logic [1:0]  smc_state_out,
+    output logic        smc_stop_fetch,
+    output logic        frontend_redirect_hold,
+    output logic        replay_serialize_q,
+    output logic        ifu_backend_redirect,
+    output logic [31:0] ifu_backend_redirect_pc,
+    output logic        backend_retain_fetch,
+    output logic        smc_flush_recent,
 
     // Architectural state and retirement trace; private microcode state stays in RRF.
     output logic [31:0] committed_ip,
@@ -467,192 +469,15 @@ module rob
     logic debug_shadow_requested, debug_shadow_result;
     logic inst_bp_fault, rep_in_progress, taking_debug, event_entry_btf, df_escalated;
     logic task_commit_edge, post_e7_edge, sig_e7_retired;
-    logic [31:0] post_e7_eip, fault_checkpoint_ip, dr_arr[4];
-    logic [31:0] sta_fault_cr2_q, active_fault_cr2;
-    logic [15:0] debug_trap_conditions, sta_fault_error_q, captured_fault_error_q, active_fault_error;
-    logic        sta_fault_valid_q, event_has_error, rb_memory_nonspec, rb_sta_nonspec;
-    uop_tag_t    sta_fault_tag_q;
-    logic [3:0]  fetch_inst_bp_hits, enabled_wp_mask;
-    logic [3:0]  wp_hits_q[NR];
-    logic [5:0]  retire_wp_slot0, retire_wp_slot1, retire_wp_slot2;
+    logic [31:0] post_e7_eip, fault_checkpoint_ip;
+    logic [15:0] debug_trap_conditions, captured_fault_error;
+    logic        event_has_error, rb_memory_nonspec, rb_sta_nonspec;
 
     assign native_event_seed_out = native_event_seed;
-    assign dr_arr[0] = dr0;
-    assign dr_arr[1] = dr1;
-    assign dr_arr[2] = dr2;
-    assign dr_arr[3] = dr3;
-    assign enabled_wp_mask = {|dr7[7:6], |dr7[5:4], |dr7[3:2], |dr7[1:0]};
-
-    logic [31:0] bp_offset_q[4];
-    logic [3:0]  bp_enabled_q;
-    logic [3:0]  fetch_inst_bp_hits_q;
-    // 93: precompute CS-relative breakpoint offsets (`DRx - cs_base`) and register
-    // `fetch_inst_bp_hits_q` from parallel comparisons against `committed_ip`,
-    // `retirement_redirect_pc`, and `fault_checkpoint_ip` so Stage-93 `inst_bp_fault ->
-    // retirement_redirect -> stream_clear` starts with 0 CARRY8 levels (Cone 10).
-    logic [31:0] next_bp_offset[4];
-    logic [3:0]  next_bp_enabled, bp_hit_cur, bp_hit_next, bp_hit_fchk, bp_hit_init;
-    always_comb begin : precompute_next_inst_bp
-        for (int idx = 0; idx < 4; idx++) begin
-            next_bp_offset[idx]  = dr_arr[idx] - cs_base;
-            next_bp_enabled[idx] = (dr7[2*idx +: 2] != 2'b00) && (dr7[16 + 4*idx +: 4] == 4'b0000);
-            bp_hit_cur[idx]      = next_bp_enabled[idx] && (committed_ip == next_bp_offset[idx]);
-            bp_hit_next[idx]     = next_bp_enabled[idx] && (retirement_redirect_pc == next_bp_offset[idx]);
-            bp_hit_fchk[idx]     = next_bp_enabled[idx] && (fault_checkpoint_ip == next_bp_offset[idx]);
-            bp_hit_init[idx]     = next_bp_enabled[idx] && (init_ip == next_bp_offset[idx]);
-        end
-    end
-    always_ff @(posedge clk) begin : latch_inst_bp_hits
-        if (!reset_n) begin
-            bp_offset_q          <= '{default: 32'd0};
-            bp_enabled_q         <= 4'd0;
-            fetch_inst_bp_hits_q <= 4'd0;
-        end else begin
-            for (int idx = 0; idx < 4; idx++) begin
-                bp_offset_q[idx]  <= next_bp_offset[idx];
-                bp_enabled_q[idx] <= next_bp_enabled[idx];
-            end
-            if (init_valid)
-                fetch_inst_bp_hits_q <= bp_hit_init;
-            else if (retirement_publish_edge)
-                fetch_inst_bp_hits_q <= bp_hit_next;
-            else if (fault_event && (control_protocol.task_committed || control_protocol.post_e7_committed ||
-                                     post_e7_edge || task_commit_edge))
-                fetch_inst_bp_hits_q <= bp_hit_fchk;
-            else
-                fetch_inst_bp_hits_q <= bp_hit_cur;
-        end
-    end
-    assign fetch_inst_bp_hits = fetch_inst_bp_hits_q;
-`ifndef SYNTHESIS
-    // Simulation check: registered `fetch_inst_bp_hits_q` agrees with combinational `cs_base + committed_ip == DRx`.
-    always_ff @(posedge clk) if (reset_n && !init_valid && inst_bp_fault) begin
-        for (int idx = 0; idx < 4; idx++) begin
-            logic ref_hit;
-            ref_hit = (dr7[2*idx +: 2] != 2'b00) && (dr7[16 + 4*idx +: 4] == 4'b0000) &&
-                ((cs_base + committed_ip) == dr_arr[idx]);
-            assert (fetch_inst_bp_hits[idx] == ref_hit)
-                else $fatal(1, "Registered CS-relative instruction breakpoint diverged from linear CS:EIP");
-        end
-    end
-`endif
-
-    // 41 -> 42: 1-cycle pipeline registers on AGU/MOB watchpoint & STA-fault sidebands
-    // (consumed only at Stage-93 retirement, >= 3 cycles after Stage 41; severs 64 failing
-    // `agu/address_generation -> rob/wp_hits_q` families, WNS -1.898 ns / 26 lvls).
-    logic                      mem_wp_we_q, sta_wp_we_q, sta_err_we_q;
-    (* extract_reset = "no" *) uop_tag_t    mem_wp_tag_q, sta_wp_tag_q, sta_err_tag_q;
-    (* extract_reset = "no" *) logic [3:0]  mem_wp_hits_q, sta_wp_hits_q;
-    (* extract_reset = "no" *) logic [15:0] sta_err_code_q;
-    (* extract_reset = "no" *) logic [31:0] sta_err_cr2_q;
-
-    // 21 install, 42 AGU watchpoint/STA-fault capture, 93 clear: per-ROB-slot watchpoint hits and oldest STA fault info.
-    always_ff @(posedge clk) begin
-        if (!reset_n || init_valid || rat_clear || rob_restart) begin
-            wp_hits_q <= '{default: '0};
-            sta_fault_valid_q <= 1'b0;
-            sta_fault_tag_q <= '0;
-            sta_fault_error_q <= 16'd0;
-            sta_fault_cr2_q <= 32'd0;
-            mem_wp_we_q  <= 1'b0;
-            sta_wp_we_q  <= 1'b0;
-            sta_err_we_q <= 1'b0;
-        end else begin
-            logic sta_fault_live, mem_wp_live, sta_wp_live, sta_err_live;
-            sta_fault_live = sta_fault_valid_q && (!recovery_active || sta_fault_tag_q <= recovery_cutoff);
-            mem_wp_live    = mem_wp_we_q  && (!recovery_active || mem_wp_tag_q  <= recovery_cutoff);
-            sta_wp_live    = sta_wp_we_q  && (!recovery_active || sta_wp_tag_q  <= recovery_cutoff);
-            sta_err_live   = sta_err_we_q && (!recovery_active || sta_err_tag_q <= recovery_cutoff);
-
-            mem_wp_we_q  <= memory_wp_we && (memory_wp_hits != 4'd0);
-            sta_wp_we_q  <= sta_wp_we    && (sta_wp_hits    != 4'd0);
-            sta_err_we_q <= sta_err_we;
-            if (memory_wp_we) begin
-                mem_wp_tag_q  <= memory_wp_tag;
-                mem_wp_hits_q <= memory_wp_hits;
-            end
-            if (sta_wp_we) begin
-                sta_wp_tag_q  <= sta_wp_tag;
-                sta_wp_hits_q <= sta_wp_hits;
-            end
-            if (sta_err_we) begin
-                sta_err_tag_q  <= sta_err_tag;
-                sta_err_code_q <= sta_err_code;
-                sta_err_cr2_q  <= sta_err_cr2;
-            end
-
-            for (int lane = 0; lane < RENAME_LANES; lane++) begin
-                if (rs_insert_valid[lane]) begin
-                    wp_hits_q[ROB_IDX_BITS'(rob_add_wrap(rob_tail, 6'(lane)))] <= 4'd0;
-                end
-            end
-            if (mem_wp_live) begin
-                wp_hits_q[ROB_IDX_BITS'(rob_slot(mem_wp_tag_q, rob_bias))] <=
-                    wp_hits_q[ROB_IDX_BITS'(rob_slot(mem_wp_tag_q, rob_bias))] | mem_wp_hits_q;
-            end
-            if (sta_wp_live) begin
-                wp_hits_q[ROB_IDX_BITS'(rob_slot(sta_wp_tag_q, rob_bias))] <=
-                    wp_hits_q[ROB_IDX_BITS'(rob_slot(sta_wp_tag_q, rob_bias))] | sta_wp_hits_q;
-            end
-            if (sta_err_live && (!sta_fault_live || sta_err_tag_q < sta_fault_tag_q)) begin
-                sta_fault_valid_q <= 1'b1;
-                sta_fault_tag_q <= sta_err_tag_q;
-                sta_fault_error_q <= sta_err_code_q;
-                sta_fault_cr2_q <= sta_err_cr2_q;
-            end else if (sta_fault_valid_q && !sta_fault_live) begin
-                sta_fault_valid_q <= 1'b0;
-            end
-        end
-    end
-    assign retire_wp_slot0 = commit_payload_slot0;
-    assign retire_wp_slot1 = commit_payload_slot1;
-    assign retire_wp_slot2 = commit_payload_slot2;
-
-    // 93: select 16-bit architectural error code and 32-bit CR2 for faulting ROB entry.
-    always_comb begin : select_fault_error
-        uop_tag_t fault_tag;
-        fault_tag = retirement_queued_tag + uop_tag_t'(retirement_queued_fault_offset);
-        active_fault_error = 16'd0;
-        active_fault_cr2   = 32'd0;
-        if (inst_bp_fault) begin
-            active_fault_error = 16'd0;
-        end else if (sta_fault_valid_q && sta_fault_tag_q == fault_tag &&
-                     rob_commit_entry0.u.kind == U_STA) begin
-            active_fault_error = sta_fault_error_q;
-            active_fault_cr2   = sta_fault_cr2_q;
-        end else if ((rob_commit_entry0.u.kind inside {U_SEG, U_LD, U_EA}) ||
-                     (rob_commit_entry0.u.kind == U_CHECK_ADDR && rob_commit_entry0.u.op != 5'd1) ||
-                     (rob_commit_entry0.u.kind == U_SYSTEM && rob_commit_entry0.u.op == SYSTEM_SIGEVENT) ||
-                     (rob_commit_entry0.u.kind == U_BAD && rob_commit_entry0.u.op[4])) begin
-            active_fault_error = rob_commit_entry0.data[15:0];
-            active_fault_cr2   = rob_commit_entry0.data[63:32];
-        end
-    end
-    // 93: latch fault error code on fault_event; #DF escalation forces error code 0.
-    always_ff @(posedge clk) begin
-        if (!reset_n || init_valid)
-            captured_fault_error_q <= 16'd0;
-        else if (fault_event)
-            captured_fault_error_q <= active_fault_error;
-    end
-`ifndef SYNTHESIS
-    // Simulation check: a faulting U_STA must always have its matching error/CR2 retained in sta_fault_*_q.
-    always_ff @(posedge clk) if (reset_n && !init_valid && fault_event && !inst_bp_fault &&
-                                 rob_commit_entry0.u.kind == U_STA) begin
-        uop_tag_t expected_sta_tag;
-        expected_sta_tag = retirement_queued_tag + uop_tag_t'(retirement_queued_fault_offset);
-        assert (sta_fault_valid_q && sta_fault_tag_q == expected_sta_tag)
-            else $fatal(1, "ROB U_STA fault missing matching sta_fault tag (valid=%0d latched=%0d expected=%0d fault=%0d)",
-                        sta_fault_valid_q, sta_fault_tag_q, expected_sta_tag, retirement_queued_fault);
-    end
-`endif
     assign event_has_error = event_fault_delivery &&
         (event_vector inside {8'd8, 8'd10, 8'd11, 8'd12, 8'd13, 8'd14, 8'd17});
-    assign hw_db_we = (inst_bp_fault && fault_request) || taking_debug;
-    assign hw_db_conditions = inst_bp_fault ? {12'd0, fetch_inst_bp_hits} : debug_trap_conditions;
-    assign hw_cr2_we = fault_event && !inst_bp_fault && (retirement_queued_fault == FAULT_PF);
-    assign hw_cr2_data = active_fault_cr2;
     logic        macro_mid_retire;
+    logic        smc_hold, smc_done, smc_at_boundary, smc_force_single;
     wire event_flush_eff = event_flush || smc_flush;
     wire event_hold_eff  = event_hold  || smc_hold;
     assign smc_at_boundary = !event_busy && !macro_mid_retire &&
@@ -700,7 +525,6 @@ module rob
         .READ_PORTS        (ROB_READ_PORTS),
         .SOURCE_LANES      (RENAME_LANES),
         .WB_LANE1_33BIT    (WB_LANES == 3),
-        .ANY_OLDER_FAULT   (1'b1),
         .PORT_ACTIVE_MASK  (PORT_ACTIVE_MASK)
     ) result_buffer (
         .clk,
@@ -733,8 +557,6 @@ module rob
         .rrf_count_packet,
         .query_tag            (rob_query_tag),
         .query                (rob_query),
-        .query_macro_tag      (md_owner_macro),
-        .query_macro_match    (rob_query_macro_match),
         .dispatch_macro_tag   (dispatch_macro_query_tag),
         .dispatch_macro_out   (dispatch_macro_out),
         .retirement_done      (retirement_window_done),
@@ -824,9 +646,7 @@ module rob
     assign retirement_candidate2_macro = merge_queued_macro(mt_cand2_pay, scan_cand2_ctrl, macro_stream_tag);
 
     macro_table #(
-        .LANES(RENAME_LANES),
-        .USE_SCAN_PORTS(1'b1),
-        .SYNC_BRAM(1'b1)
+        .LANES(RENAME_LANES)
     ) macro_table (
         .clk,
         .reset_n            (reset_n && !init_valid),
@@ -943,10 +763,7 @@ module rob
                 else $fatal(1, "Indexed fault2 code diverged from full fault");
     end
 `endif
-    retire_scan #(
-        .USE_COMPACT_FAULT(1'b1),
-        .STORE_FULL_MACRO(1'b0)
-    ) retirement_scan (
+    retire_scan retirement_scan (
         .clk,
         .reset_n             (reset_n && !init_valid),
         .clear               (rat_clear),
@@ -970,7 +787,6 @@ module rob
         .stream_fl3_vec      (retirement_stream_fl3_vec),
         .uop_done            (retirement_window_done),
         .uop_has_fault       (retirement_window_has_fault),
-        .uop_fault           (retirement_window_fault),
         .fault0_offset       (retirement_fault0_offset),
         .uop_fault0          (retirement_fault0),
         .uop_fault1          (retirement_fault1),
@@ -1213,7 +1029,6 @@ module rob
         .rrf_flags_write,
         .rrf_flags_mask,
         .rrf_flags_data,
-        .event_flags,
         .current_ecx          (rrf_current_ecx),
         .tmp2_zf              (rrf_tmp2_zf),
         .publish              (rrf_publish),
@@ -1260,7 +1075,7 @@ module rob
     // -------------------------------------------------------------------------
     // Fig. 16 IP calculation 1630
     // -------------------------------------------------------------------------
-    ip_calculation ip_calculation (
+    ip_calculation #(.ENABLE_LEGACY_619(ENABLE_LEGACY_619)) ip_calculation (
         .clk,
         .reset_n,
         .init_valid,
@@ -1306,7 +1121,7 @@ module rob
     // -------------------------------------------------------------------------
     // Fig. 16 event detection 1640 (decisions; recovery and events below)
     // -------------------------------------------------------------------------
-    event_detection event_detection (
+    event_detection #(.NR(NR), .RENAME_LANES(RENAME_LANES)) event_detection (
         .clk,
         .reset_n,
         .init_valid,
@@ -1365,11 +1180,39 @@ module rob
         .rep_in_progress,
         .sig_e7_retired,
         .post_commit_active   (control_protocol.task_committed || control_protocol.post_e7_committed),
-        .fetch_inst_bp_hits,
-        .enabled_wp_mask,
-        .retire_wp_hits0      (wp_hits_q[retire_wp_slot0[ROB_IDX_BITS-1:0]]),
-        .retire_wp_hits1      (wp_hits_q[retire_wp_slot1[ROB_IDX_BITS-1:0]]),
-        .retire_wp_hits2      (wp_hits_q[retire_wp_slot2[ROB_IDX_BITS-1:0]]),
+        .post_e7_edge,
+        .task_commit_edge,
+        .dr0,
+        .dr1,
+        .dr2,
+        .dr3,
+        .dr7,
+        .cs_base,
+        .init_ip,
+        .committed_ip,
+        .retirement_redirect_pc,
+        .fault_checkpoint_ip,
+        .rob_restart,
+        .rob_tail,
+        .rob_bias,
+        .rs_insert_valid,
+        .recovery_active,
+        .recovery_cutoff,
+        .memory_wp_we,
+        .memory_wp_tag,
+        .memory_wp_hits,
+        .sta_wp_we,
+        .sta_wp_tag,
+        .sta_wp_hits,
+        .sta_err_we,
+        .sta_err_tag,
+        .sta_err_code,
+        .sta_err_cr2,
+        .retire_wp_slot0      (commit_payload_slot0),
+        .retire_wp_slot1      (commit_payload_slot1),
+        .retire_wp_slot2      (commit_payload_slot2),
+        .queued_fault_offset  (retirement_queued_fault_offset),
+        .fault_commit_entry   (rob_commit_entry0),
         .retirement_enabled,
         .inst_bp_fault,
         .fault_event,
@@ -1391,6 +1234,11 @@ module rob
         .fault_vector,
         .debug_trap,
         .debug_trap_conditions,
+        .captured_fault_error,
+        .hw_db_we,
+        .hw_db_conditions,
+        .hw_cr2_we,
+        .hw_cr2_data,
         .tf_active            (retirement_tf_active),
         .fe_sync_pending      (retirement_fe_sync_pending)
     );
@@ -1430,8 +1278,6 @@ module rob
         .segment_prepared_tag,
         .segment_prepared_macro,
         .segment_code_changed,
-        .far_branch_valid,
-        .far_branch_tag,
         .cr0_write_valid,
         .cr0_write_data,
         .cr0,
@@ -1441,9 +1287,6 @@ module rob
         .debug_shadow_requested,
         .debug_shadow_result,
         .btb_clear      (predictor_clear),
-        .segment_legacy_valid,
-        .segment_legacy_tag,
-        .segment_legacy_macro,
         .checkpoint_publish,
         .checkpoint_publish_raw,
         .checkpoint_publish_tag,
@@ -1464,11 +1307,9 @@ module rob
     logic [31:0] fp_retire_flags[RETIRE_LANES];
     logic [RETIRE_LANES-1:0] fp_retire_is_fp_uop;
     logic [RETIRE_LANES-1:0] fp_retire_suppressed;
-    logic [31:0] fp_retire_dp_offset[RETIRE_LANES];
-    logic [31:0] fp_retire_dp_linear[RETIRE_LANES];
-    logic [15:0] fp_retire_dp_sel[RETIRE_LANES];
     logic [31:0] fp_retire_macro_pc[RETIRE_LANES];
     logic [10:0] fp_retire_macro_fop11[RETIRE_LANES];
+    logic [5:0]  fp_retire_slot[RETIRE_LANES];
     logic [3:0]  fp_fcc_live;
     logic [RETIRE_LANES-1:0] rrf_write_eff;
     logic        fp_set_dp_valid;
@@ -1492,48 +1333,8 @@ module rob
     assign fp_macro_fop11_arr[2]      = retirement_same_macro2 ? retirement_context.fop11 :
         (retirement_triple ? retirement_queued1_macro.fop11 : retirement_queued_macro.fop11);
 
-    // 33->93: distributed LUTRAM sideband for out-of-order x87 FDP/FDS capture.
-    // Under SHARED_AGU=1, `fp_dp_ld_we` and `fp_dp_sta_we` share the single AGU output port.
-    (* ram_style = "distributed" *) logic [79:0] fp_dp_ld_bank [0:NR-1];
-    (* ram_style = "distributed" *) logic [79:0] fp_dp_sta_bank [0:NR-1];
-    logic [NR-1:0] fp_dp_from_sta_q;
-    logic [ROB_IDX_BITS-1:0] fp_dp_ld_slot, fp_dp_sta_slot;
-    assign fp_dp_ld_slot  = ROB_IDX_BITS'(rob_slot(fp_dp_ld_tag, rob_bias));
-    assign fp_dp_sta_slot = ROB_IDX_BITS'(rob_slot(fp_dp_sta_tag, rob_bias));
-
-    always_ff @(posedge clk) begin : fp_dp_bank_write
-        if (!reset_n || init_valid) begin
-            fp_dp_from_sta_q <= '0;
-        end else if (SHARED_AGU) begin
-            if (fp_dp_ld_we || fp_dp_sta_we)
-                fp_dp_ld_bank[fp_dp_ld_slot] <= {fp_dp_ld_sel, fp_dp_ld_linear, fp_dp_ld_offset};
-        end else begin
-            if (fp_dp_ld_we) begin
-                fp_dp_ld_bank[fp_dp_ld_slot]   <= {fp_dp_ld_sel, fp_dp_ld_linear, fp_dp_ld_offset};
-                fp_dp_from_sta_q[fp_dp_ld_slot] <= 1'b0;
-            end
-            if (fp_dp_sta_we) begin
-                fp_dp_sta_bank[fp_dp_sta_slot]   <= {fp_dp_sta_sel, fp_dp_sta_linear, fp_dp_sta_offset};
-                fp_dp_from_sta_q[fp_dp_sta_slot] <= 1'b1;
-            end
-        end
-    end
-
     assign fp_publish_out = rrf_publish || publish_prefix;
     assign fp_discard_out = segment_discard && !publish_prefix && !assist_request;
-
-    // 93: single-read-port FP data-pointer lookup for the youngest retiring `env_mem` lane.
-    logic [ROB_IDX_BITS-1:0] fp_dp_ret_slot;
-    logic [79:0]             fp_dp_ret_rec;
-    always_comb begin : fp_dp_ret_slot_sel
-        fp_dp_ret_slot = commit_payload_slot0[ROB_IDX_BITS-1:0];
-        for (int r = 1; r < RETIRE_LANES; r++) begin
-            if (rat_retire[r] && rat_retire_fp[r].env_mem)
-                fp_dp_ret_slot = commit_payload_slot_arr[r][ROB_IDX_BITS-1:0];
-        end
-    end
-    assign fp_dp_ret_rec = (!SHARED_AGU && fp_dp_from_sta_q[fp_dp_ret_slot]) ?
-        fp_dp_sta_bank[fp_dp_ret_slot] : fp_dp_ld_bank[fp_dp_ret_slot];
 
     for (genvar r = 0; r < RETIRE_LANES; r++) begin : fp_retire_map
         assign rat_retire_fp[r]            = commit_payload_arr[r].u.fp;
@@ -1545,9 +1346,7 @@ module rob
         assign fp_retire_suppressed[r]     = fp_retire_is_fp_uop[r] && commit_payload_arr[r].suppressed;
         assign fp_retire_macro_pc[r]       = fp_macro_pc_arr[r];
         assign fp_retire_macro_fop11[r]    = fp_macro_fop11_arr[r];
-        assign fp_retire_dp_offset[r]      = fp_dp_ret_rec[31:0];
-        assign fp_retire_dp_linear[r]      = fp_dp_ret_rec[63:32];
-        assign fp_retire_dp_sel[r]         = fp_dp_ret_rec[79:64];
+        assign fp_retire_slot[r]           = commit_payload_slot_arr[r];
         // Always release retiring FP ROB tag in fp_rat even when suppressed (unmasked exception),
         // so subsequent reads see the untouched RRF slot instead of the stale ROB entry.
         assign rat_retire_fp_dest_valid[r] = is_fp_phys_reg(rrf_destination[r]);
@@ -1578,7 +1377,7 @@ module rob
         end
     end
 
-    fp_state #(.RETIRE_LANES(RETIRE_LANES)) committed_fp_state (
+    fp_state #(.RETIRE_LANES(RETIRE_LANES), .NR(NR), .SHARED_AGU(SHARED_AGU)) committed_fp_state (
         .clk,
         .reset_n,
         .init_valid,
@@ -1589,12 +1388,21 @@ module rob
         .retire_fp          (rat_retire_fp),
         .retire_data        (fp_retire_data),
         .retire_flags       (fp_retire_flags),
-        .retire_dp_offset   (fp_retire_dp_offset),
-        .retire_dp_linear   (fp_retire_dp_linear),
-        .retire_dp_sel      (fp_retire_dp_sel),
+        .retire_slot        (fp_retire_slot),
         .retire_macro_pc    (fp_retire_macro_pc),
         .retire_macro_fop11 (fp_retire_macro_fop11),
         .arch_cs_selector,
+        .rob_bias,
+        .fp_dp_ld_we,
+        .fp_dp_ld_tag,
+        .fp_dp_ld_offset,
+        .fp_dp_ld_linear,
+        .fp_dp_ld_sel,
+        .fp_dp_sta_we,
+        .fp_dp_sta_tag,
+        .fp_dp_sta_offset,
+        .fp_dp_sta_linear,
+        .fp_dp_sta_sel,
         .creg_fcw_we        (fp_fcw_we),
         .creg_fcw_data      (fp_fcw_wdata),
         .creg_1ca_we        (fp_1ca_we),
@@ -1714,7 +1522,7 @@ module rob
         .native_event_vector   (event_vector),
         .native_event_saved_ip (event_saved_ip),
         .native_event_fault    (event_fault_delivery),
-        .native_event_error    (df_escalated ? 16'd0 : captured_fault_error_q),
+        .native_event_error    (df_escalated ? 16'd0 : captured_fault_error),
         .native_event_has_error(event_has_error),
         .task_commit_edge,
         .next_tf               (rrf_next_tf),
@@ -1810,6 +1618,33 @@ module rob
         .ack_vector      (event_ack_vector),
         .shutdown        (triple_fault_reset),
         .delivered       (event_delivered),
-        .smc_busy        (smc_busy)
+        .arch_committed_ip       (committed_ip),
+        .faulted,
+        .replay_request,
+        .retirement_redirect,
+        .retirement_redirect_pc,
+        .recovery_release,
+        .recovery_accept,
+        .redirect_target,
+        .stream_clear,
+        .checkpoint,
+        .checkpoint_publish,
+        .smc_senior_wait,
+        .smc_senior_hit,
+        .smc_at_boundary,
+        .smc_drain_ready,
+        .smc_flush,
+        .smc_done,
+        .smc_busy,
+        .smc_hold,
+        .smc_pending_out         (smc_force_single),
+        .smc_state_out,
+        .smc_stop_fetch,
+        .frontend_redirect_hold,
+        .replay_serialize_q,
+        .ifu_backend_redirect,
+        .ifu_backend_redirect_pc,
+        .backend_retain_fetch,
+        .smc_flush_recent
     );
 endmodule

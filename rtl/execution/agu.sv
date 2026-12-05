@@ -72,16 +72,15 @@ module agu
     // Segment updates: request from the load AGU result, completion to WB,
     // and retirement publication.
     input  logic                      memory_execute,
-    input  logic                      memory_fault,
+    input  logic                      rob_oldest_fault_valid_d,
+    input  uop_tag_t                  rob_oldest_fault_tag_d,
+    output logic                      memory_fault,
+    output logic                      sta_fault,
     input  logic                      segment_discard,
     input  logic                      assist_preserve,
     input  logic                      status_accept,
     input  logic                      rrf_publish,
     input  uop_tag_t                  retirement_release_macro,
-    input  logic                      segment_legacy_valid,
-    input  uop_tag_t                  segment_legacy_tag,
-    input  uop_tag_t                  segment_legacy_macro,
-    input  logic [15:0]               far_branch_cs,
     output logic                      segment_result_valid,
     output writeback_t                segment_candidate,
     output logic [15:0]               segment_fault_error,
@@ -347,6 +346,27 @@ module agu
     assign segment_cs_base  = active_cs_rec.base;
     assign segment_cs_limit = active_cs_rec.limit;
 
+    // 33->41: pre-register older-ROB-fault flags alongside AGU payload latches so Stage-41
+    // `memory_fault` / `sta_fault` never traverse `payload_reg[tag] -> ROB -> MOB -> AGU` (27 lvls).
+    logic rob_memory_fault_q, rob_sta_fault_q;
+    always_ff @(posedge clk) begin : stage33_rob_fault_regs
+        if (!reset_n || init_valid || rat_clear || tag_restart) begin
+            rob_memory_fault_q <= 1'b0;
+            rob_sta_fault_q    <= 1'b0;
+        end else begin
+            logic p2_in_fault, p2_held_fault, p3_in_fault, p3_held_fault;
+            p2_in_fault   = rob_oldest_fault_valid_d && (rob_oldest_fault_tag_d < execution_input[PORT_P2].tag);
+            p2_held_fault = rob_oldest_fault_valid_d && (rob_oldest_fault_tag_d < memory_payload.tag);
+            p3_in_fault   = rob_oldest_fault_valid_d && (rob_oldest_fault_tag_d < execution_input[PORT_P3].tag);
+            p3_held_fault = rob_oldest_fault_valid_d && (rob_oldest_fault_tag_d < sta_payload.tag);
+            rob_memory_fault_q <= address_ready ? p2_in_fault : p2_held_fault;
+            rob_sta_fault_q    <= SHARED_AGU ? (address_ready ? p2_in_fault : p2_held_fault) :
+                                               (sta_ready     ? p3_in_fault : p3_held_fault);
+        end
+    end
+    assign memory_fault = rob_memory_fault_q || memory_payload.fault != 0;
+    assign sta_fault    = rob_sta_fault_q    || sta_payload.fault    != 0;
+
     segment_unit #(
         .UIP_SEG_QUERY_FAIL     ({48'd0, z86_microcode_image_pkg::UIP_SEG_QUERY_FAIL}),
         .UIP_SEG_OUTER_CLEAR    ({48'd0, z86_microcode_image_pkg::UIP_SEG_OUTER_CLEAR}),
@@ -386,10 +406,6 @@ module agu
         .result_grant       (status_accept && segment_result_valid),
         .commit_valid       (rrf_publish),
         .commit_macro       (retirement_release_macro),
-        .legacy_valid       (segment_legacy_valid),
-        .legacy_tag         (segment_legacy_tag),
-        .legacy_macro       (segment_legacy_macro),
-        .legacy_cs          (far_branch_cs),
         .p2_index           (p2_lseg),
         .p3_index           (p3_lseg),
         .p2_seg             (p2_seg),

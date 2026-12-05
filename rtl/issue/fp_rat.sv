@@ -279,7 +279,9 @@ module fp_rat
     endfunction
 
     (* keep = "true" *) logic [LANES-1:0] fp_stall_fcc0, fp_stall_fcc1;
+`ifndef SYNTHESIS
     logic [LANES-1:0] ref_fp_stall;
+`endif
     assign fp_stall_fcc0 = eval_fp_stall_for_fcc(1'b0, fcc_rat_q.from_cmp, lane_valid, x87_wait_mf, fp_fcw[5:0], lane_dec);
     assign fp_stall_fcc1 = eval_fp_stall_for_fcc(1'b1, fcc_rat_q.from_cmp, lane_valid, x87_wait_mf, fp_fcw[5:0], lane_dec);
     assign fp_stall      = fcc_rat_rel.in_rob ? fp_stall_fcc1 : fp_stall_fcc0;
@@ -302,7 +304,10 @@ module fp_rat
             uop_t u;
             fp_rat_dec_t d;
             logic [2:0] p_a, p_b, p_dst, r_a, r_b, r_dst, tmp_p, sa, sb;
-            logic a_in_rob, b_in_rob, stk_fault, fcc_st, src_empty, apply_pipe;
+            logic a_in_rob, b_in_rob, stk_fault, src_empty, apply_pipe;
+`ifndef SYNTHESIS
+            logic fcc_st;
+`endif
             uop_tag_t a_tag, b_tag;
             fp_retire_t fp_ret;
             logic [2:0] next_ptr[8];
@@ -372,8 +377,10 @@ module fp_rat
                          (d.chk_src_b && d.b_stk && !cur_occ[p_b]) ||
                          (d.chk_st0_empty && !cur_occ[cur_top]) ||
                          (d.chk_fxch && (!cur_occ[sa] || !cur_occ[sb]));
+`ifndef SYNTHESIS
             fcc_st     = (x87_wait_mf[l] && cur_fcc.in_rob) ||
                          (d.is_check_wait && fp_fcw[5:0] != 6'h3f && cur_fcc.in_rob);
+`endif
             apply_pipe = !(d.pipe_pop_guard && src_empty && !fp_fcw[0]);
 
             next_ptr = cur_ptr;
@@ -389,7 +396,9 @@ module fp_rat
                     fp_st0_empty[l]  = 1'b1;
                 end else begin
                     fp_st0_empty[l]  = 1'b0;
+`ifndef SYNTHESIS
                     if (cur_fcc.in_rob) fcc_st = 1'b1;
+`endif
                 end
             end
 
@@ -466,7 +475,9 @@ module fp_rat
 
             fp_retire_out[l]  = fp_ret;
             fp_stack_fault[l] = stk_fault;
+`ifndef SYNTHESIS
             ref_fp_stall[l]   = fcc_st;
+`endif
 
             lane_next_ptr[l] = next_ptr;
             lane_next_top[l] = next_top;

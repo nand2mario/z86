@@ -25,15 +25,10 @@ module rs_buffer
     parameter int PREVIEW_PORTS = 1,
     parameter int INDEX_BITS    = $clog2(ENTRIES),
     parameter int LANE_BITS     = LANES > 1 ? $clog2(LANES) : 1,
-    parameter bit USE_REGISTERED_CTRL_LANE = 1'b0,
-    parameter bit EU_BYPASS_FAULT_FREE = 1'b0,
     parameter bit PORT1_32BIT   = 1'b0,
     parameter bit WB_LANE1_32BIT = 1'b0,
-    parameter bit USE_WB_VALID_PORT = 1'b0,
     parameter bit USE_REG_AGU_BYPASS = 1'b0,
     parameter bit AGU_LD_BYPASS      = 1'b1,
-    parameter bit NARROW_SOURCE_TAGS = 1'b0,
-    parameter bit SYNC_WB_BANKS = 1'b0,
     parameter bit SHARED_AGU    = 1'b0
 ) (
     input  logic clk,
@@ -88,9 +83,6 @@ module rs_buffer
     input  writeback_t            eu_bypass3_payload = '0,
     input  logic [INDEX_BITS-1:0] preview_index[PREVIEW_PORTS],
     output rs_entry_t             preview_entry[PREVIEW_PORTS],
-    input  logic [DISPATCH_PORTS-1:0] dispatch_valid_in = '0,
-    input  logic [DISPATCH_PORTS-1:0] dispatch_next_take = '0,
-    input  logic [INDEX_BITS-1:0] dispatch_next_index[DISPATCH_PORTS] = '{default: '0},
     input  logic [INDEX_BITS-1:0] dispatch_read_index[DISPATCH_PORTS],
     input  logic [LANE_BITS-1:0]  dispatch_control_lane[DISPATCH_PORTS] = '{default: '0},
     output logic [LANE_BITS-1:0]  control_lane[ENTRIES],
@@ -126,7 +118,8 @@ module rs_buffer
     typedef struct packed {
         extraction_t a, b;
         logic [1:0] size;
-        flag_mask_t mask;
+        logic [3:0] sb_idx;
+        flag_mask_t mask_or_aux;
         flag_mask_t required_flags;
         logic high8, counted, alloc_line, cache_maint;
         logic [1:0] merge_mode;
@@ -142,7 +135,9 @@ module rs_buffer
     dispatch_control_t bank_read[LANES][DISPATCH_PORTS];
 
     function automatic dispatch_control_t control_of(input execute_t u);
-        return '{a: u.a, b: u.b, size: u.size, mask: u.mask, required_flags: u.required_flags,
+        return '{a: u.a, b: u.b, size: u.size, sb_idx: u.sb_idx,
+                 mask_or_aux: uop_mask_is_eflags(u.kind) ? u.mask : u.aux.raw,
+                 required_flags: u.required_flags,
                  high8: u.high8, counted: u.counted, alloc_line: u.alloc_line, cache_maint: u.cache_maint,
                  merge_mode: u.merge_mode, merge_from_b: u.merge_from_b, merge_b_addr: u.merge_b_addr,
                  seg: u.seg, address: u.address};
@@ -174,64 +169,8 @@ module rs_buffer
 
 
     // -------------------------------------------------------------------------
-    // Data-column selection shared by the 22L initial write, 83L WB and 32 read
+    // Count-packet capture shared by 22L initial write and 83L WB
     // -------------------------------------------------------------------------
-    // 22L/83L data selection. A held captured value wins; source names never
-    // change after allocation, even when data arrives by a different path.
-    // `wb_match` is this source's CAM 1420 line for each WB lane.
-    function automatic operand_t capture_source(input operand_t original, input operand_t initial_source,
-                                                input logic initialize, input logic [WB_LANES-1:0] wb_match);
-        operand_t result;
-        result = original;
-        // Compare every producer against the registered source name. A captured
-        // value wins over the initial read; that read wins over accepted WB.
-        if (!original.ready) begin
-            if (initialize && initial_source.ready && original.tag == initial_source.tag) begin
-                // Names are written only at allocation. Keep source-read data
-                // qualification out of the CAM tag register's clock enable.
-                result.ready = 1;
-                result.data = initial_source.data;
-                result.fp_hi = initial_source.fp_hi;
-                result.device = initial_source.device;
-            end
-            else begin
-                for (int lane = 0; lane < WB_LANES; lane++) begin
-                    if (wb_match[lane]) begin
-                        result.ready = 1;
-                        result.data = wb_payload[lane].data;
-                        result.fp_hi = (WB_LANE1_32BIT && lane == 1) ? fp_hi22_t'('0) : wb_payload[lane].fp_hi;
-                        result.device = wb_payload[lane].device;
-                    end
-                end
-            end
-        end
-        return result;
-    endfunction
-
-    function automatic flag_operand_t capture_flags(input flag_operand_t original,
-        input flag_operand_t initial_source, input logic initialize, input logic is_local,
-        input logic [WB_LANES-1:0] wb_match);
-        flag_operand_t result;
-        result = original;
-        if (!original.ready) begin
-            if (initialize && initial_source.ready && original.tag == initial_source.tag) begin
-                result.ready = 1;
-                result.data = initial_source.data;
-                result.flags_valid = initial_source.flags_valid;
-            end else begin
-                for (int lane = 0; lane < WB_LANES; lane++) begin
-                    if (wb_match[lane]) begin
-                        result.ready = 1;
-                        result.data = is_local ? {1'b0, wb_payload[lane].local_flags.value} :
-                            pack_execution_flags(wb_payload[lane].flags);
-                        result.flags_valid = is_local ? wb_payload[lane].local_flags.valid : wb_payload[lane].flag_mask;
-                    end
-                end
-            end
-        end
-        return result;
-    endfunction
-
     // Match the data capture priority exactly: held value, initial read, WB.
     // The count has no independent readiness or producer identity.
     function automatic count_packet_t capture_count(input rs_entry_t entry, input operand_t initial_source,
@@ -339,22 +278,17 @@ module rs_buffer
     localparam int CAM_TAG_BITS = (NR <= 16) ? 5 : (NR <= 32) ? 6 : 7;
     function automatic uop_tag_t pack_src_tag(input uop_tag_t t);
 `ifdef SYNTHESIS
-        return NARROW_SOURCE_TAGS ?
-            uop_tag_t'({{(16 - CAM_TAG_BITS - 1){1'b0}}, |t, t[CAM_TAG_BITS-1:0]}) : t;
+        return uop_tag_t'({{(16 - CAM_TAG_BITS - 1){1'b0}}, |t, t[CAM_TAG_BITS-1:0]});
 `else
         return t;
 `endif
     endfunction
     function automatic logic src_tag_eq(input uop_tag_t src_tag, input uop_tag_t prod_tag);
-        if (NARROW_SOURCE_TAGS) begin
 `ifdef SYNTHESIS
-            return src_tag[CAM_TAG_BITS] && (src_tag[CAM_TAG_BITS-1:0] == prod_tag[CAM_TAG_BITS-1:0]);
+        return src_tag[CAM_TAG_BITS] && (src_tag[CAM_TAG_BITS-1:0] == prod_tag[CAM_TAG_BITS-1:0]);
 `else
-            return (|src_tag) && (src_tag[CAM_TAG_BITS-1:0] == prod_tag[CAM_TAG_BITS-1:0]);
+        return (|src_tag) && (src_tag[CAM_TAG_BITS-1:0] == prod_tag[CAM_TAG_BITS-1:0]);
 `endif
-        end else begin
-            return src_tag == prod_tag;
-        end
     endfunction
     for (genvar lane = 0; lane < LANES; lane++) begin : insertion
         always_comb begin
@@ -434,12 +368,9 @@ module rs_buffer
                 initial_b[lane] = '{ready:1, tag:0, data:b_payload_q ? literal : 64'd0, fp_hi:'0, device:0};
             initial_f[lane] = source_response[lane].f;
             initial_count_packet[lane] = source_response[lane].count_packet;
-            initial_a_hit[lane] = NARROW_SOURCE_TAGS ? initial_a[lane].ready :
-                (initial_a[lane].ready && initial_a[lane].tag == expected_a_tag_q[lane]);
-            initial_b_hit[lane] = NARROW_SOURCE_TAGS ? initial_b[lane].ready :
-                (initial_b[lane].ready && initial_b[lane].tag == expected_b_tag_q[lane]);
-            initial_f_hit[lane] = NARROW_SOURCE_TAGS ? initial_f[lane].ready :
-                (initial_f[lane].ready && initial_f[lane].tag == expected_f_tag_q[lane]);
+            initial_a_hit[lane] = initial_a[lane].ready;
+            initial_b_hit[lane] = initial_b[lane].ready;
+            initial_f_hit[lane] = initial_f[lane].ready;
         end
 
 `ifndef SYNTHESIS
@@ -453,7 +384,7 @@ module rs_buffer
             !insert_valid[lane] |=> !initial_valid[lane])
             else $fatal(1, "Stage-22 source transaction replayed without acceptance");
         always_ff @(posedge clk) if (reset_n && !clear) begin
-            if (NARROW_SOURCE_TAGS && initial_valid[lane]) begin
+            if (initial_valid[lane]) begin
                 if (initial_a[lane].ready)
                     assert (initial_a[lane].tag == expected_a_tag_q[lane])
                         else $fatal(1, "Stage-22 initial A tag diverged from expected RS PSrc");
@@ -538,68 +469,21 @@ module rs_buffer
     logic [WB_IDX_BITS-1:0] sim_a_tag7_q[ENTRIES], sim_b_tag7_q[ENTRIES], sim_f_tag7_q[ENTRIES];
     logic                   sim_f_local_q[ENTRIES];
 `endif
-    // 83L: per-lane WB LUTRAM write enable (direct wb_bank_valid in core; unready-capture match-OR in unit tests).
+    // 83L: per-lane WB LUTRAM write enable from accepted fault-free WB grant.
     always_comb begin : wb_bank_write_enables
-        for (int lane = 0; lane < WB_LANES; lane++) begin
-            logic any_m;
-            any_m = 1'b0;
-            for (int row = 0; row < ENTRIES; row++)
-                any_m |= resident[row].valid &&
-                    ((!resident[row].a.ready && wb_match_a[row][lane]) ||
-                     (!resident[row].b.ready && wb_match_b[row][lane]) ||
-                     (!resident[row].f.ready && wb_match_f[row][lane]));
-            wb_bank_we[lane] = USE_WB_VALID_PORT ?
-                (wb_bank_valid[lane] && wb_payload[lane].fault == 8'd0) :
-                ((wb_bank_valid[lane] && wb_payload[lane].fault == 8'd0) || any_m);
-        end
+        for (int lane = 0; lane < WB_LANES; lane++)
+            wb_bank_we[lane] = wb_bank_valid[lane] && wb_payload[lane].fault == 8'd0;
     end
-    // 31L/32: narrow ROB-tag indices for WB dispatch reads (current token + Stage-31L next token).
-    // Pre-index scheduled vs held preview tags in parallel before late `dispatch_next_take`
-    // so only a single 2:1 LUT sits between `dispatch_next_take` and BRAM ADDRARDADDR.
-    logic [WB_IDX_BITS-1:0] next_a_tag[PREVIEW_PORTS], next_b_tag[PREVIEW_PORTS], next_f_tag[PREVIEW_PORTS];
-    logic [WB_IDX_BITS-1:0] sel_prev_a_tag[PREVIEW_PORTS], sel_prev_b_tag[PREVIEW_PORTS], sel_prev_f_tag[PREVIEW_PORTS];
-    logic [WB_IDX_BITS-1:0] next_agu_a_tag[2], next_agu_b_tag[2];
+    // 32: narrow ROB-tag indices for WB LUTRAM dispatch reads.
     for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : wb_preview_tags
-        localparam int DISP_PORT = (p == 0) ? PORT_P0 : (p == 1) ? PORT_P1 : PORT_P4;
-        assign preview_a_tag[p]  = resident[preview_index[p]].a.tag[WB_IDX_BITS-1:0];
-        assign preview_b_tag[p]  = resident[preview_index[p]].b.tag[WB_IDX_BITS-1:0];
-        assign preview_f_tag[p]  = resident[preview_index[p]].f.tag[WB_IDX_BITS-1:0];
-        assign sel_prev_a_tag[p] = resident[dispatch_next_index[DISP_PORT]].a.tag[WB_IDX_BITS-1:0];
-        assign sel_prev_b_tag[p] = resident[dispatch_next_index[DISP_PORT]].b.tag[WB_IDX_BITS-1:0];
-        assign sel_prev_f_tag[p] = resident[dispatch_next_index[DISP_PORT]].f.tag[WB_IDX_BITS-1:0];
-        assign next_a_tag[p]     = dispatch_next_take[DISP_PORT] ? sel_prev_a_tag[p] : preview_a_tag[p];
-        assign next_b_tag[p]     = dispatch_next_take[DISP_PORT] ? sel_prev_b_tag[p] : preview_b_tag[p];
-        assign next_f_tag[p]     = dispatch_next_take[DISP_PORT] ? sel_prev_f_tag[p] : preview_f_tag[p];
+        assign preview_a_tag[p] = resident[preview_index[p]].a.tag[WB_IDX_BITS-1:0];
+        assign preview_b_tag[p] = resident[preview_index[p]].b.tag[WB_IDX_BITS-1:0];
+        assign preview_f_tag[p] = resident[preview_index[p]].f.tag[WB_IDX_BITS-1:0];
     end
-    logic [INDEX_BITS-1:0] eff_agu_idx[2];
-    logic [WB_IDX_BITS-1:0] sel_agu_a_tag[2], sel_agu_b_tag[2];
-    assign eff_agu_idx[0] = dispatch_next_take[PORT_P2] ? dispatch_next_index[PORT_P2] : dispatch_read_index[PORT_P2];
-    assign eff_agu_idx[1] = dispatch_next_take[PORT_P3] ? dispatch_next_index[PORT_P3] : dispatch_read_index[PORT_P3];
     assign agu_a_tag[0] = resident[dispatch_read_index[PORT_P2]].a.tag[WB_IDX_BITS-1:0];
     assign agu_a_tag[1] = resident[dispatch_read_index[PORT_P3]].a.tag[WB_IDX_BITS-1:0];
     assign agu_b_tag[0] = resident[dispatch_read_index[PORT_P2]].b.tag[WB_IDX_BITS-1:0];
     assign agu_b_tag[1] = resident[dispatch_read_index[PORT_P3]].b.tag[WB_IDX_BITS-1:0];
-    // 31L: pre-index scheduled vs held AGU tags in parallel before late `dispatch_next_take[P2/P3]`
-    // so AGU->MOB->address_ready->dispatch_ready only traverses a single 2:1 LUT before BRAM ADDRARDADDR.
-    assign sel_agu_a_tag[0] = resident[dispatch_next_index[PORT_P2]].a.tag[WB_IDX_BITS-1:0];
-    assign sel_agu_a_tag[1] = resident[dispatch_next_index[PORT_P3]].a.tag[WB_IDX_BITS-1:0];
-    assign sel_agu_b_tag[0] = resident[dispatch_next_index[PORT_P2]].b.tag[WB_IDX_BITS-1:0];
-    assign sel_agu_b_tag[1] = resident[dispatch_next_index[PORT_P3]].b.tag[WB_IDX_BITS-1:0];
-    assign next_agu_a_tag[0] = dispatch_next_take[PORT_P2] ? sel_agu_a_tag[0] : agu_a_tag[0];
-    assign next_agu_a_tag[1] = dispatch_next_take[PORT_P3] ? sel_agu_a_tag[1] : agu_a_tag[1];
-    assign next_agu_b_tag[0] = dispatch_next_take[PORT_P2] ? sel_agu_b_tag[0] : agu_b_tag[0];
-    assign next_agu_b_tag[1] = dispatch_next_take[PORT_P3] ? sel_agu_b_tag[1] : agu_b_tag[1];
-
-    // 83L -> 32H: shared write-first shadow outputs and per-port bypass flags folded
-    // directly into Stage-32H 16:1 MUXF8 slots 13..15 (avoids 11 separate 2:1 bypass muxes).
-    logic [31:0] wb_prev_lo_q[WB_LANES], wb_prev_hi_q[WB_LANES];
-    fp_hi22_t    wb_prev_fp_q[WB_LANES];
-    logic [24:0] wb_prev_f_q[WB_LANES];
-    logic        wb_a_prev_byp_q[WB_LANES][PREVIEW_PORTS];
-    logic        wb_b_prev_byp_q[WB_LANES][PREVIEW_PORTS];
-    logic        wb_f_prev_byp_q[WB_LANES][PREVIEW_PORTS];
-    logic        wb_a_agu_byp_q[WB_LANES][2];
-    logic        wb_b_agu_byp_q[WB_LANES][2];
 
     localparam bit COMPACT_MUX8 = (LANES == 1) && (WB_LANES == 2) && SINGLE_ALU && SHARED_AGU;
     for (genvar lane = 0; lane < WB_LANES; lane++) begin : wb_data_banks
@@ -613,303 +497,83 @@ module rs_buffer
         assign w_fp   = (WB_LANE1_32BIT && lane == 1) ? fp_hi22_t'('0) : wb_payload[lane].fp_hi;
         assign w_f    = {wb_payload[lane].local_flags.value, wb_payload[lane].local_flags.valid,
                          pack_execution_flags(wb_payload[lane].flags), wb_payload[lane].flag_mask};
-
-        if (SYNC_WB_BANKS) begin : sync_bram
-            // 83L -> 32H: 1-cycle shared write-first bypass shadow per WB lane so
-            // back-to-back Stage-31L SDP BRAM reads hitting same-edge WB writes
-            // return fresh data without READ_FIRST staleness.
-            logic [31:0] prev_lo_q, prev_hi_q;
-            fp_hi22_t    prev_fp_q;
-            logic [24:0] prev_f_q;
-            always_ff @(posedge clk) begin : capture_wb_prev
+        (* ram_style = "distributed" *) logic [31:0] lo_ram[WB_BANK_DEPTH];
+        (* ram_style = "distributed" *) logic [24:0] f_ram[WB_BANK_DEPTH];
+        // 83L: single-write-port 128-entry LUTRAM capture of WB lower-32 data and both flag roles.
+        always_ff @(posedge clk) begin : write_wb_lo_f
+            if (wb_bank_we[lane]) begin
+                lo_ram[w_idx] <= w_lo;
+                f_ram[w_idx]  <= w_f;
+            end
+        end
+        if (!(WB_LANE1_32BIT && lane == 1)) begin : hi_fp_banks
+            (* ram_style = "distributed" *) logic [31:0] hi_ram[WB_BANK_DEPTH];
+            (* ram_style = "distributed" *) logic [$bits(fp_hi22_t)-1:0] fp_ram[WB_BANK_DEPTH];
+            // 83L: single-write-port 128-entry LUTRAM capture of WB upper-32 data and 22-bit FP sideband.
+            always_ff @(posedge clk) begin : write_wb_hi_fp
                 if (wb_bank_we[lane]) begin
-                    prev_lo_q <= w_lo;
-                    prev_hi_q <= w_hi;
-                    prev_fp_q <= w_fp;
-                    prev_f_q  <= w_f;
+                    hi_ram[w_idx] <= w_hi;
+                    fp_ram[w_idx] <= w_fp;
                 end
             end
-            assign wb_prev_lo_q[lane] = prev_lo_q;
-            assign wb_prev_hi_q[lane] = prev_hi_q;
-            assign wb_prev_fp_q[lane] = prev_fp_q;
-            assign wb_prev_f_q[lane]  = prev_f_q;
-
-            for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : sync_preview
-                localparam bit INLINE_PREV_BYP = COMPACT_MUX8 && (p != 2 || RS_STD_EU_BYPASS);
-                if (SINGLE_ALU && p == 1) begin : p1_unused
+            for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : wb_hi_preview_reads
+                if (SINGLE_ALU && p == 1) begin : p1_wb_unused
                     assign wb_a_preview[lane][p]    = 64'd0;
-                    assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
-                    assign wb_a_prev_byp_q[lane][p] = 1'b0;
                     assign wb_b_preview[lane][p]    = 64'd0;
+                    assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
                     assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
                     assign wb_f_preview[lane][p]    = 25'd0;
-                    assign wb_b_prev_byp_q[lane][p] = 1'b0;
-                    assign wb_f_prev_byp_q[lane][p] = 1'b0;
-                end else begin : p_active
-                if (!(PORT1_32BIT && p == 1) && !(WB_LANE1_32BIT && lane == 1)) begin : a_wide
-                    (* ram_style = "block" *) logic [31:0]                  a_lo_ram[WB_BANK_DEPTH];
-                    (* ram_style = "block" *) logic [31:0]                  a_hi_ram[WB_BANK_DEPTH];
-                    (* ram_style = "block" *) logic [$bits(fp_hi22_t)-1:0]  a_fp_ram[WB_BANK_DEPTH];
-                    logic [31:0]                  a_lo_q, a_hi_q;
-                    logic [$bits(fp_hi22_t)-1:0]  a_fp_raw_q;
-                    fp_hi22_t                     a_fp_q;
-                    logic a_byp_q;
-`ifndef SYNTHESIS
-                    initial for (int i = 0; i < WB_BANK_DEPTH; i++) begin
-                        a_lo_ram[i] = '0;
-                        a_hi_ram[i] = '0;
-                        a_fp_ram[i] = '0;
-                    end
-`endif
-                    // 83L write / 31L->32H sync 36b RAMB18 SDP BRAM read for wide operand A (P0/P4).
-                    always_ff @(posedge clk) begin : a_wide_rw
-                        if (wb_bank_we[lane]) begin
-                            a_lo_ram[w_idx] <= w_lo;
-                            a_hi_ram[w_idx] <= w_hi;
-                            a_fp_ram[w_idx] <= w_fp;
-                        end
-                        a_lo_q     <= a_lo_ram[next_a_tag[p]];
-                        a_hi_q     <= a_hi_ram[next_a_tag[p]];
-                        a_fp_raw_q <= a_fp_ram[next_a_tag[p]];
-                        a_byp_q    <= wb_bank_we[lane] && (w_idx == next_a_tag[p]);
-                    end
-                    assign a_fp_q = fp_hi22_t'(a_fp_raw_q);
-                    assign wb_a_preview[lane][p]    = (INLINE_PREV_BYP && a_byp_q) ? {prev_hi_q, prev_lo_q} : {a_hi_q, a_lo_q};
-                    assign wb_a_fp_preview[lane][p] = (INLINE_PREV_BYP && a_byp_q) ? prev_fp_q              : a_fp_q;
-                    assign wb_a_prev_byp_q[lane][p] = INLINE_PREV_BYP ? 1'b0 : a_byp_q;
-                end else begin : a_lo32
-                    (* ram_style = "block" *) logic [31:0] a_ram[WB_BANK_DEPTH];
-                    logic [31:0] a_rdata_q;
-                    logic a_byp_q;
-`ifndef SYNTHESIS
-                    initial for (int i = 0; i < WB_BANK_DEPTH; i++) a_ram[i] = '0;
-`endif
-                    // 83L write / 31L->32H sync SDP BRAM read for 32-bit operand A.
-                    always_ff @(posedge clk) begin : a_lo_rw
-                        if (wb_bank_we[lane]) a_ram[w_idx] <= w_lo;
-                        a_rdata_q <= a_ram[next_a_tag[p]];
-                        a_byp_q   <= wb_bank_we[lane] && (w_idx == next_a_tag[p]);
-                    end
-                    assign wb_a_preview[lane][p]    = {32'd0, (INLINE_PREV_BYP && a_byp_q) ? prev_lo_q : a_rdata_q};
-                    assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
-                    assign wb_a_prev_byp_q[lane][p] = INLINE_PREV_BYP ? 1'b0 : a_byp_q;
+                end else begin : p_wb_active
+                    assign wb_a_preview[lane][p] = (PORT1_32BIT && p == 1) ?
+                        {32'd0, lo_ram[preview_a_tag[p]]} : {hi_ram[preview_a_tag[p]], lo_ram[preview_a_tag[p]]};
+                    assign wb_b_preview[lane][p] = (p == 2) ? 64'd0 :
+                        (PORT1_32BIT && p == 1) ? {32'd0, lo_ram[preview_b_tag[p]]} :
+                        {hi_ram[preview_b_tag[p]], lo_ram[preview_b_tag[p]]};
+                    assign wb_a_fp_preview[lane][p] = (PORT1_32BIT && p == 1) ?
+                        fp_hi22_t'('0) : fp_hi22_t'(fp_ram[preview_a_tag[p]]);
+                    assign wb_b_fp_preview[lane][p] = (p == 2 || (PORT1_32BIT && p == 1)) ?
+                        fp_hi22_t'('0) : fp_hi22_t'(fp_ram[preview_b_tag[p]]);
+                    assign wb_f_preview[lane][p] = (p == 2) ? 25'd0 : f_ram[preview_f_tag[p]];
                 end
-
-                if (p == 2) begin : b_f_unused
+            end
+            assign wb_a_agu[lane][0] = lo_ram[agu_a_tag[0]];
+            assign wb_a_agu[lane][1] = SHARED_AGU ? 32'd0 : lo_ram[agu_a_tag[1]];
+            assign wb_b_agu[lane][0] = {32'd0, lo_ram[agu_b_tag[0]]};
+            assign wb_b_agu[lane][1] = SHARED_AGU ? 64'd0 : {32'd0, lo_ram[agu_b_tag[1]]};
+`ifndef SYNTHESIS
+            for (genvar s = 0; s < WB_BANK_DEPTH; s++) begin : sim_wb_hi_mon
+                assign sim_wb_data_all[lane][s] = {hi_ram[s], lo_ram[s]};
+                assign sim_wb_fp_all[lane][s]   = fp_hi22_t'(fp_ram[s]);
+                assign sim_wb_f_all[lane][s]    = f_ram[s];
+            end
+`endif
+        end else begin : lane1_32bit_reads
+            for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : wb_l1_preview_reads
+                if (SINGLE_ALU && p == 1) begin : p1_wb_l1_unused
+                    assign wb_a_preview[lane][p]    = 64'd0;
                     assign wb_b_preview[lane][p]    = 64'd0;
+                    assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
                     assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
                     assign wb_f_preview[lane][p]    = 25'd0;
-                    assign wb_b_prev_byp_q[lane][p] = 1'b0;
-                    assign wb_f_prev_byp_q[lane][p] = 1'b0;
-                end else begin : b_f_active
-                    if (!(PORT1_32BIT && p == 1) && !(WB_LANE1_32BIT && lane == 1)) begin : b_wide
-                        (* ram_style = "block" *) logic [31:0]                  b_lo_ram[WB_BANK_DEPTH];
-                        (* ram_style = "block" *) logic [31:0]                  b_hi_ram[WB_BANK_DEPTH];
-                        (* ram_style = "block" *) logic [$bits(fp_hi22_t)-1:0]  b_fp_ram[WB_BANK_DEPTH];
-                        logic [31:0]                  b_lo_q, b_hi_q;
-                        logic [$bits(fp_hi22_t)-1:0]  b_fp_raw_q;
-                        fp_hi22_t                     b_fp_q;
-                        logic b_byp_q;
-`ifndef SYNTHESIS
-                        initial for (int i = 0; i < WB_BANK_DEPTH; i++) begin
-                            b_lo_ram[i] = '0;
-                            b_hi_ram[i] = '0;
-                            b_fp_ram[i] = '0;
-                        end
-`endif
-                        // 83L write / 31L->32H sync 36b RAMB18 SDP BRAM read for wide operand B (P0).
-                        always_ff @(posedge clk) begin : b_wide_rw
-                            if (wb_bank_we[lane]) begin
-                                b_lo_ram[w_idx] <= w_lo;
-                                b_hi_ram[w_idx] <= w_hi;
-                                b_fp_ram[w_idx] <= w_fp;
-                            end
-                            b_lo_q     <= b_lo_ram[next_b_tag[p]];
-                            b_hi_q     <= b_hi_ram[next_b_tag[p]];
-                            b_fp_raw_q <= b_fp_ram[next_b_tag[p]];
-                            b_byp_q    <= wb_bank_we[lane] && (w_idx == next_b_tag[p]);
-                        end
-                        assign b_fp_q = fp_hi22_t'(b_fp_raw_q);
-                        assign wb_b_preview[lane][p]    = (INLINE_PREV_BYP && b_byp_q) ? {prev_hi_q, prev_lo_q} : {b_hi_q, b_lo_q};
-                        assign wb_b_fp_preview[lane][p] = (INLINE_PREV_BYP && b_byp_q) ? prev_fp_q              : b_fp_q;
-                        assign wb_b_prev_byp_q[lane][p] = INLINE_PREV_BYP ? 1'b0 : b_byp_q;
-                    end else begin : b_lo32
-                        (* ram_style = "block" *) logic [31:0] b_ram[WB_BANK_DEPTH];
-                        logic [31:0] b_rdata_q;
-                        logic b_byp_q;
-`ifndef SYNTHESIS
-                        initial for (int i = 0; i < WB_BANK_DEPTH; i++) b_ram[i] = '0;
-`endif
-                        // 83L write / 31L->32H sync SDP BRAM read for 32-bit operand B.
-                        always_ff @(posedge clk) begin : b_lo_rw
-                            if (wb_bank_we[lane]) b_ram[w_idx] <= w_lo;
-                            b_rdata_q <= b_ram[next_b_tag[p]];
-                            b_byp_q   <= wb_bank_we[lane] && (w_idx == next_b_tag[p]);
-                        end
-                        assign wb_b_preview[lane][p]    = {32'd0, (INLINE_PREV_BYP && b_byp_q) ? prev_lo_q : b_rdata_q};
-                        assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_b_prev_byp_q[lane][p] = INLINE_PREV_BYP ? 1'b0 : b_byp_q;
-                    end
-
-                    (* ram_style = "block" *) logic [24:0] f_ram[WB_BANK_DEPTH];
-                    logic [24:0] f_rdata_q;
-                    logic f_byp_q;
-`ifndef SYNTHESIS
-                    initial for (int i = 0; i < WB_BANK_DEPTH; i++) f_ram[i] = '0;
-`endif
-                    // 83L write / 31L->32H sync SDP BRAM read for flags (P0/P1).
-                    always_ff @(posedge clk) begin : f_rw
-                        if (wb_bank_we[lane]) f_ram[w_idx] <= w_f;
-                        f_rdata_q <= f_ram[next_f_tag[p]];
-                        f_byp_q   <= wb_bank_we[lane] && (w_idx == next_f_tag[p]);
-                    end
-                    assign wb_f_preview[lane][p]    = (INLINE_PREV_BYP && f_byp_q) ? prev_f_q : f_rdata_q;
-                    assign wb_f_prev_byp_q[lane][p] = INLINE_PREV_BYP ? 1'b0 : f_byp_q;
-                end
+                end else begin : p_wb_l1_active
+                    assign wb_a_preview[lane][p]    = {32'd0, lo_ram[preview_a_tag[p]]};
+                    assign wb_b_preview[lane][p]    = (p == 2) ? 64'd0 : {32'd0, lo_ram[preview_b_tag[p]]};
+                    assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
+                    assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
+                    assign wb_f_preview[lane][p]    = (p == 2) ? 25'd0 : f_ram[preview_f_tag[p]];
                 end
             end
-
-            for (genvar a = 0; a < 2; a++) begin : sync_agu
-                if (!SHARED_AGU || a == 0) begin : gen_agu
-                    (* ram_style = "block" *) logic [31:0] agu_a_ram[WB_BANK_DEPTH];
-                    (* ram_style = "block" *) logic [31:0] agu_b_ram[WB_BANK_DEPTH];
-                    logic [31:0] agu_a_rdata_q, agu_b_rdata_q;
-                    logic agu_a_byp_q, agu_b_byp_q;
+            assign wb_a_agu[lane][0] = lo_ram[agu_a_tag[0]];
+            assign wb_a_agu[lane][1] = SHARED_AGU ? 32'd0 : lo_ram[agu_a_tag[1]];
+            assign wb_b_agu[lane][0] = {32'd0, lo_ram[agu_b_tag[0]]};
+            assign wb_b_agu[lane][1] = SHARED_AGU ? 64'd0 : {32'd0, lo_ram[agu_b_tag[1]]};
 `ifndef SYNTHESIS
-                    initial for (int i = 0; i < WB_BANK_DEPTH; i++) begin
-                        agu_a_ram[i] = '0;
-                        agu_b_ram[i] = '0;
-                    end
-`endif
-                    // 83L write / 31L->32H sync SDP BRAM read for AGU P2/P3 32-bit operands.
-                    always_ff @(posedge clk) begin : agu_rw
-                        if (wb_bank_we[lane]) begin
-                            agu_a_ram[w_idx] <= w_lo;
-                            agu_b_ram[w_idx] <= w_lo;
-                        end
-                        agu_a_rdata_q <= agu_a_ram[next_agu_a_tag[a]];
-                        agu_b_rdata_q <= agu_b_ram[next_agu_b_tag[a]];
-                        agu_a_byp_q   <= wb_bank_we[lane] && (w_idx == next_agu_a_tag[a]);
-                        agu_b_byp_q   <= wb_bank_we[lane] && (w_idx == next_agu_b_tag[a]);
-                    end
-                    assign wb_a_agu[lane][a]      = agu_a_rdata_q;
-                    assign wb_b_agu[lane][a]      = {32'd0, agu_b_rdata_q};
-                    assign wb_a_agu_byp_q[lane][a] = agu_a_byp_q;
-                    assign wb_b_agu_byp_q[lane][a] = agu_b_byp_q;
-                end else begin : tie_agu
-                    assign wb_a_agu[lane][a]       = 32'd0;
-                    assign wb_b_agu[lane][a]       = 64'd0;
-                    assign wb_a_agu_byp_q[lane][a] = 1'b0;
-                    assign wb_b_agu_byp_q[lane][a] = 1'b0;
-                end
-            end
-`ifndef SYNTHESIS
-            always_ff @(posedge clk) begin : sim_wb_shadow
-                if (!reset_n) begin
-                    for (int s = 0; s < WB_BANK_DEPTH; s++) begin
-                        sim_wb_data_all[lane][s] <= 64'd0;
-                        sim_wb_fp_all[lane][s]   <= '0;
-                        sim_wb_f_all[lane][s]    <= 25'd0;
-                    end
-                end else if (wb_bank_we[lane]) begin
-                    sim_wb_data_all[lane][w_idx] <= {w_hi, w_lo};
-                    sim_wb_fp_all[lane][w_idx]   <= w_fp;
-                    sim_wb_f_all[lane][w_idx]    <= w_f;
-                end
+            for (genvar s = 0; s < WB_BANK_DEPTH; s++) begin : sim_wb_l1_mon
+                assign sim_wb_data_all[lane][s] = {32'd0, lo_ram[s]};
+                assign sim_wb_fp_all[lane][s]   = fp_hi22_t'('0);
+                assign sim_wb_f_all[lane][s]    = f_ram[s];
             end
 `endif
-        end else begin : async_lutram
-            assign wb_prev_lo_q[lane] = 32'd0;
-            assign wb_prev_hi_q[lane] = 32'd0;
-            assign wb_prev_fp_q[lane] = fp_hi22_t'('0);
-            assign wb_prev_f_q[lane]  = 25'd0;
-            for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : no_byp_p
-                assign wb_a_prev_byp_q[lane][p] = 1'b0;
-                assign wb_b_prev_byp_q[lane][p] = 1'b0;
-                assign wb_f_prev_byp_q[lane][p] = 1'b0;
-            end
-            for (genvar a = 0; a < 2; a++) begin : no_byp_a
-                assign wb_a_agu_byp_q[lane][a] = 1'b0;
-                assign wb_b_agu_byp_q[lane][a] = 1'b0;
-            end
-            (* ram_style = "distributed" *) logic [31:0] lo_ram[WB_BANK_DEPTH];
-            (* ram_style = "distributed" *) logic [24:0] f_ram[WB_BANK_DEPTH];
-            // 83L: single-write-port 128-entry LUTRAM capture of WB lower-32 data and both flag roles.
-            always_ff @(posedge clk) begin : write_wb_lo_f
-                if (wb_bank_we[lane]) begin
-                    lo_ram[w_idx] <= w_lo;
-                    f_ram[w_idx]  <= w_f;
-                end
-            end
-            if (!(WB_LANE1_32BIT && lane == 1)) begin : hi_fp_banks
-                (* ram_style = "distributed" *) logic [31:0] hi_ram[WB_BANK_DEPTH];
-                (* ram_style = "distributed" *) logic [$bits(fp_hi22_t)-1:0] fp_ram[WB_BANK_DEPTH];
-                // 83L: single-write-port 128-entry LUTRAM capture of WB upper-32 data and 22-bit FP sideband.
-                always_ff @(posedge clk) begin : write_wb_hi_fp
-                    if (wb_bank_we[lane]) begin
-                        hi_ram[w_idx] <= w_hi;
-                        fp_ram[w_idx] <= w_fp;
-                    end
-                end
-                for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : wb_hi_preview_reads
-                    if (SINGLE_ALU && p == 1) begin : p1_wb_unused
-                        assign wb_a_preview[lane][p]    = 64'd0;
-                        assign wb_b_preview[lane][p]    = 64'd0;
-                        assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_f_preview[lane][p]    = 25'd0;
-                    end else begin : p_wb_active
-                        assign wb_a_preview[lane][p] = (PORT1_32BIT && p == 1) ?
-                            {32'd0, lo_ram[preview_a_tag[p]]} : {hi_ram[preview_a_tag[p]], lo_ram[preview_a_tag[p]]};
-                        assign wb_b_preview[lane][p] = (p == 2) ? 64'd0 :
-                            (PORT1_32BIT && p == 1) ? {32'd0, lo_ram[preview_b_tag[p]]} :
-                            {hi_ram[preview_b_tag[p]], lo_ram[preview_b_tag[p]]};
-                        assign wb_a_fp_preview[lane][p] = (PORT1_32BIT && p == 1) ?
-                            fp_hi22_t'('0) : fp_hi22_t'(fp_ram[preview_a_tag[p]]);
-                        assign wb_b_fp_preview[lane][p] = (p == 2 || (PORT1_32BIT && p == 1)) ?
-                            fp_hi22_t'('0) : fp_hi22_t'(fp_ram[preview_b_tag[p]]);
-                        assign wb_f_preview[lane][p] = (p == 2) ? 25'd0 : f_ram[preview_f_tag[p]];
-                    end
-                end
-                assign wb_a_agu[lane][0] = lo_ram[agu_a_tag[0]];
-                assign wb_a_agu[lane][1] = SHARED_AGU ? 32'd0 : lo_ram[agu_a_tag[1]];
-                assign wb_b_agu[lane][0] = {32'd0, lo_ram[agu_b_tag[0]]};
-                assign wb_b_agu[lane][1] = SHARED_AGU ? 64'd0 : {32'd0, lo_ram[agu_b_tag[1]]};
-`ifndef SYNTHESIS
-                for (genvar s = 0; s < WB_BANK_DEPTH; s++) begin : sim_wb_hi_mon
-                    assign sim_wb_data_all[lane][s] = {hi_ram[s], lo_ram[s]};
-                    assign sim_wb_fp_all[lane][s]   = fp_hi22_t'(fp_ram[s]);
-                    assign sim_wb_f_all[lane][s]    = f_ram[s];
-                end
-`endif
-            end else begin : lane1_32bit_reads
-                for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : wb_l1_preview_reads
-                    if (SINGLE_ALU && p == 1) begin : p1_wb_l1_unused
-                        assign wb_a_preview[lane][p]    = 64'd0;
-                        assign wb_b_preview[lane][p]    = 64'd0;
-                        assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_f_preview[lane][p]    = 25'd0;
-                    end else begin : p_wb_l1_active
-                        assign wb_a_preview[lane][p]    = {32'd0, lo_ram[preview_a_tag[p]]};
-                        assign wb_b_preview[lane][p]    = (p == 2) ? 64'd0 : {32'd0, lo_ram[preview_b_tag[p]]};
-                        assign wb_a_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_b_fp_preview[lane][p] = fp_hi22_t'('0);
-                        assign wb_f_preview[lane][p]    = (p == 2) ? 25'd0 : f_ram[preview_f_tag[p]];
-                    end
-                end
-                assign wb_a_agu[lane][0] = lo_ram[agu_a_tag[0]];
-                assign wb_a_agu[lane][1] = SHARED_AGU ? 32'd0 : lo_ram[agu_a_tag[1]];
-                assign wb_b_agu[lane][0] = {32'd0, lo_ram[agu_b_tag[0]]};
-                assign wb_b_agu[lane][1] = SHARED_AGU ? 64'd0 : {32'd0, lo_ram[agu_b_tag[1]]};
-`ifndef SYNTHESIS
-                for (genvar s = 0; s < WB_BANK_DEPTH; s++) begin : sim_wb_l1_mon
-                    assign sim_wb_data_all[lane][s] = {32'd0, lo_ram[s]};
-                    assign sim_wb_fp_all[lane][s]   = fp_hi22_t'('0);
-                    assign sim_wb_f_all[lane][s]    = f_ram[s];
-                end
-`endif
-            end
         end
     end
     for (genvar lane = 0; lane < LANES; lane++) begin : init_data_banks
@@ -1003,8 +667,7 @@ module rs_buffer
             f_src_d[row]  = f_src_q[row];
             for (int lane = 0; lane < LANES; lane++) begin
                 initial_owner[lane] = initial_valid[lane] && initial_index[lane] == INDEX_BITS'(row) &&
-                    !resident[row].initialized &&
-                    (NARROW_SOURCE_TAGS || resident[row].tag == initial_tag[lane]);
+                    !resident[row].initialized;
             end
             initialize = |initial_owner;
             // Compare names in parallel with owner selection, before the wide
@@ -1169,7 +832,7 @@ module rs_buffer
                 assert (wb_payload[1].data[63:33] == 31'd0 && wb_payload[1].fp_hi == '0)
                     else $fatal(1, "RS Port-1 WB lane 1 wrote non-zero data[63:33] or fp_hi");
             end
-            if (WB_LANE1_32BIT && eu_bypass1_valid && (EU_BYPASS_FAULT_FREE || eu_bypass1_payload.fault == 0)) begin
+            if (WB_LANE1_32BIT && eu_bypass1_valid) begin
                 assert (eu_bypass1_payload.data[63:32] == 32'd0 && eu_bypass1_payload.fp_hi == '0)
                     else $fatal(1, "RS Port-1 EU bypass 1 produced non-zero data[63:32] or fp_hi");
             end
@@ -1201,87 +864,6 @@ module rs_buffer
                                       resident[row].f.tag[WB_IDX_BITS-1:0] == w_slot &&
                                       resident[row].f.tag != wb_payload[lane].tag))
                                 else $fatal(1, "RS WB LUTRAM slot collision on flags (row %0d)", row);
-                        end
-                    end
-                end
-            end
-            if (SYNC_WB_BANKS) begin
-                localparam int WB_IDX_BITS = (WB_LANES > 1) ? $clog2(WB_LANES) : 1;
-                for (int p = 0; p < PREVIEW_PORTS; p++) begin
-                    int dp;
-                    dp = (p == 0) ? PORT_P0 : (p == 1) ? PORT_P1 : PORT_P4;
-                    if (dispatch_valid_in[dp] && resident[preview_index[p]].valid) begin
-                        if (resident[preview_index[p]].a.ready && a_src_q[preview_index[p]][2]) begin
-                            logic [WB_IDX_BITS-1:0] wl;
-                            logic [63:0] exp_d;
-                            fp_hi22_t exp_fp;
-                            logic [63:0] got_d;
-                            fp_hi22_t got_fp;
-                            wl = a_src_q[preview_index[p]][WB_IDX_BITS-1:0];
-                            exp_d = (PORT1_32BIT && p == 1) ?
-                                {32'd0, sim_wb_data_all[wl][preview_a_tag[p]][31:0]} :
-                                sim_wb_data_all[wl][preview_a_tag[p]];
-                            exp_fp = (PORT1_32BIT && p == 1) ? fp_hi22_t'('0) :
-                                sim_wb_fp_all[wl][preview_a_tag[p]];
-                            got_d = wb_a_prev_byp_q[wl][p] ?
-                                ((PORT1_32BIT && p == 1) ? {32'd0, wb_prev_lo_q[wl]} : {wb_prev_hi_q[wl], wb_prev_lo_q[wl]}) :
-                                wb_a_preview[wl][p];
-                            got_fp = wb_a_prev_byp_q[wl][p] ?
-                                ((PORT1_32BIT && p == 1) ? fp_hi22_t'('0) : wb_prev_fp_q[wl]) :
-                                wb_a_fp_preview[wl][p];
-                            assert (got_d == exp_d && got_fp == exp_fp)
-                                else $fatal(1, "SYNC_WB_BANKS preview[%0d] A mismatch", p);
-                        end
-                        if (p != 2 && resident[preview_index[p]].b.ready && b_src_q[preview_index[p]][2]) begin
-                            logic [WB_IDX_BITS-1:0] wl;
-                            logic [63:0] exp_d, got_d;
-                            fp_hi22_t exp_fp, got_fp;
-                            wl = b_src_q[preview_index[p]][WB_IDX_BITS-1:0];
-                            exp_d = (PORT1_32BIT && p == 1) ?
-                                {32'd0, sim_wb_data_all[wl][preview_b_tag[p]][31:0]} :
-                                sim_wb_data_all[wl][preview_b_tag[p]];
-                            exp_fp = (PORT1_32BIT && p == 1) ? fp_hi22_t'('0) :
-                                sim_wb_fp_all[wl][preview_b_tag[p]];
-                            got_d = wb_b_prev_byp_q[wl][p] ?
-                                ((PORT1_32BIT && p == 1) ? {32'd0, wb_prev_lo_q[wl]} : {wb_prev_hi_q[wl], wb_prev_lo_q[wl]}) :
-                                wb_b_preview[wl][p];
-                            got_fp = wb_b_prev_byp_q[wl][p] ?
-                                ((PORT1_32BIT && p == 1) ? fp_hi22_t'('0) : wb_prev_fp_q[wl]) :
-                                wb_b_fp_preview[wl][p];
-                            assert (got_d == exp_d && got_fp == exp_fp)
-                                else $fatal(1, "SYNC_WB_BANKS preview[%0d] B mismatch", p);
-                        end
-                        if (p != 2 && resident[preview_index[p]].f.ready && f_src_q[preview_index[p]][2]) begin
-                            logic [WB_IDX_BITS-1:0] wl;
-                            logic [24:0] got_f;
-                            wl = f_src_q[preview_index[p]][WB_IDX_BITS-1:0];
-                            got_f = wb_f_prev_byp_q[wl][p] ? wb_prev_f_q[wl] : wb_f_preview[wl][p];
-                            assert (got_f == sim_wb_f_all[wl][preview_f_tag[p]])
-                                else $fatal(1, "SYNC_WB_BANKS preview[%0d] F mismatch", p);
-                        end
-                    end
-                end
-                for (int a = 0; a < (SHARED_AGU ? 1 : 2); a++) begin
-                    int dp;
-                    logic [INDEX_BITS-1:0] ridx;
-                    dp = (a == 0) ? PORT_P2 : PORT_P3;
-                    ridx = dispatch_read_index[dp];
-                    if (dispatch_valid_in[dp] && resident[ridx].valid) begin
-                        if (resident[ridx].a.ready && a_src_q[ridx][2]) begin
-                            logic [WB_IDX_BITS-1:0] wl;
-                            logic [31:0] got_a;
-                            wl = a_src_q[ridx][WB_IDX_BITS-1:0];
-                            got_a = wb_a_agu_byp_q[wl][a] ? wb_prev_lo_q[wl] : wb_a_agu[wl][a];
-                            assert (got_a == sim_wb_data_all[wl][agu_a_tag[a]][31:0])
-                                else $fatal(1, "SYNC_WB_BANKS agu[%0d] A mismatch", a);
-                        end
-                        if (resident[ridx].b.ready && b_src_q[ridx][2]) begin
-                            logic [WB_IDX_BITS-1:0] wl;
-                            logic [63:0] got_b;
-                            wl = b_src_q[ridx][WB_IDX_BITS-1:0];
-                            got_b = wb_b_agu_byp_q[wl][a] ? {32'd0, wb_prev_lo_q[wl]} : wb_b_agu[wl][a];
-                            assert (got_b == {32'd0, sim_wb_data_all[wl][agu_b_tag[a]][31:0]})
-                                else $fatal(1, "SYNC_WB_BANKS agu[%0d] B mismatch", a);
                         end
                     end
                 end
@@ -1352,10 +934,38 @@ module rs_buffer
 
     // 32: resolve Stage-32 AGU operands (P2/P3) with flat 4-bit 16:1 MUXF8
     // selects (or dense 3-bit 8:1 MUXF7 when COMPACT_MUX8=1) folding init/WB banks,
-    // SYNC_WB_BANKS write-first bypasses (`wb_prev_lo_q`), Stage-83 `wb_payload`
-    // and 3-cycle load-hit bypass.
+    // Stage-83 `wb_payload` and 3-cycle load-hit bypass.
     function automatic logic [2:0] dense_src3(input logic [2:0] s);
         return s[2] ? (s[0] ? 3'd2 : 3'd1) : 3'd0;
+    endfunction
+    function automatic logic [31:0] mux_agu_lo32(
+        input logic [3:0] sel4, input logic [2:0] sel3,
+        input logic [31:0] init0, input logic [31:0] init1, input logic [31:0] init2,
+        input logic [31:0] wb0, input logic [31:0] wb1, input logic [31:0] wb2
+    );
+        if (COMPACT_MUX8) begin
+            case (sel3)
+                3'd0:    return init0;
+                3'd1:    return wb0;
+                3'd2:    return wb1;
+                3'd3:    return wb_payload[0].data[31:0];
+                3'd4:    return wb_payload[1].data[31:0];
+                default: return AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : 32'd0;
+            endcase
+        end else begin
+            case (sel4)
+                4'd0:    return init0;
+                4'd1:    return init1;
+                4'd2:    return init2;
+                4'd4:    return wb0;
+                4'd5:    return wb1;
+                4'd6:    return wb2;
+                4'd8:    return wb_payload[0].data[31:0];
+                4'd9:    return wb_payload[1].data[31:0];
+                4'd10:   return wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
+                default: return AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : 32'd0;
+            endcase
+        end
     endfunction
     always_comb begin : agu_operand_reads
         logic [INDEX_BITS-1:0] idx_agu[2];
@@ -1381,33 +991,15 @@ module rs_buffer
             sb_src[a] = b_src_q[idx_agu[a]];
             sel3_a[a] = dense_src3(sa_src[a]);
             sel3_b[a] = dense_src3(sb_src[a]);
-            if (COMPACT_MUX8 && !AGU_LD_BYPASS) begin
-                if (resident[idx_agu[a]].a.ready) begin
-                    if (sa_src[a] == 3'd4 && wb_a_agu_byp_q[0][a])      sel3_a[a] = 3'd5;
-                    else if (sa_src[a] == 3'd5 && wb_a_agu_byp_q[1][a]) sel3_a[a] = 3'd6;
-                end
-                if (resident[idx_agu[a]].b.ready) begin
-                    if (sb_src[a] == 3'd4 && wb_b_agu_byp_q[0][a])      sel3_b[a] = 3'd5;
-                    else if (sb_src[a] == 3'd5 && wb_b_agu_byp_q[1][a]) sel3_b[a] = 3'd6;
-                end
-            end
             ld_a_ok[a] = 1'b0;
             ld_b_ok[a] = 1'b0;
             ld_f_ok[a] = 1'b0;
-            sel_a[a] = (sa_src[a] == 3'd4 && wb_a_agu_byp_q[0][a]) ? 4'd13 :
-                       (sa_src[a] == 3'd5 && wb_a_agu_byp_q[1][a]) ? 4'd14 :
-                       ((WB_LANES > 2) && sa_src[a] == 3'd6 && wb_a_agu_byp_q[(WB_LANES > 2) ? 2 : 0][a]) ? 4'd15 : {1'b0, sa_src[a]};
-            sel_b[a] = (sb_src[a] == 3'd4 && wb_b_agu_byp_q[0][a]) ? 4'd13 :
-                       (sb_src[a] == 3'd5 && wb_b_agu_byp_q[1][a]) ? 4'd14 :
-                       ((WB_LANES > 2) && sb_src[a] == 3'd6 && wb_b_agu_byp_q[(WB_LANES > 2) ? 2 : 0][a]) ? 4'd15 : {1'b0, sb_src[a]};
+            sel_a[a] = {1'b0, sa_src[a]};
+            sel_b[a] = {1'b0, sb_src[a]};
             agu_a_device[a] = resident[idx_agu[a]].a.device;
             if (USE_REG_AGU_BYPASS) begin
                 // 32: registered Stage-31L WB-grant & DCU load-hit bypass selects decouple AGU bypass
                 // from wb_payload.tag -> rs_cam -> 16:1 MUXF8 and rob_wb_accepted.
-                // `sel_a`/`sel_b`/`agu_a_device` switch purely on registered `agu_ld_bypass_*`
-                // (never on late `eu_bypass2_int_valid` / `any_row_wait_will_complete`), because
-                // `agu_ld_bypass_*` is only pulsed when `ready==0 && agu_wb_sel==0`, so a missed
-                // speculative VIPT load sets `agu_*_ready=0` and suppresses AGU capture cleanly.
                 ld_a_ok[a] = AGU_LD_BYPASS && agu_ld_bypass_a[a] && eu_bypass2_int_valid &&
                              src_tag_eq(resident[idx_agu[a]].a.tag, eu_bypass2_int_tag);
                 ld_b_ok[a] = AGU_LD_BYPASS && agu_ld_bypass_b[a] && eu_bypass2_int_valid &&
@@ -1460,60 +1052,12 @@ module rs_buffer
                 end
             end
 
-            if (COMPACT_MUX8) begin
-                case (sel3_a[a])
-                    3'd0:    agu_a_data[a] = init_a_agu[0][a];
-                    3'd1:    agu_a_data[a] = wb_a_agu[0][a];
-                    3'd2:    agu_a_data[a] = wb_a_agu[1][a];
-                    3'd3:    agu_a_data[a] = wb_payload[0].data[31:0];
-                    3'd4:    agu_a_data[a] = wb_payload[1].data[31:0];
-                    3'd5:    agu_a_data[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : wb_prev_lo_q[0];
-                    3'd6:    agu_a_data[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : wb_prev_lo_q[1];
-                    default: agu_a_data[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : 32'd0;
-                endcase
-                case (sel3_b[a])
-                    3'd0:    b_lo[a] = init_b_agu[0][a][31:0];
-                    3'd1:    b_lo[a] = wb_b_agu[0][a][31:0];
-                    3'd2:    b_lo[a] = wb_b_agu[1][a][31:0];
-                    3'd3:    b_lo[a] = wb_payload[0].data[31:0];
-                    3'd4:    b_lo[a] = wb_payload[1].data[31:0];
-                    3'd5:    b_lo[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : wb_prev_lo_q[0];
-                    3'd6:    b_lo[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : wb_prev_lo_q[1];
-                    default: b_lo[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : 32'd0;
-                endcase
-            end else begin
-                case (sel_a[a])
-                    4'd0:    agu_a_data[a] = init_a_agu[0][a];
-                    4'd1:    agu_a_data[a] = init_a_agu[(LANES > 1) ? 1 : 0][a];
-                    4'd2:    agu_a_data[a] = init_a_agu[(LANES > 2) ? 2 : 0][a];
-                    4'd4:    agu_a_data[a] = wb_a_agu[0][a];
-                    4'd5:    agu_a_data[a] = wb_a_agu[1][a];
-                    4'd6:    agu_a_data[a] = wb_a_agu[(WB_LANES > 2) ? 2 : 0][a];
-                    4'd8:    agu_a_data[a] = wb_payload[0].data[31:0];
-                    4'd9:    agu_a_data[a] = wb_payload[1].data[31:0];
-                    4'd10:   agu_a_data[a] = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
-                    4'd11:   agu_a_data[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : 32'd0;
-                    4'd13:   agu_a_data[a] = wb_prev_lo_q[0];
-                    4'd14:   agu_a_data[a] = wb_prev_lo_q[1];
-                    default: agu_a_data[a] = wb_prev_lo_q[(WB_LANES > 2) ? 2 : 0];
-                endcase
-
-                case (sel_b[a])
-                    4'd0:    b_lo[a] = init_b_agu[0][a][31:0];
-                    4'd1:    b_lo[a] = init_b_agu[(LANES > 1) ? 1 : 0][a][31:0];
-                    4'd2:    b_lo[a] = init_b_agu[(LANES > 2) ? 2 : 0][a][31:0];
-                    4'd4:    b_lo[a] = wb_b_agu[0][a][31:0];
-                    4'd5:    b_lo[a] = wb_b_agu[1][a][31:0];
-                    4'd6:    b_lo[a] = wb_b_agu[(WB_LANES > 2) ? 2 : 0][a][31:0];
-                    4'd8:    b_lo[a] = wb_payload[0].data[31:0];
-                    4'd9:    b_lo[a] = wb_payload[1].data[31:0];
-                    4'd10:   b_lo[a] = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
-                    4'd11:   b_lo[a] = AGU_LD_BYPASS ? eu_bypass2_int_data[31:0] : 32'd0;
-                    4'd13:   b_lo[a] = wb_prev_lo_q[0];
-                    4'd14:   b_lo[a] = wb_prev_lo_q[1];
-                    default: b_lo[a] = wb_prev_lo_q[(WB_LANES > 2) ? 2 : 0];
-                endcase
-            end
+            agu_a_data[a] = mux_agu_lo32(sel_a[a], sel3_a[a],
+                init_a_agu[0][a], init_a_agu[(LANES > 1) ? 1 : 0][a], init_a_agu[(LANES > 2) ? 2 : 0][a],
+                wb_a_agu[0][a], wb_a_agu[1][a], wb_a_agu[(WB_LANES > 2) ? 2 : 0][a]);
+            b_lo[a] = mux_agu_lo32(sel_b[a], sel3_b[a],
+                init_b_agu[0][a][31:0], init_b_agu[(LANES > 1) ? 1 : 0][a][31:0], init_b_agu[(LANES > 2) ? 2 : 0][a][31:0],
+                wb_b_agu[0][a][31:0], wb_b_agu[1][a][31:0], wb_b_agu[(WB_LANES > 2) ? 2 : 0][a][31:0]);
             agu_b_data[a] = {32'd0, b_lo[a]};
         end
     end
@@ -1528,17 +1072,16 @@ module rs_buffer
             assign dispatch_control[port] = '0;
         end else begin : active_ctrl_out
             dispatch_control_t control;
-            logic [LANE_BITS-1:0] ctrl_lane_sel;
-            assign ctrl_lane_sel = USE_REGISTERED_CTRL_LANE ? dispatch_control_lane[port] :
-                control_lane_q[dispatch_read_index[port]];
             assign control = (LANES == 1) ? bank_read[0][port] :
-                bank_read[ctrl_lane_sel[(LANES > 1 ? $clog2(LANES) : 1)-1:0]][port];
+                bank_read[dispatch_control_lane[port][(LANES > 1 ? $clog2(LANES) : 1)-1:0]][port];
             always_comb begin
                 dispatch_control[port] = resident[dispatch_read_index[port]].u;
                 dispatch_control[port].a = control.a;
                 dispatch_control[port].b = control.b;
                 dispatch_control[port].size = control.size;
-                dispatch_control[port].mask = control.mask;
+                dispatch_control[port].sb_idx = control.sb_idx;
+                dispatch_control[port].mask = uop_mask_is_eflags(dispatch_control[port].kind) ? control.mask_or_aux : 6'd0;
+                dispatch_control[port].aux  = uop_mask_is_eflags(dispatch_control[port].kind) ? 6'd0 : control.mask_or_aux;
                 dispatch_control[port].required_flags = control.required_flags;
                 dispatch_control[port].high8 = control.high8;
                 dispatch_control[port].counted = control.counted;
@@ -1563,6 +1106,106 @@ module rs_buffer
         return is_local ? {1'b0, wb.local_flags.value, wb.local_flags.valid} :
                           {pack_execution_flags(wb.flags), wb.flag_mask};
     endfunction
+    typedef struct packed {
+        logic [3:0] sel4;
+        logic [2:0] sel3;
+        logic       ready;
+        logic       dev;
+    } preview_sel_t;
+    function automatic preview_sel_t encode_preview_src(
+        input logic row_ready, input logic row_dev, input uop_tag_t row_tag,
+        input logic [2:0] src_q, input logic [WB_LANES-1:0] wb_m,
+        input logic b0_ok, input logic b1_ok, input logic b2_ok, input logic b3_ok
+    );
+        preview_sel_t r;
+        r.sel4  = {1'b0, src_q};
+        r.sel3  = dense_src3(src_q);
+        r.ready = row_ready;
+        r.dev   = row_dev;
+        if (!row_ready) begin
+            if ((WB_LANES > 2) && wb_m[(WB_LANES > 2) ? 2 : 0]) begin
+                r.sel4 = 4'd10; r.ready = 1'b1; r.dev = wb_payload[(WB_LANES > 2) ? 2 : 0].device;
+            end else if (wb_m[1]) begin
+                r.sel4 = 4'd9;  r.sel3 = 3'd4; r.ready = 1'b1; r.dev = wb_payload[1].device;
+            end else if (wb_m[0]) begin
+                r.sel4 = 4'd8;  r.sel3 = 3'd3; r.ready = 1'b1; r.dev = wb_payload[0].device;
+            end else if (b0_ok && src_tag_eq(row_tag, eu_bypass0_payload.tag)) begin
+                r.sel4 = 4'd11; r.sel3 = 3'd5; r.ready = 1'b1; r.dev = eu_bypass0_payload.device;
+            end else if (b1_ok && src_tag_eq(row_tag, eu_bypass1_payload.tag)) begin
+                r.sel4 = 4'd12; r.ready = 1'b1; r.dev = eu_bypass1_payload.device;
+            end else if (b2_ok && src_tag_eq(row_tag, eu_bypass2_payload.tag)) begin
+                r.sel4 = 4'd7;  r.sel3 = 3'd6; r.ready = 1'b1; r.dev = eu_bypass2_payload.device;
+            end else if (b3_ok && src_tag_eq(row_tag, eu_bypass3_payload.tag)) begin
+                r.sel4 = 4'd3;  r.sel3 = 3'd7; r.ready = 1'b1; r.dev = eu_bypass3_payload.device;
+            end
+        end
+        return r;
+    endfunction
+    typedef struct packed {
+        logic [63:0] data;
+        fp_hi22_t    fp_hi;
+    } preview_val_t;
+    function automatic preview_val_t mux_preview_val(
+        input logic [3:0] sel4, input logic [2:0] sel3, input logic only32,
+        input logic [63:0] init0, input logic [63:0] init1, input logic [63:0] init2,
+        input fp_hi22_t ifp0, input fp_hi22_t ifp1, input fp_hi22_t ifp2,
+        input logic [63:0] wb0, input logic [63:0] wb1, input logic [63:0] wb2,
+        input fp_hi22_t wfp0, input fp_hi22_t wfp1, input fp_hi22_t wfp2
+    );
+        logic [31:0] lo, hi;
+        fp_hi22_t fp;
+        if (COMPACT_MUX8) begin
+            case (sel3)
+                3'd0:    begin lo = init0[31:0];                  hi = init0[63:32];                  fp = ifp0; end
+                3'd1:    begin lo = wb0[31:0];                    hi = wb0[63:32];                    fp = wfp0; end
+                3'd2:    begin lo = wb1[31:0];                    hi = wb1[63:32];                    fp = wfp1; end
+                3'd3:    begin lo = wb_payload[0].data[31:0];     hi = wb_payload[0].data[63:32];     fp = wb_payload[0].fp_hi; end
+                3'd4:    begin lo = wb_payload[1].data[31:0];     hi = wb_payload[1].data[63:32];     fp = wb_payload[1].fp_hi; end
+                3'd5:    begin lo = eu_bypass0_payload.data[31:0]; hi = eu_bypass0_payload.data[63:32]; fp = eu_bypass0_payload.fp_hi; end
+                3'd6:    begin lo = eu_bypass2_payload.data[31:0]; hi = eu_bypass2_payload.data[63:32]; fp = eu_bypass2_payload.fp_hi; end
+                default: begin lo = eu_bypass3_payload.data[31:0]; hi = eu_bypass3_payload.data[63:32]; fp = eu_bypass3_payload.fp_hi; end
+            endcase
+        end else begin
+            case (sel4)
+                4'd0:    lo = init0[31:0];
+                4'd1:    lo = init1[31:0];
+                4'd2:    lo = init2[31:0];
+                4'd3:    lo = eu_bypass3_payload.data[31:0];
+                4'd4:    lo = wb0[31:0];
+                4'd5:    lo = wb1[31:0];
+                4'd6:    lo = wb2[31:0];
+                4'd7:    lo = eu_bypass2_payload.data[31:0];
+                4'd8:    lo = wb_payload[0].data[31:0];
+                4'd9:    lo = wb_payload[1].data[31:0];
+                4'd10:   lo = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
+                4'd11:   lo = eu_bypass0_payload.data[31:0];
+                default: lo = eu_bypass1_payload.data[31:0];
+            endcase
+            if (only32) begin
+                hi = 32'd0;
+                fp = fp_hi22_t'('0);
+            end else begin
+                case (sel4)
+                    4'd0:    begin hi = init0[63:32];                                  fp = ifp0; end
+                    4'd1:    begin hi = init1[63:32];                                  fp = ifp1; end
+                    4'd2:    begin hi = init2[63:32];                                  fp = ifp2; end
+                    4'd3:    begin hi = eu_bypass3_payload.data[63:32];                fp = eu_bypass3_payload.fp_hi; end
+                    4'd4:    begin hi = wb0[63:32];                                    fp = wfp0; end
+                    4'd5:    begin hi = wb1[63:32];                                    fp = wfp1; end
+                    4'd6:    begin hi = wb2[63:32];                                    fp = wfp2; end
+                    4'd7:    begin hi = eu_bypass2_payload.data[63:32];                fp = eu_bypass2_payload.fp_hi; end
+                    4'd8:    begin hi = wb_payload[0].data[63:32];                     fp = wb_payload[0].fp_hi; end
+                    4'd9:    begin hi = WB_LANE1_32BIT ? 32'd0 : wb_payload[1].data[63:32];
+                                   fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : wb_payload[1].fp_hi; end
+                    4'd10:   begin hi = wb_payload[(WB_LANES > 2) ? 2 : 0].data[63:32]; fp = wb_payload[(WB_LANES > 2) ? 2 : 0].fp_hi; end
+                    4'd11:   begin hi = eu_bypass0_payload.data[63:32];                fp = eu_bypass0_payload.fp_hi; end
+                    default: begin hi = WB_LANE1_32BIT ? 32'd0 : eu_bypass1_payload.data[63:32];
+                                   fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : eu_bypass1_payload.fp_hi; end
+                endcase
+            end
+        end
+        return '{data: {hi, lo}, fp_hi: fp};
+    endfunction
 
     for (genvar p = 0; p < PREVIEW_PORTS; p++) begin : preview_ports
         if (SINGLE_ALU && p == 1) begin : p1_preview_unused
@@ -1575,139 +1218,42 @@ module rs_buffer
             rs_entry_t row_entry;
             logic [INDEX_BITS-1:0] pidx;
             logic b0_ok, b1_ok, b2_ok, b3_ok;
-            logic [3:0] sel_a, sel_b, sel_f;
-            logic [2:0] sel3_a, sel3_b, sel3_f;
-            logic a_ready, b_ready, f_ready;
-            logic a_dev, b_dev;
-            logic [31:0] a_lo, a_hi, b_lo, b_hi;
-            fp_hi22_t    a_fp, b_fp;
+            preview_sel_t ps_a, ps_b, ps_f;
+            preview_val_t pv_a, pv_b;
             logic [12:0] f_word;
             pidx = preview_index[p];
             row_entry = resident[pidx];
-            b0_ok = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass0_valid && (EU_BYPASS_FAULT_FREE || eu_bypass0_payload.fault == 0);
-            b1_ok = (p != 2 || RS_STD_EU_BYPASS) && !SINGLE_ALU && eu_bypass1_valid && (EU_BYPASS_FAULT_FREE || eu_bypass1_payload.fault == 0);
-            b2_ok = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass2_valid && (EU_BYPASS_FAULT_FREE || eu_bypass2_payload.fault == 0);
-            b3_ok = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass3_valid && (EU_BYPASS_FAULT_FREE || eu_bypass3_payload.fault == 0);
+            b0_ok = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass0_valid;
+            b1_ok = (p != 2 || RS_STD_EU_BYPASS) && !SINGLE_ALU && eu_bypass1_valid;
+            b2_ok = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass2_valid;
+            b3_ok = (p != 2 || RS_STD_EU_BYPASS) && eu_bypass3_valid;
 
-            // Operand A flat 4-bit select (or dense 3-bit MUXF7 when COMPACT_MUX8=1).
-            sel3_a = dense_src3(a_src_q[pidx]);
-            if (row_entry.a.ready) begin
-                sel_a = (a_src_q[pidx] == 3'd4 && wb_a_prev_byp_q[0][p]) ? 4'd13 :
-                        (a_src_q[pidx] == 3'd5 && wb_a_prev_byp_q[1][p]) ? 4'd14 :
-                        ((WB_LANES > 2) && a_src_q[pidx] == 3'd6 && wb_a_prev_byp_q[(WB_LANES > 2) ? 2 : 0][p]) ? 4'd15 : {1'b0, a_src_q[pidx]};
-                if (COMPACT_MUX8 && p == 2 && !RS_STD_EU_BYPASS) begin
-                    if (a_src_q[pidx] == 3'd4 && wb_a_prev_byp_q[0][p])      sel3_a = 3'd5;
-                    else if (a_src_q[pidx] == 3'd5 && wb_a_prev_byp_q[1][p]) sel3_a = 3'd6;
-                end
-                a_ready = 1'b1;
-                a_dev = row_entry.a.device;
-            end else if ((WB_LANES > 2) && wb_match_a[pidx][(WB_LANES > 2) ? 2 : 0]) begin
-                sel_a = 4'd10; a_ready = 1'b1; a_dev = wb_payload[(WB_LANES > 2) ? 2 : 0].device;
-            end else if (wb_match_a[pidx][1]) begin
-                sel_a = 4'd9;  sel3_a = 3'd4; a_ready = 1'b1; a_dev = wb_payload[1].device;
-            end else if (wb_match_a[pidx][0]) begin
-                sel_a = 4'd8;  sel3_a = 3'd3; a_ready = 1'b1; a_dev = wb_payload[0].device;
-            end else if (b0_ok && src_tag_eq(row_entry.a.tag, eu_bypass0_payload.tag)) begin
-                sel_a = 4'd11; sel3_a = 3'd5; a_ready = 1'b1; a_dev = eu_bypass0_payload.device;
-            end else if (b1_ok && src_tag_eq(row_entry.a.tag, eu_bypass1_payload.tag)) begin
-                sel_a = 4'd12; a_ready = 1'b1; a_dev = eu_bypass1_payload.device;
-            end else if (b2_ok && src_tag_eq(row_entry.a.tag, eu_bypass2_payload.tag)) begin
-                sel_a = 4'd7;  sel3_a = 3'd6; a_ready = 1'b1; a_dev = eu_bypass2_payload.device;
-            end else if (b3_ok && src_tag_eq(row_entry.a.tag, eu_bypass3_payload.tag)) begin
-                sel_a = 4'd3;  sel3_a = 3'd7; a_ready = 1'b1; a_dev = eu_bypass3_payload.device;
-            end else begin
-                sel_a = {1'b0, a_src_q[pidx]};
-                a_ready = 1'b0;
-                a_dev = row_entry.a.device;
-            end
-
-            if (COMPACT_MUX8) begin
-                case (sel3_a)
-                    3'd0:    begin a_lo = init_a_preview[0][p][31:0];      a_hi = init_a_preview[0][p][63:32];      a_fp = init_a_fp_preview[0][p]; end
-                    3'd1:    begin a_lo = wb_a_preview[0][p][31:0];        a_hi = wb_a_preview[0][p][63:32];        a_fp = wb_a_fp_preview[0][p]; end
-                    3'd2:    begin a_lo = wb_a_preview[1][p][31:0];        a_hi = wb_a_preview[1][p][63:32];        a_fp = wb_a_fp_preview[1][p]; end
-                    3'd3:    begin a_lo = wb_payload[0].data[31:0];        a_hi = wb_payload[0].data[63:32];        a_fp = wb_payload[0].fp_hi; end
-                    3'd4:    begin a_lo = wb_payload[1].data[31:0];        a_hi = wb_payload[1].data[63:32];        a_fp = wb_payload[1].fp_hi; end
-                    3'd5:    begin
-                        a_lo = (p == 2 && !RS_STD_EU_BYPASS) ? wb_prev_lo_q[0] : eu_bypass0_payload.data[31:0];
-                        a_hi = (p == 2 && !RS_STD_EU_BYPASS) ? wb_prev_hi_q[0] : eu_bypass0_payload.data[63:32];
-                        a_fp = (p == 2 && !RS_STD_EU_BYPASS) ? wb_prev_fp_q[0] : eu_bypass0_payload.fp_hi;
-                    end
-                    3'd6:    begin
-                        a_lo = (p == 2 && !RS_STD_EU_BYPASS) ? wb_prev_lo_q[1] : eu_bypass2_payload.data[31:0];
-                        a_hi = (p == 2 && !RS_STD_EU_BYPASS) ? wb_prev_hi_q[1] : eu_bypass2_payload.data[63:32];
-                        a_fp = (p == 2 && !RS_STD_EU_BYPASS) ? wb_prev_fp_q[1] : eu_bypass2_payload.fp_hi;
-                    end
-                    default: begin a_lo = eu_bypass3_payload.data[31:0];   a_hi = eu_bypass3_payload.data[63:32];   a_fp = eu_bypass3_payload.fp_hi; end
-                endcase
-            end else begin
-                case (sel_a)
-                    4'd0:    a_lo = init_a_preview[0][p][31:0];
-                    4'd1:    a_lo = init_a_preview[(LANES > 1) ? 1 : 0][p][31:0];
-                    4'd2:    a_lo = init_a_preview[(LANES > 2) ? 2 : 0][p][31:0];
-                    4'd3:    a_lo = eu_bypass3_payload.data[31:0];
-                    4'd4:    a_lo = wb_a_preview[0][p][31:0];
-                    4'd5:    a_lo = wb_a_preview[1][p][31:0];
-                    4'd6:    a_lo = wb_a_preview[(WB_LANES > 2) ? 2 : 0][p][31:0];
-                    4'd7:    a_lo = eu_bypass2_payload.data[31:0];
-                    4'd8:    a_lo = wb_payload[0].data[31:0];
-                    4'd9:    a_lo = wb_payload[1].data[31:0];
-                    4'd10:   a_lo = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
-                    4'd11:   a_lo = eu_bypass0_payload.data[31:0];
-                    4'd12:   a_lo = eu_bypass1_payload.data[31:0];
-                    4'd13:   a_lo = wb_prev_lo_q[0];
-                    4'd14:   a_lo = wb_prev_lo_q[1];
-                    default: a_lo = wb_prev_lo_q[(WB_LANES > 2) ? 2 : 0];
-                endcase
-
-                if (PORT1_32BIT && p == 1) begin
-                    a_hi = 32'd0;
-                    a_fp = fp_hi22_t'('0);
-                end else begin
-                    case (sel_a)
-                        4'd0:    begin a_hi = init_a_preview[0][p][63:32];                  a_fp = init_a_fp_preview[0][p]; end
-                        4'd1:    begin a_hi = init_a_preview[(LANES > 1) ? 1 : 0][p][63:32]; a_fp = init_a_fp_preview[(LANES > 1) ? 1 : 0][p]; end
-                        4'd2:    begin a_hi = init_a_preview[(LANES > 2) ? 2 : 0][p][63:32]; a_fp = init_a_fp_preview[(LANES > 2) ? 2 : 0][p]; end
-                        4'd3:    begin a_hi = eu_bypass3_payload.data[63:32];               a_fp = eu_bypass3_payload.fp_hi; end
-                        4'd4:    begin a_hi = wb_a_preview[0][p][63:32];                    a_fp = wb_a_fp_preview[0][p]; end
-                        4'd5:    begin a_hi = wb_a_preview[1][p][63:32];                    a_fp = wb_a_fp_preview[1][p]; end
-                        4'd6:    begin a_hi = wb_a_preview[(WB_LANES > 2) ? 2 : 0][p][63:32]; a_fp = wb_a_fp_preview[(WB_LANES > 2) ? 2 : 0][p]; end
-                        4'd7:    begin a_hi = eu_bypass2_payload.data[63:32];               a_fp = eu_bypass2_payload.fp_hi; end
-                        4'd8:    begin a_hi = wb_payload[0].data[63:32];                    a_fp = wb_payload[0].fp_hi; end
-                        4'd9:    begin a_hi = WB_LANE1_32BIT ? 32'd0 : wb_payload[1].data[63:32];
-                                       a_fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : wb_payload[1].fp_hi; end
-                        4'd10:   begin a_hi = wb_payload[(WB_LANES > 2) ? 2 : 0].data[63:32]; a_fp = wb_payload[(WB_LANES > 2) ? 2 : 0].fp_hi; end
-                        4'd11:   begin a_hi = eu_bypass0_payload.data[63:32];               a_fp = eu_bypass0_payload.fp_hi; end
-                        4'd12:   begin a_hi = WB_LANE1_32BIT ? 32'd0 : eu_bypass1_payload.data[63:32];
-                                       a_fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : eu_bypass1_payload.fp_hi; end
-                        4'd13:   begin a_hi = wb_prev_hi_q[0];                              a_fp = wb_prev_fp_q[0]; end
-                        4'd14:   begin a_hi = WB_LANE1_32BIT ? 32'd0 : wb_prev_hi_q[1];
-                                       a_fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : wb_prev_fp_q[1]; end
-                        default: begin a_hi = wb_prev_hi_q[(WB_LANES > 2) ? 2 : 0];         a_fp = wb_prev_fp_q[(WB_LANES > 2) ? 2 : 0]; end
-                    endcase
-                end
-            end
+            ps_a = encode_preview_src(row_entry.a.ready, row_entry.a.device, row_entry.a.tag,
+                                      a_src_q[pidx], wb_match_a[pidx], b0_ok, b1_ok, b2_ok, b3_ok);
+            pv_a = mux_preview_val(ps_a.sel4, ps_a.sel3, PORT1_32BIT && p == 1,
+                init_a_preview[0][p], init_a_preview[(LANES > 1) ? 1 : 0][p], init_a_preview[(LANES > 2) ? 2 : 0][p],
+                init_a_fp_preview[0][p], init_a_fp_preview[(LANES > 1) ? 1 : 0][p], init_a_fp_preview[(LANES > 2) ? 2 : 0][p],
+                wb_a_preview[0][p], wb_a_preview[1][p], wb_a_preview[(WB_LANES > 2) ? 2 : 0][p],
+                wb_a_fp_preview[0][p], wb_a_fp_preview[1][p], wb_a_fp_preview[(WB_LANES > 2) ? 2 : 0][p]);
 
             preview_entry[p] = row_entry;
-            preview_entry[p].a.ready  = a_ready;
-            preview_entry[p].a.data   = {a_hi, a_lo};
-            preview_entry[p].a.fp_hi  = a_fp;
-            preview_entry[p].a.device = a_dev;
+            preview_entry[p].a.ready  = ps_a.ready;
+            preview_entry[p].a.data   = pv_a.data;
+            preview_entry[p].a.fp_hi  = pv_a.fp_hi;
+            preview_entry[p].a.device = ps_a.dev;
 
-            sel_b = 4'd0; sel3_b = dense_src3(b_src_q[pidx]); b_ready = row_entry.b.ready; b_dev = row_entry.b.device;
-            b_lo = 32'd0; b_hi = 32'd0; b_fp = fp_hi22_t'('0);
-            sel_f = 4'd0; sel3_f = dense_src3(f_src_q[pidx]); f_ready = row_entry.f.ready; f_word = 13'd0;
+            ps_b = '0; pv_b = '0; ps_f = '0; f_word = 13'd0;
 
             if (p != 2) begin
                 if (COMPACT_MUX8) begin
-                    case (sel3_a)
+                    case (ps_a.sel3)
                         3'd3:    preview_entry[p].count_packet = wb_payload[0].count_packet;
                         3'd4:    preview_entry[p].count_packet = wb_payload[1].count_packet;
                         3'd5:    preview_entry[p].count_packet = eu_bypass0_payload.count_packet;
                         default: preview_entry[p].count_packet = row_entry.count_packet;
                     endcase
                 end else begin
-                    case (sel_a)
+                    case (ps_a.sel4)
                         4'd8:    preview_entry[p].count_packet = wb_payload[0].count_packet;
                         4'd9:    preview_entry[p].count_packet = wb_payload[1].count_packet;
                         4'd10:   preview_entry[p].count_packet = wb_payload[(WB_LANES > 2) ? 2 : 0].count_packet;
@@ -1717,117 +1263,19 @@ module rs_buffer
                     endcase
                 end
 
-                if (row_entry.b.ready) begin
-                    sel_b = (b_src_q[pidx] == 3'd4 && wb_b_prev_byp_q[0][p]) ? 4'd13 :
-                            (b_src_q[pidx] == 3'd5 && wb_b_prev_byp_q[1][p]) ? 4'd14 :
-                            ((WB_LANES > 2) && b_src_q[pidx] == 3'd6 && wb_b_prev_byp_q[(WB_LANES > 2) ? 2 : 0][p]) ? 4'd15 : {1'b0, b_src_q[pidx]};
-                    b_ready = 1'b1;
-                    b_dev = row_entry.b.device;
-                end else if ((WB_LANES > 2) && wb_match_b[pidx][(WB_LANES > 2) ? 2 : 0]) begin
-                    sel_b = 4'd10; b_ready = 1'b1; b_dev = wb_payload[(WB_LANES > 2) ? 2 : 0].device;
-                end else if (wb_match_b[pidx][1]) begin
-                    sel_b = 4'd9;  sel3_b = 3'd4; b_ready = 1'b1; b_dev = wb_payload[1].device;
-                end else if (wb_match_b[pidx][0]) begin
-                    sel_b = 4'd8;  sel3_b = 3'd3; b_ready = 1'b1; b_dev = wb_payload[0].device;
-                end else if (b0_ok && src_tag_eq(row_entry.b.tag, eu_bypass0_payload.tag)) begin
-                    sel_b = 4'd11; sel3_b = 3'd5; b_ready = 1'b1; b_dev = eu_bypass0_payload.device;
-                end else if (b1_ok && src_tag_eq(row_entry.b.tag, eu_bypass1_payload.tag)) begin
-                    sel_b = 4'd12; b_ready = 1'b1; b_dev = eu_bypass1_payload.device;
-                end else if (b2_ok && src_tag_eq(row_entry.b.tag, eu_bypass2_payload.tag)) begin
-                    sel_b = 4'd7;  sel3_b = 3'd6; b_ready = 1'b1; b_dev = eu_bypass2_payload.device;
-                end else if (b3_ok && src_tag_eq(row_entry.b.tag, eu_bypass3_payload.tag)) begin
-                    sel_b = 4'd3;  sel3_b = 3'd7; b_ready = 1'b1; b_dev = eu_bypass3_payload.device;
-                end else begin
-                    sel_b = {1'b0, b_src_q[pidx]};
-                    b_ready = 1'b0;
-                    b_dev = row_entry.b.device;
-                end
+                ps_b = encode_preview_src(row_entry.b.ready, row_entry.b.device, row_entry.b.tag,
+                                          b_src_q[pidx], wb_match_b[pidx], b0_ok, b1_ok, b2_ok, b3_ok);
+                pv_b = mux_preview_val(ps_b.sel4, ps_b.sel3, PORT1_32BIT && p == 1,
+                    init_b_preview[0][p], init_b_preview[(LANES > 1) ? 1 : 0][p], init_b_preview[(LANES > 2) ? 2 : 0][p],
+                    init_b_fp_preview[0][p], init_b_fp_preview[(LANES > 1) ? 1 : 0][p], init_b_fp_preview[(LANES > 2) ? 2 : 0][p],
+                    wb_b_preview[0][p], wb_b_preview[1][p], wb_b_preview[(WB_LANES > 2) ? 2 : 0][p],
+                    wb_b_fp_preview[0][p], wb_b_fp_preview[1][p], wb_b_fp_preview[(WB_LANES > 2) ? 2 : 0][p]);
+
+                ps_f = encode_preview_src(row_entry.f.ready, 1'b0, row_entry.f.tag,
+                                          f_src_q[pidx], wb_match_f[pidx], b0_ok, b1_ok, b2_ok, b3_ok);
 
                 if (COMPACT_MUX8) begin
-                    case (sel3_b)
-                        3'd0:    begin b_lo = init_b_preview[0][p][31:0];      b_hi = init_b_preview[0][p][63:32];      b_fp = init_b_fp_preview[0][p]; end
-                        3'd1:    begin b_lo = wb_b_preview[0][p][31:0];        b_hi = wb_b_preview[0][p][63:32];        b_fp = wb_b_fp_preview[0][p]; end
-                        3'd2:    begin b_lo = wb_b_preview[1][p][31:0];        b_hi = wb_b_preview[1][p][63:32];        b_fp = wb_b_fp_preview[1][p]; end
-                        3'd3:    begin b_lo = wb_payload[0].data[31:0];        b_hi = wb_payload[0].data[63:32];        b_fp = wb_payload[0].fp_hi; end
-                        3'd4:    begin b_lo = wb_payload[1].data[31:0];        b_hi = wb_payload[1].data[63:32];        b_fp = wb_payload[1].fp_hi; end
-                        3'd5:    begin b_lo = eu_bypass0_payload.data[31:0];   b_hi = eu_bypass0_payload.data[63:32];   b_fp = eu_bypass0_payload.fp_hi; end
-                        3'd6:    begin b_lo = eu_bypass2_payload.data[31:0];   b_hi = eu_bypass2_payload.data[63:32];   b_fp = eu_bypass2_payload.fp_hi; end
-                        default: begin b_lo = eu_bypass3_payload.data[31:0];   b_hi = eu_bypass3_payload.data[63:32];   b_fp = eu_bypass3_payload.fp_hi; end
-                    endcase
-                end else begin
-                    case (sel_b)
-                        4'd0:    b_lo = init_b_preview[0][p][31:0];
-                        4'd1:    b_lo = init_b_preview[(LANES > 1) ? 1 : 0][p][31:0];
-                        4'd2:    b_lo = init_b_preview[(LANES > 2) ? 2 : 0][p][31:0];
-                        4'd3:    b_lo = eu_bypass3_payload.data[31:0];
-                        4'd4:    b_lo = wb_b_preview[0][p][31:0];
-                        4'd5:    b_lo = wb_b_preview[1][p][31:0];
-                        4'd6:    b_lo = wb_b_preview[(WB_LANES > 2) ? 2 : 0][p][31:0];
-                        4'd7:    b_lo = eu_bypass2_payload.data[31:0];
-                        4'd8:    b_lo = wb_payload[0].data[31:0];
-                        4'd9:    b_lo = wb_payload[1].data[31:0];
-                        4'd10:   b_lo = wb_payload[(WB_LANES > 2) ? 2 : 0].data[31:0];
-                        4'd11:   b_lo = eu_bypass0_payload.data[31:0];
-                        4'd12:   b_lo = eu_bypass1_payload.data[31:0];
-                        4'd13:   b_lo = wb_prev_lo_q[0];
-                        4'd14:   b_lo = wb_prev_lo_q[1];
-                        default: b_lo = wb_prev_lo_q[(WB_LANES > 2) ? 2 : 0];
-                    endcase
-
-                    if (PORT1_32BIT && p == 1) begin
-                        b_hi = 32'd0;
-                        b_fp = fp_hi22_t'('0);
-                    end else begin
-                        case (sel_b)
-                            4'd0:    begin b_hi = init_b_preview[0][p][63:32];                  b_fp = init_b_fp_preview[0][p]; end
-                            4'd1:    begin b_hi = init_b_preview[(LANES > 1) ? 1 : 0][p][63:32]; b_fp = init_b_fp_preview[(LANES > 1) ? 1 : 0][p]; end
-                            4'd2:    begin b_hi = init_b_preview[(LANES > 2) ? 2 : 0][p][63:32]; b_fp = init_b_fp_preview[(LANES > 2) ? 2 : 0][p]; end
-                            4'd3:    begin b_hi = eu_bypass3_payload.data[63:32];               b_fp = eu_bypass3_payload.fp_hi; end
-                            4'd4:    begin b_hi = wb_b_preview[0][p][63:32];                    b_fp = wb_b_fp_preview[0][p]; end
-                            4'd5:    begin b_hi = wb_b_preview[1][p][63:32];                    b_fp = wb_b_fp_preview[1][p]; end
-                            4'd6:    begin b_hi = wb_b_preview[(WB_LANES > 2) ? 2 : 0][p][63:32]; b_fp = wb_b_fp_preview[(WB_LANES > 2) ? 2 : 0][p]; end
-                            4'd7:    begin b_hi = eu_bypass2_payload.data[63:32];               b_fp = eu_bypass2_payload.fp_hi; end
-                            4'd8:    begin b_hi = wb_payload[0].data[63:32];                    b_fp = wb_payload[0].fp_hi; end
-                            4'd9:    begin b_hi = WB_LANE1_32BIT ? 32'd0 : wb_payload[1].data[63:32];
-                                           b_fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : wb_payload[1].fp_hi; end
-                            4'd10:   begin b_hi = wb_payload[(WB_LANES > 2) ? 2 : 0].data[63:32]; b_fp = wb_payload[(WB_LANES > 2) ? 2 : 0].fp_hi; end
-                            4'd11:   begin b_hi = eu_bypass0_payload.data[63:32];               b_fp = eu_bypass0_payload.fp_hi; end
-                            4'd12:   begin b_hi = WB_LANE1_32BIT ? 32'd0 : eu_bypass1_payload.data[63:32];
-                                           b_fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : eu_bypass1_payload.fp_hi; end
-                            4'd13:   begin b_hi = wb_prev_hi_q[0];                              b_fp = wb_prev_fp_q[0]; end
-                            4'd14:   begin b_hi = WB_LANE1_32BIT ? 32'd0 : wb_prev_hi_q[1];
-                                           b_fp = WB_LANE1_32BIT ? fp_hi22_t'('0) : wb_prev_fp_q[1]; end
-                            default: begin b_hi = wb_prev_hi_q[(WB_LANES > 2) ? 2 : 0];         b_fp = wb_prev_fp_q[(WB_LANES > 2) ? 2 : 0]; end
-                        endcase
-                    end
-                end
-
-                if (row_entry.f.ready) begin
-                    sel_f = (f_src_q[pidx] == 3'd4 && wb_f_prev_byp_q[0][p]) ? 4'd13 :
-                            (f_src_q[pidx] == 3'd5 && wb_f_prev_byp_q[1][p]) ? 4'd14 :
-                            ((WB_LANES > 2) && f_src_q[pidx] == 3'd6 && wb_f_prev_byp_q[(WB_LANES > 2) ? 2 : 0][p]) ? 4'd15 : {1'b0, f_src_q[pidx]};
-                    f_ready = 1'b1;
-                end else if ((WB_LANES > 2) && wb_match_f[pidx][(WB_LANES > 2) ? 2 : 0]) begin
-                    sel_f = 4'd10; f_ready = 1'b1;
-                end else if (wb_match_f[pidx][1]) begin
-                    sel_f = 4'd9;  sel3_f = 3'd4; f_ready = 1'b1;
-                end else if (wb_match_f[pidx][0]) begin
-                    sel_f = 4'd8;  sel3_f = 3'd3; f_ready = 1'b1;
-                end else if (b0_ok && src_tag_eq(row_entry.f.tag, eu_bypass0_payload.tag)) begin
-                    sel_f = 4'd11; sel3_f = 3'd5; f_ready = 1'b1;
-                end else if (b1_ok && src_tag_eq(row_entry.f.tag, eu_bypass1_payload.tag)) begin
-                    sel_f = 4'd12; f_ready = 1'b1;
-                end else if (b2_ok && src_tag_eq(row_entry.f.tag, eu_bypass2_payload.tag)) begin
-                    sel_f = 4'd7;  sel3_f = 3'd6; f_ready = 1'b1;
-                end else if (b3_ok && src_tag_eq(row_entry.f.tag, eu_bypass3_payload.tag)) begin
-                    sel_f = 4'd3;  sel3_f = 3'd7; f_ready = 1'b1;
-                end else begin
-                    sel_f = {1'b0, f_src_q[pidx]};
-                    f_ready = 1'b0;
-                end
-
-                if (COMPACT_MUX8) begin
-                    case (sel3_f)
+                    case (ps_f.sel3)
                         3'd0:    f_word = init_f_preview[0][p];
                         3'd1:    f_word = unpack_wb_flags(wb_f_preview[0][p], row_entry.u.flags_local);
                         3'd2:    f_word = unpack_wb_flags(wb_f_preview[1][p], row_entry.u.flags_local);
@@ -1840,7 +1288,7 @@ module rs_buffer
                         default: f_word = extract_wb_flags(eu_bypass3_payload, row_entry.u.flags_local);
                     endcase
                 end else begin
-                    case (sel_f)
+                    case (ps_f.sel4)
                         4'd0:    f_word = init_f_preview[0][p];
                         4'd1:    f_word = init_f_preview[(LANES > 1) ? 1 : 0][p];
                         4'd2:    f_word = init_f_preview[(LANES > 2) ? 2 : 0][p];
@@ -1857,18 +1305,15 @@ module rs_buffer
                         4'd9:    f_word = extract_wb_flags(wb_payload[1], row_entry.u.flags_local);
                         4'd10:   f_word = extract_wb_flags(wb_payload[(WB_LANES > 2) ? 2 : 0], row_entry.u.flags_local);
                         4'd11:   f_word = extract_wb_flags(eu_bypass0_payload, row_entry.u.flags_local);
-                        4'd12:   f_word = extract_wb_flags(eu_bypass1_payload, row_entry.u.flags_local);
-                        4'd13:   f_word = unpack_wb_flags(wb_prev_f_q[0], row_entry.u.flags_local);
-                        4'd14:   f_word = unpack_wb_flags(wb_prev_f_q[1], row_entry.u.flags_local);
-                        default: f_word = unpack_wb_flags(wb_prev_f_q[(WB_LANES > 2) ? 2 : 0], row_entry.u.flags_local);
+                        default: f_word = extract_wb_flags(eu_bypass1_payload, row_entry.u.flags_local);
                     endcase
                 end
 
-                preview_entry[p].b.ready       = b_ready;
-                preview_entry[p].b.data        = {b_hi, b_lo};
-                preview_entry[p].b.fp_hi       = b_fp;
-                preview_entry[p].b.device      = b_dev;
-                preview_entry[p].f.ready       = f_ready;
+                preview_entry[p].b.ready       = ps_b.ready;
+                preview_entry[p].b.data        = pv_b.data;
+                preview_entry[p].b.fp_hi       = pv_b.fp_hi;
+                preview_entry[p].b.device      = ps_b.dev;
+                preview_entry[p].f.ready       = ps_f.ready;
                 preview_entry[p].f.data        = f_word[12:6];
                 preview_entry[p].f.flags_valid = f_word[5:0];
             end else begin
@@ -1881,20 +1326,20 @@ module rs_buffer
         end
 `ifndef SYNTHESIS
         // Simulation check: narrow EU-bypass tag compare matches full 16-bit equality.
-        always_ff @(posedge clk) if (reset_n && !clear && NARROW_SOURCE_TAGS && resident[preview_index[p]].valid) begin
+        always_ff @(posedge clk) if (reset_n && !clear && resident[preview_index[p]].valid) begin
             rs_entry_t re;
             re = resident[preview_index[p]];
-            if (eu_bypass0_valid && (EU_BYPASS_FAULT_FREE || eu_bypass0_payload.fault == 0)) begin
+            if (eu_bypass0_valid) begin
                 if (!re.a.ready) assert (src_tag_eq(re.a.tag, eu_bypass0_payload.tag) == (re.a.tag == eu_bypass0_payload.tag)) else $fatal(1, "Narrow bypass0 A tag mismatch");
                 if (p != 2 && !re.b.ready) assert (src_tag_eq(re.b.tag, eu_bypass0_payload.tag) == (re.b.tag == eu_bypass0_payload.tag)) else $fatal(1, "Narrow bypass0 B tag mismatch");
                 if (p != 2 && !re.f.ready) assert (src_tag_eq(re.f.tag, eu_bypass0_payload.tag) == (re.f.tag == eu_bypass0_payload.tag)) else $fatal(1, "Narrow bypass0 F tag mismatch");
             end
-            if (eu_bypass1_valid && (EU_BYPASS_FAULT_FREE || eu_bypass1_payload.fault == 0)) begin
+            if (eu_bypass1_valid) begin
                 if (!re.a.ready) assert (src_tag_eq(re.a.tag, eu_bypass1_payload.tag) == (re.a.tag == eu_bypass1_payload.tag)) else $fatal(1, "Narrow bypass1 A tag mismatch");
                 if (p != 2 && !re.b.ready) assert (src_tag_eq(re.b.tag, eu_bypass1_payload.tag) == (re.b.tag == eu_bypass1_payload.tag)) else $fatal(1, "Narrow bypass1 B tag mismatch");
                 if (p != 2 && !re.f.ready) assert (src_tag_eq(re.f.tag, eu_bypass1_payload.tag) == (re.f.tag == eu_bypass1_payload.tag)) else $fatal(1, "Narrow bypass1 F tag mismatch");
             end
-            if (eu_bypass2_valid && (EU_BYPASS_FAULT_FREE || eu_bypass2_payload.fault == 0)) begin
+            if (eu_bypass2_valid) begin
                 if (!re.a.ready) assert (src_tag_eq(re.a.tag, eu_bypass2_payload.tag) == (re.a.tag == eu_bypass2_payload.tag)) else $fatal(1, "Narrow bypass2 A tag mismatch");
                 if (p != 2 && !re.b.ready) assert (src_tag_eq(re.b.tag, eu_bypass2_payload.tag) == (re.b.tag == eu_bypass2_payload.tag)) else $fatal(1, "Narrow bypass2 B tag mismatch");
                 if (p != 2 && !re.f.ready) begin
@@ -1904,7 +1349,7 @@ module rs_buffer
                             else $fatal(1, "Load bypass2 drove non-local EFLAGS onto RS flags source");
                 end
             end
-            if (eu_bypass3_valid && (EU_BYPASS_FAULT_FREE || eu_bypass3_payload.fault == 0)) begin
+            if (eu_bypass3_valid) begin
                 if (!re.a.ready) assert (src_tag_eq(re.a.tag, eu_bypass3_payload.tag) == (re.a.tag == eu_bypass3_payload.tag)) else $fatal(1, "Narrow bypass3 A tag mismatch");
                 if (p != 2 && !re.b.ready) assert (src_tag_eq(re.b.tag, eu_bypass3_payload.tag) == (re.b.tag == eu_bypass3_payload.tag)) else $fatal(1, "Narrow bypass3 B tag mismatch");
                 if (p != 2 && !re.f.ready) assert (src_tag_eq(re.f.tag, eu_bypass3_payload.tag) == (re.f.tag == eu_bypass3_payload.tag)) else $fatal(1, "Narrow bypass3 F tag mismatch");

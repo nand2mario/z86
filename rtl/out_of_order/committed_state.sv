@@ -42,8 +42,6 @@ module committed_state
     input  uop_tag_t            segment_prepared_tag,
     input  uop_tag_t            segment_prepared_macro,
     input  logic                segment_code_changed,
-    input  logic                far_branch_valid,
-    input  uop_tag_t            far_branch_tag,
     input  logic                cr0_write_valid,
     input  logic [31:0]         cr0_write_data,
 
@@ -54,9 +52,6 @@ module committed_state
     output logic                debug_shadow_requested,
     output logic                debug_shadow_result,
     output logic                btb_clear,
-    output logic                segment_legacy_valid,
-    output uop_tag_t            segment_legacy_tag,
-    output uop_tag_t            segment_legacy_macro,
     output logic                checkpoint_publish,
     output logic                checkpoint_publish_raw,
     output uop_tag_t            checkpoint_publish_tag,
@@ -81,14 +76,11 @@ module committed_state
     assign unused_context_start = context_start;
     assign u0 = payload0.u;
     assign segment_result = accept0 && is_segment_update(u0.kind, u0.op);
-    assign segment_legacy_valid = accept0 && u0.kind == U_BR && u0.op inside {BR_FAR, BR_IRET, BR_INTERRUPT};
-    assign segment_legacy_tag = payload0.tag;
-    assign segment_legacy_macro = payload0.macrotag;
-    assign shadow_result = accept0 && ((u0.kind == U_SEG && u0.op == SEG_SS_SHADOW) ||
+    assign shadow_result = accept0 && (
         (u0.kind == U_FLAGS && u0.op == FLAGS_STAGE_IRQ && payload0.irq_shadow) ||
         (u0.kind == U_SYSTEM && u0.op == SYSTEM_WRITE_CREG && payload0.irq_shadow));
-    assign debug_shadow_result = accept0 && ((u0.kind == U_SEG && u0.op == SEG_SS_SHADOW) ||
-        (u0.kind == U_SYSTEM && u0.op == SYSTEM_WRITE_CREG && payload0.irq_shadow && payload0.data[3:0] == 4'd8));
+    assign debug_shadow_result = accept0 &&
+        (u0.kind == U_SYSTEM && u0.op == SYSTEM_WRITE_CREG && payload0.irq_shadow && payload0.data[3:0] == 4'd8);
     assign active_cr0 = active_cr0_q;
     assign control_protocol = protocol_q;
     assign task_commit_edge = retire_accept && !retire_publish && task_commit_hit;
@@ -334,9 +326,6 @@ module committed_state
                             segment_prepared_macro == context_macro.tag)
                     else $fatal(1, "Segment retirement lost its AGU owner");
                 end
-                if (segment_legacy_valid)
-                    assert (far_branch_valid && far_branch_tag == payload0.tag)
-                    else $fatal(1, "Far branch retirement lost its selector owner");
                 if (retire_publish) begin
                     interrupt_shadow <= shadow_requested || shadow_result;
                     debug_shadow <= debug_shadow_requested || debug_shadow_result;

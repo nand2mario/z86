@@ -16,6 +16,8 @@
 // → simple_decoder; ID output queue 860 → output_queue (id_output_queue).
 module id
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
+    import z86_uop_pkg::*;
     import z86_microcode_image_pkg::*;
 #(
     parameter int DECODE_WIDTH = z86_pkg::DECODE_WIDTH,
@@ -89,13 +91,7 @@ module id
     input  logic             bac_result_secondary,
     input  bac_result_t      bac_result,
     input  logic [4:0]       rsb_used,
-    input  logic             predictor_clear,
-    input  logic             predictor_train,
-    input  logic             predictor_conditional,
-    input  logic             predictor_taken,
-    input  logic             predictor_mispredict = 1'b0,
-    input  logic [31:0]      predictor_pc,
-    input  logic [31:0]      predictor_target,
+    input  predictor_train_t predictor,
     input  logic             rsb_restore,
     input  logic [10:0]      ghr_restore_val = 11'd0,
     output logic [10:0]      spec_ghr,
@@ -235,13 +231,13 @@ module id
         .consume_taken_lane     (early_take_lane),
         .take_in_window         (early_loop_taken),
         .prediction_enabled,
-        .predictor_clear,
-        .predictor_train,
-        .predictor_conditional,
-        .predictor_taken,
-        .predictor_mispredict,
-        .predictor_pc,
-        .predictor_target,
+        .predictor_clear        (predictor.clear),
+        .predictor_train        (predictor.train),
+        .predictor_conditional  (predictor.conditional),
+        .predictor_taken        (predictor.taken),
+        .predictor_mispredict   (predictor.mispredict),
+        .predictor_pc           (predictor.pc),
+        .predictor_target       (predictor.target),
         .rsb_restore,
         .ghr_restore_val,
         .spec_ghr,
@@ -605,7 +601,7 @@ module id
             stream_active <= !macro_last;
         end
     end
-    id_output_queue #(.LANES(RENAME_LANES), .DECODE_WIDTH(DECODE_WIDTH), .USE_BAC_PRESENT(1'b1)) output_queue (
+    id_output_queue #(.LANES(RENAME_LANES), .DECODE_WIDTH(DECODE_WIDTH)) output_queue (
         .clk,
         .reset_n             (reset_n),
         .clear               (queue_clear),

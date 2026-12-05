@@ -56,10 +56,8 @@ package z86_pkg;
     localparam bit SINGLE_ALU          = 1'b1;
     localparam bit COMPACT_FP_DIV      = 1'b1;
     localparam bit HAS_PARALLEL_IFBR   = 1'b0;
-    localparam bit RS_SYNC_WB_BANKS    = 1'b0;
     localparam bit RS_STD_EU_BYPASS    = 1'b0;
     localparam bit RS_AGU_LD_BYPASS    = 1'b0;
-    localparam bit OMIT_RETRY_DATA     = 1'b1;
     localparam bit STORE_SINGLE_ROTATOR = 1'b1;
     localparam bit L1D_TAG_BRAM        = 1'b1;
     localparam bit SERIAL_CTX_BRAM     = 1'b1;
@@ -95,10 +93,8 @@ package z86_pkg;
     localparam bit SINGLE_ALU          = 1'b0;
     localparam bit COMPACT_FP_DIV      = 1'b0;
     localparam bit HAS_PARALLEL_IFBR   = 1'b1;
-    localparam bit RS_SYNC_WB_BANKS    = 1'b0;
     localparam bit RS_STD_EU_BYPASS    = 1'b1;
     localparam bit RS_AGU_LD_BYPASS    = 1'b1;
-    localparam bit OMIT_RETRY_DATA     = 1'b0;
     localparam bit STORE_SINGLE_ROTATOR = 1'b0;
     localparam bit L1D_TAG_BRAM        = 1'b0;
     localparam bit SERIAL_CTX_BRAM     = 1'b0;
@@ -407,14 +403,12 @@ package z86_pkg;
     localparam logic [4:0] IO_READ = 0, IO_WRITE = 1, IO_WRITE_PAIRED = 2, IO_READ_PAIRED = 3;
     localparam logic [4:0] FLAG_BYTE_XOR_CF = 0, FLAG_BYTE_SET = 1, FLAG_BYTE_EXTRACT = 2;
     localparam logic [4:0] BR_ALWAYS = 16, BR_ABSOLUTE = 17;
-    localparam logic [4:0] BR_FAR = 18;
-    localparam logic [4:0] BR_IRET = 19, BR_INTERRUPT = 20;
     localparam logic [4:0] FLAGS_SNAPSHOT = 0, FLAGS_STAGE = 2, FLAGS_STAGE_IRQ = 3,
         FLAGS_MOV_SYS = 14, FLAGS_OR_SYS = 15, FLAGS_AND_SYS = 16,
         FLAGS_BTS_SYS = 17, FLAGS_BTR_SYS = 18, FLAGS_CMOV_SYS = 19;
     localparam logic [4:0] SEG_WRITE_SS = 18;
     localparam logic [4:0] SEG_WRITE_SELECTOR = 19, SEG_BUILD = 20, SEG_MOVE = 21,
-        SEG_SS_SHADOW = 22, SEG_READ_FIELD = 23, SEG_SYNC_CS_BASE = 24, SEG_SYNC_SASZ = 25;
+        SEG_READ_FIELD = 23, SEG_SYNC_CS_BASE = 24, SEG_SYNC_SASZ = 25;
     // ID's immediate command: bit13 valid, bits12:9 LSeg, bits8:0 field/test.
     localparam int SEG_COMMAND_VALID_BIT = 13;
     // Segment-file records hold the 16-entry P6 LSeg file (0..5 scratch/LINSEG,
@@ -445,9 +439,9 @@ package z86_pkg;
         if (seg inside {[4'd8:4'd13]}) return seg - 4'd8;
         return seg;
     endfunction
-    localparam logic [4:0] SYSTEM_WAIT_CHECK = 0, SYSTEM_FP_SYNC = 1, SYSTEM_STAGE_CR0 = 2;
+    localparam logic [4:0] SYSTEM_STAGE_CR0 = 2;
     localparam logic [4:0] SYSTEM_READ_CREG = 3;
-    localparam logic [4:0] SYSTEM_IRET_BEGIN = 4, SYSTEM_BIND_EVENT = 5, SYSTEM_CHECK_IVT = 6,
+    localparam logic [4:0] SYSTEM_IRET_BEGIN = 4, SYSTEM_CHECK_IVT = 6,
         SYSTEM_SOFT_EVENT = 7, SYSTEM_ELEMENT_BEGIN = 8, SYSTEM_SEQUENCE_END = 9, SYSTEM_MS_COUNT = 10,
         SYSTEM_MS_LOCAL = 11, SYSTEM_WRITE_CREG = 12, SYSTEM_SET_NEXT_IP = 13,
         SYSTEM_FE_SYNC = 14, SYSTEM_LOADMAR = 15, SYSTEM_LOADUAR = 16, SYSTEM_SIGEVENT = 17,
@@ -717,6 +711,32 @@ package z86_pkg;
         logic high8;
     } logical_source_t;
     localparam logic [7:0] LITERAL_ZERO = 0, LITERAL_PAYLOAD = 1;
+    // Type-safe 6-bit non-EFLAGS modifier union for U_FP / U_LD / U_STA / U_STD.
+    // Keeps `uop_t.mask` strictly architectural integer EFLAGS (zero whenever
+    // `!uop_mask_is_eflags(u.kind)`), eliminating silent RAT/flag corruption.
+    typedef union packed {
+        logic [5:0] raw;
+        struct packed {
+            logic       pub_pe;     // bit 5: publish PE on FP_OP_FCC_CLEAR
+            logic       env_reg;    // bit 4: register-env update on FP_OP_FCC_CLEAR
+            logic [3:0] fcc_mask;   // bits 3:0: FCC write mask (bit 0 = FSW OR mode)
+        } fp;
+        struct packed {
+            logic [4:0] rsvd;
+            logic       sexpt_clr_c1; // bit 0: LD_FP_SEXPT16 clears C1
+        } ld;
+        struct packed {
+            logic       rsvd5;
+            logic       fp_inc_top;   // bit 4: FSTA post-increment TOP
+            logic       fp_dp_sub8;   // bit 3: FSTA_SEXPT16_FDP DP-8 offset
+            logic [2:0] rsvd20;
+        } sta;
+        struct packed {
+            logic [2:0] rsvd53;
+            logic [2:0] fp_mode;      // bits 2:0: FP_STD_* packing mode
+        } stdata;
+    } uop_aux_t;
+
     typedef struct packed {
         kind_t kind;
         logical_source_t a, b;
@@ -726,6 +746,7 @@ package z86_pkg;
         logic [1:0] dest_size;
         logic [4:0] op;
         flag_mask_t mask;
+        uop_aux_t   aux;
         logic flags_read, high8, flags_local;
         flag_mask_t required_flags;
         logic [3:0] seg;
@@ -798,7 +819,9 @@ package z86_pkg;
         extraction_t a, b;
         logic [1:0] size;
         logic [4:0] op;
+        logic [3:0] sb_idx;
         flag_mask_t mask;
+        uop_aux_t   aux;
         logic flags_read, flags_local;
         flag_mask_t required_flags;
         logic high8, counted, alloc_line, cache_maint, reg37_write;
@@ -824,6 +847,7 @@ package z86_pkg;
         kind_t kind;
         logic [1:0] size;
         logic [4:0] op;
+        logic [3:0] sb_idx;
         uop_tag_t tag, macrotag;
         logic [31:0] address;
         logic [28:0] next_qword;
@@ -919,8 +943,6 @@ package z86_pkg;
     // US6047369 Figs. 15D–17: constant-count shifts/rotates advertise their
     // statically defined flag subset at rename; dynamic counts advertise 0.
     function automatic flag_mask_t guaranteed_flags(input uop_t u);
-        if (!uop_mask_is_eflags(u.kind))
-            return 6'd0;
         if (u.kind == U_SHIFT) begin
             if (u.b.imm && !u.immediate_rom) begin
                 logic [4:0] sh_n;
@@ -1006,7 +1028,7 @@ package z86_pkg;
             U_DOUBLE_SHIFT:
                 return p.count_packet.valid && (u.flags_local || p.count_packet.size == u.size);
             U_SEG:
-                return u.op inside {[5'd8:5'd13], SEG_SS_SHADOW};
+                return u.op inside {[5'd8:5'd13]};
             U_FP:
                 return u.op inside {FP_OP_MOV, FP_OP_MERGE, FP_OP_FXCH, FP_OP_XORS,
                                     FP_OP_FSW_AND, FP_OP_FSW_WRITE, FP_OP_FCC_CLEAR,
@@ -1025,7 +1047,9 @@ package z86_pkg;
         e.b = '{u.b.size, u.b.high8};
         e.size = u.size;
         e.op = u.op;
+        e.sb_idx = 4'd0;
         e.mask = u.mask;
+        e.aux = u.aux;
         e.flags_read = u.flags_read;
         e.flags_local = u.flags_local;
         e.required_flags = u.required_flags;
@@ -1056,10 +1080,6 @@ package z86_pkg;
         r.kind = u.kind;
         r.dest = is_fp_stack_reg(u.dest) ? 6'(NONE) : u.dest[5:0];
         r.lane = written_lane(u);
-        // IRET has no GPR destination, but retirement needs its operand size
-        // to preserve upper EFLAGS for a word frame. Reuse the otherwise
-        // unused lane size instead of adding storage to every ROB entry.
-        if (u.kind == U_BR && u.op == BR_IRET) r.lane.size = u.size;
         // System descriptor-table STA.LOCK.DSZ64 (GDTR/LDTR/SEG.3 Accessed/Busy RMWs)
         // commits its Store Buffer entry on STA retirement; user STA.LOCK waits for [EOM].
         if (u.kind == U_STA && u.op == MEM_ATOMIC &&
@@ -1184,73 +1204,94 @@ package z86_pkg;
     function automatic logic [31:0] a20(input logic [31:0] p, input logic enable);
         return enable ? p : p & 32'hffefffff;
     endfunction
-    // v16 memory type (doc/specification/cache.md "Memory types"; the P6
-    // MTRR role of US5561814, without registers): write-back RAM below the
-    // platform's cacheable limit except the VGA aperture A0000-BFFFFh, so
-    // the C0000-FFFFFh ROM shadow is cached; everything else is uncached.
-    // Fetch, the DCU and the coherent port all use this one function.
-    function automatic logic l2_cacheable(input logic [31:0] p, input logic [31:0] limit);
-        return p < limit && p[31:17] != 15'h5;
+    // Canonical physical memory region classifiers (single source of truth for
+    // UMA ROM shadow, VGA aperture, low-1MB UC mask, configurable device MMIO,
+    // and L2/L1 WB cacheability — P6 MTRR role of US5561814 without MSRs).
+    typedef struct packed {
+        logic        protect_uma;
+        logic        enable_device_mmio;
+        logic        device_mmio_enable;
+        logic [31:0] device_mmio_base;
+        logic [31:0] device_mmio_mask;
+        logic [31:0] cacheable_limit;
+        logic [15:0] low_1mb_uc_mask;
+    } paddr_cfg_t;
+    typedef struct packed {
+        logic wb_cacheable;
+        logic uc_device;
+        logic mmio_strict;
+        logic uma_rom;
+        logic low_1mb_uc;
+    } paddr_attr_t;
+    function automatic logic is_uma_rom(input logic [31:0] phys);
+        return phys[31:18] == 14'h0003; // [0xC0000, 0xFFFFF]
     endfunction
-
-    // Instruction grammar, macro aliases and pre-allocation metadata.
-    // Macro aliases implemented so far. Shared by the Cuops from one decoded
-    // instruction; these selectors are distinct from RAT physical producers.
-    typedef struct packed {
-        logic operand32;
-        logic stack32;
-        // Explicitly admitted macro data width, independent of operand/address
-        // mode. Initially XADD C0/C1; other families cannot request the D alias.
-        logic data_size_valid;
-        logic [1:0] data_size;
-        logic [2:0] string_bytes;
-        logic [1:0] alu_alias_family;
-        logic [2:0] alu_group;
-        logic [3:0] condition;
-        logic [2:0] opreg;
-        logic opreg_valid;
-        logic [2:0] modreg, modrm;
-        logic modrm_valid;
-        logic modrm_register;
-        // MAR register specifier view, independent of destination OPSZ
-        // for MOVSX/MOVZX and SETcc (US5559974 Figs. 3/4 field extraction).
-        logic modrm_size_valid;
-        logic [1:0] modrm_size;
-        logic [31:0] immediate;
-        logic immediate_valid;
-        logic [15:0] immediate_second;
-        logic immediate_second_valid;
-        // Compiler-derived multi-access effect constraint, not an x86 opcode.
-        logic ram_only_loads;
-        // Code-segment-relative NEXTIP + displacement, before DSZ truncation.
-        logic [31:0] relative_ip;
-        // BAC result retained to avoid adding IP arithmetic to alias expansion.
-        logic [31:0] next_ip;
-        logic [31:0] cs_base;
-        address_t address;
-        logic base_present, index_present;
-        logic [2:0] base, index, segment;
-    } macro_alias_t;
-
-    // US5559974 Fig. 5 UAR 562: raw SRC1/SRC2/DEST bytes, not values.
-    // Authored role/qualifier state preserves donor views and overloaded slots.
-    // Ordinary qualifier[2:0] is the view (upper bits zero); flag roles use
-    // all six bits as a mask. See uop_alias_pkg and microcode/MANUAL.md.
-    typedef struct packed {
-        logic valid;
-        logic [2:0][7:0] selector;
-        logic [2:0][3:0] role;
-        logic [2:0][5:0] qualifier;
-    } micro_alias_t;
-
-    // Combinational UAR readout, shared by the four output alias muxes. Only
-    // micro_alias_t is registered; this decoded view is never ROM/state data.
-    typedef struct packed {
-        logic valid;
-        logic [2:0] usable;
-        logic [2:0][15:0] operand;
-        logic [2:0][1:0] size_alias;
-    } micro_alias_view_t;
+    function automatic logic is_vga_window(input logic [31:0] phys);
+        return phys[31:17] == 15'h0005; // [0xA0000, 0xBFFFF]
+    endfunction
+    function automatic logic is_low_1mb_uc(input logic [31:0] phys, input logic [15:0] mask);
+        return (phys[31:20] == 12'd0) && mask[phys[19:16]];
+    endfunction
+    function automatic logic is_device_mmio(
+        input logic [31:0] phys,
+        input logic        enable,
+        input logic [31:0] base,
+        input logic [31:0] mask
+    );
+        return enable && ((phys & mask) == (base & mask));
+    endfunction
+    // v16 memory type (doc/specification/cache.md "Memory types"): write-back RAM
+    // below the platform's cacheable limit except the VGA aperture A0000-BFFFFh,
+    // so C0000-FFFFFh ROM shadow is cached; everything else is uncached.
+    function automatic logic l2_cacheable(input logic [31:0] p, input logic [31:0] limit);
+        return p < limit && !is_vga_window(p);
+    endfunction
+    function automatic paddr_attr_t classify_paddr(
+        input logic [31:0] phys,
+        input logic        page_pcd,
+        input paddr_cfg_t  cfg
+    );
+        paddr_attr_t a;
+        a.uma_rom      = is_uma_rom(phys);
+        a.low_1mb_uc   = is_low_1mb_uc(phys, cfg.low_1mb_uc_mask);
+        a.mmio_strict  = cfg.enable_device_mmio &&
+            (is_vga_window(phys) ||
+             is_device_mmio(phys, cfg.device_mmio_enable, cfg.device_mmio_base, cfg.device_mmio_mask));
+        a.uc_device    = a.mmio_strict || page_pcd || a.low_1mb_uc;
+        a.wb_cacheable = l2_cacheable(phys, cfg.cacheable_limit);
+        return a;
+    endfunction
+    function automatic logic paddr_span_incompatible(
+        input logic dev0, input logic dev1,
+        input logic uma0, input logic uma1,
+        input logic protect_uma
+    );
+        return (dev0 != dev1) || (protect_uma && (uma0 != uma1));
+    endfunction
+    // Shared 2/4-way tree-PLRU helpers (used by L1I, L1D, and L2 caches).
+    function automatic logic [2:0] plru4_update(
+        input logic [2:0] p,
+        input logic [1:0] w,
+        input bit         two_way
+    );
+        logic [2:0] nxt;
+        nxt = p;
+        if (two_way) begin
+            nxt[0] = ~w[0];
+        end else begin
+            case (w)
+                2'd0: begin nxt[0] = 1'b1; nxt[1] = 1'b1; end
+                2'd1: begin nxt[0] = 1'b1; nxt[1] = 1'b0; end
+                2'd2: begin nxt[0] = 1'b0; nxt[2] = 1'b1; end
+                default: begin nxt[0] = 1'b0; nxt[2] = 1'b0; end
+            endcase
+        end
+        return nxt;
+    endfunction
+    function automatic logic [1:0] plru4_victim(input logic [2:0] p, input bit two_way);
+        if (two_way) return {1'b0, p[0]};
+        else         return p[0] ? {1'b1, p[2]} : {1'b0, p[1]};
+    endfunction
 
     // Current macro admission envelope. Templates retain the existing 72-bit word
     // plus context; this metadata does not describe a second execution encoding.
@@ -1274,700 +1315,69 @@ package z86_pkg;
         logic [1:0] x87_gate; // 0=none, 1=nonwait (#NM), 2=waiting (#NM/#MF)
     } macro_info_t;
 
-    // ID stage 15→16 context. These bits stay with the registered image row;
-    // decoder 2 consumes the resource and fault policy while expanding it.
+    // Inter-cluster packed channel structs (US5721855 Fig. 1 / US5627985 Fig. 2).
+    // Pure signal bundling with zero netlist change.
     typedef struct packed {
-        logic [31:0] pc, target, prediction_target;
-        logic prediction_taken;
-        logic [4:0] count, length, stores, loads;
-        logic serial, md, flags_state, branch, conditional, dynamic, fault_prefix, interrupt_flow;
-        // Streamed frame/IO/string effects use the ordinary SB.
-        logic buffered_stores;
-        logic [1:0] rep_compare;
-        logic [2:0] string_bytes;
-        logic string_source, addr32;
-        logic [1:0] branch_type;
-        logic [4:0] rsb_used;
-        logic [10:0] train_ghr, restore_ghr;
-        logic [10:0] fop11;
-        logic [1:0] x87_gate;
-    } decode_metadata_t;
-
-    // BAC stage-15 transaction (US5721855 Fig. 11a). The token selects the
-    // existing decoder-0 context; decoder 1 increments it on acceptance so an
-    // old response cannot update its replacement MAR. payload is
-    // the signed relative displacement or the absolute immediate target.
-    // kind: 0 nonbranch BTB false mark, 1 relative, 2 indirect, 3 absolute.
-    typedef struct packed {
-        logic [31:0] pc, payload, prediction_target;
-        logic [4:0] length;
-        logic [1:0] kind, token;
-        logic lane2;
-        logic conditional, serial, wide, operand32, near_call, near_ret;
-        logic prediction_enabled, prediction_hit, prediction_taken, rsb_spec_applied;
-        logic fast_spec_valid, fast_early_take, fast_cond;
-    } bac_request_t;
+        logic        valid;
+        logic [31:0] linear;
+        logic [19:0] pfn;
+        logic        large_page;
+        logic        u, w, d, g, pcd, pwt;
+    } tlb_fill_t;
 
     typedef struct packed {
-        logic [31:0] pc, target, relative_ip, prediction_target;
-        logic prediction_taken;
-        logic [4:0] rsb_used;
-        logic [1:0] token;
-        logic lane2;
-    } bac_result_t;
+        logic        valid;
+        logic [31:0] linear;
+        logic        write, dirty, user, nonspec, cancel;
+    } pmh_req_t;
 
     typedef struct packed {
-        logic present, overlength;
-        logic operand32, address32, locked;
-        logic [1:0] rep;
-        logic segment_valid;
-        logic [2:0] segment;
-        logic [3:0] opcode_offset;
-    } prefixes_t;
-
-    // US5630083 Fig. 6: one decoded candidate per retained byte, shared by
-    // both ID lanes. This authored nine-bit encoding is not the patent's
-    // unspecified 13-bit vector layout.
-    typedef struct packed {
-        logic operand32, address32, locked;
-        logic [1:0] rep;
-        logic segment_valid;
-        logic [2:0] segment;
-    } prefix_byte_vector_t;
-
-    function automatic prefix_byte_vector_t decode_prefix_byte(input logic [7:0] value);
-        prefix_byte_vector_t result;
-        result = '0;
-        case (value)
-            8'h26: begin
-                result.segment_valid = 1;
-                result.segment = 0;
-            end
-            8'h2e: begin
-                result.segment_valid = 1;
-                result.segment = 1;
-            end
-            8'h36: begin
-                result.segment_valid = 1;
-                result.segment = 2;
-            end
-            8'h3e: begin
-                result.segment_valid = 1;
-                result.segment = 3;
-            end
-            8'h64: begin
-                result.segment_valid = 1;
-                result.segment = 4;
-            end
-            8'h65: begin
-                result.segment_valid = 1;
-                result.segment = 5;
-            end
-            8'h66: result.operand32 = 1;
-            8'h67: result.address32 = 1;
-            8'hf0: result.locked = 1;
-            8'hf2: result.rep = 1;
-            8'hf3: result.rep = 2;
-            default: ;
-        endcase
-        return result;
-    endfunction
-
-    // US5630083 Fig. 8 / US5559974 Fig. 5: stored byte marks steer the
-    // instruction before ID field extraction. This combinational format
-    // record supplies classification/aliases; it is not a per-uop payload.
-    typedef struct packed {
-        prefixes_t prefixes;
-        logic [7:0] opcode;
-        logic escaped, has_modrm, has_sib;
-        logic [4:0] opcode_end, immediate_offset;
-        logic [2:0] displacement_bytes;
-    } instruction_format_t;
-
-    // US5630083 Fig. 8: byte marks live beside code before the rotator.
-    // The two diagnostic bits are authored: preserve unknown/overlength
-    // rejection without making speculative predecode deliver a CPU fault.
-    typedef struct packed {
-        logic start;
-        logic opcode;
-        logic last;
-        logic unknown;
-        logic overlength;
-    } instruction_byte_mark_t;
-
-    // 7-bit mode-independent per-byte ILD predecode (computed once on L1I fill
-    // and stored in L1I BRAM alongside the 16-byte line, eliminating 16x 256-entry
-    // 1-byte and 0F opcode tables from Stage-13H ild_predecode).
-    typedef enum logic [3:0] {
-        ILD_OP1_NONE    = 4'd0,   // modrm=0, imm=0
-        ILD_OP1_IMM8    = 4'd1,   // modrm=0, imm=1
-        ILD_OP1_IMM16   = 4'd2,   // modrm=0, imm=2 (C2, CA)
-        ILD_OP1_IMM24   = 4'd3,   // modrm=0, imm=3 (C8)
-        ILD_OP1_IMMV    = 4'd4,   // modrm=0, imm=osz
-        ILD_OP1_MOFFS   = 4'd5,   // modrm=0, imm=asz (A0..A3)
-        ILD_OP1_PTR     = 4'd6,   // modrm=0, imm=osz+2 (9A, EA)
-        ILD_OP1_M_NONE  = 4'd7,   // modrm=1, imm=0
-        ILD_OP1_M_IMM8  = 4'd8,   // modrm=1, imm=1
-        ILD_OP1_M_IMMV  = 4'd9,   // modrm=1, imm=osz
-        ILD_OP1_M_F6    = 4'd10,  // modrm=1, F6 (modrm.reg<=1 ? 1 : 0)
-        ILD_OP1_M_F7    = 4'd11,  // modrm=1, F7 (modrm.reg<=1 ? osz : 0)
-        ILD_OP1_ESC0F   = 4'd12,  // 0F escape
-        ILD_OP1_PFX_OTH = 4'd13,  // prefix (26,2E,36,3E,64,65,F0,F2,F3)
-        ILD_OP1_PFX_66  = 4'd14,  // prefix 66
-        ILD_OP1_PFX_67  = 4'd15   // prefix 67
-    } ild_op1_t;
-
-    typedef enum logic [2:0] {
-        ILD_OP2_UNREC   = 3'd0,   // unrecognized 0F second byte
-        ILD_OP2_PLAIN   = 3'd1,   // modrm=0, imm=0
-        ILD_OP2_IMMV    = 3'd2,   // modrm=0, imm=osz (0F 80..8F)
-        ILD_OP2_MODRM   = 3'd3,   // modrm=1, imm=0
-        ILD_OP2_M_IMM8  = 3'd4    // modrm=1, imm=1 (0F A4, AC, BA)
-    } ild_op2_t;
+        logic        valid;
+        logic        fault;
+        logic [15:0] pf_error;
+        logic        spec_defer;
+    } pmh_resp_t;
 
     typedef struct packed {
-        ild_op1_t op1;
-        ild_op2_t op2;
-    } ild_byte_pre_t;
-
-    function automatic ild_byte_pre_t ild_predecode_byte(input logic [7:0] b);
-        ild_byte_pre_t p;
-        // Primary 1-byte opcode / prefix / 0F classification.
-        if (b == 8'h66)
-            p.op1 = ILD_OP1_PFX_66;
-        else if (b == 8'h67)
-            p.op1 = ILD_OP1_PFX_67;
-        else if (b inside {8'h26, 8'h2e, 8'h36, 8'h3e, 8'h64, 8'h65, 8'hf0, 8'hf2, 8'hf3})
-            p.op1 = ILD_OP1_PFX_OTH;
-        else if (b == 8'h0f)
-            p.op1 = ILD_OP1_ESC0F;
-        else if (b == 8'hf6)
-            p.op1 = ILD_OP1_M_F6;
-        else if (b == 8'hf7)
-            p.op1 = ILD_OP1_M_F7;
-        else if (b inside {8'h6b, 8'h80, 8'h82, 8'h83, 8'hc0, 8'hc1, 8'hc6})
-            p.op1 = ILD_OP1_M_IMM8;
-        else if (b inside {8'h69, 8'h81, 8'hc7})
-            p.op1 = ILD_OP1_M_IMMV;
-        else if ((b < 8'h40 && !b[2]) || b[7:4] == 4'h8 || b[7:3] == 5'b11011 ||
-                 b inside {8'h62, 8'h63, 8'hc4, 8'hc5, 8'hd0, 8'hd1, 8'hd2, 8'hd3, 8'hfe, 8'hff})
-            p.op1 = ILD_OP1_M_NONE;
-        else if ((b < 8'h40 && b[2:0] == 3'd4) || b[7:4] == 4'h7 || b[7:3] == 5'b10110 ||
-                 b inside {8'h6a, 8'ha8, 8'hcd, 8'hd4, 8'hd5,
-                           8'he0, 8'he1, 8'he2, 8'he3, 8'he4, 8'he5, 8'he6, 8'he7, 8'heb})
-            p.op1 = ILD_OP1_IMM8;
-        else if ((b < 8'h40 && b[2:0] == 3'd5) || b[7:3] == 5'b10111 ||
-                 b inside {8'h68, 8'ha9, 8'he8, 8'he9})
-            p.op1 = ILD_OP1_IMMV;
-        else if (b inside {8'ha0, 8'ha1, 8'ha2, 8'ha3})
-            p.op1 = ILD_OP1_MOFFS;
-        else if (b inside {8'hc2, 8'hca})
-            p.op1 = ILD_OP1_IMM16;
-        else if (b == 8'hc8)
-            p.op1 = ILD_OP1_IMM24;
-        else if (b inside {8'h9a, 8'hea})
-            p.op1 = ILD_OP1_PTR;
-        else
-            p.op1 = ILD_OP1_NONE;
-
-        // 0F escape second-byte classification.
-        if (b inside {8'ha4, 8'hac, 8'hba})
-            p.op2 = ILD_OP2_M_IMM8;
-        else if (b inside {8'h00, 8'h01, 8'h02, 8'h03,
-                           8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h26,
-                           8'ha3, 8'ha5, 8'hab, 8'had, 8'haf,
-                           8'hb0, 8'hb1, 8'hb2, 8'hb3, 8'hb4, 8'hb5, 8'hb6, 8'hb7,
-                           8'hbb, 8'hbc, 8'hbd, 8'hbe, 8'hbf, 8'hc0, 8'hc1, 8'hc7} ||
-                 b[7:4] inside {4'h4, 4'h9})
-            p.op2 = ILD_OP2_MODRM;
-        else if (b[7:4] == 4'h8)
-            p.op2 = ILD_OP2_IMMV;
-        else if (b inside {8'h06, 8'h08, 8'h09, 8'h0b, 8'hff,
-                           8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35,
-                           8'ha0, 8'ha1, 8'ha2, 8'ha8, 8'ha9, 8'haa} ||
-                 b[7:3] == 5'b11001)
-            p.op2 = ILD_OP2_PLAIN;
-        else
-            p.op2 = ILD_OP2_UNREC;
-        return p;
-    endfunction
-
-    function automatic ild_byte_pre_t [15:0] ild_predecode_line(input logic [127:0] line_data);
-        ild_byte_pre_t [15:0] res;
-        for (int i = 0; i < 16; i++)
-            res[i] = ild_predecode_byte(line_data[i*8 +: 8]);
-        return res;
-    endfunction
-
-    // One stage-12 BTB block lookup accompanies fetched bytes through IFBR.
-    // The ways are resolved inside the BTB: one earliest taken prediction and
-    // byte marks for all matching branches, including not-taken hits. ID can
-    // validate marks without carrying four targets (US5574871 Figs. 6–8).
-    typedef struct packed {
-        logic valid, taken, rsb_spec_applied;
-        logic [3:0] end_offset;
-        logic [31:0] target;
-        logic [10:0] train_ghr, restore_ghr;
-    } btb_prediction_t;
+        logic [3:0]  extent;
+        logic        ready, ready_raw;
+        logic        has_pf, has_replay, attr_bad;
+        logic [15:0] pf_err;
+        logic [31:0] pf_cr2;
+        logic [31:0] resolved_addr;
+        logic [28:0] resolved_next_qword;
+        logic        resolved_dev;
+        logic        dtlb_pcd, dtlb_pwt;
+    } xlate_res_t;
 
     typedef struct packed {
-        logic valid, rsb_spec_applied;
-        logic [31:0] linear_base;
-        logic [3:0] lookup_offset;
-        logic [15:0] hit_marks;
-        logic taken;
-        logic [3:0] end_offset;
-        logic [1:0] kind;
-        logic [31:0] target;
-        logic [10:0] ghr;
-    } btb_block_t;
-
-    // A block result remains usable as the sequential cursor advances. Once
-    // it passes a predicted-taken branch, another lookup must select the next
-    // branch in the block (or confirm there is none).
-    function automatic logic btb_result_covers(input btb_block_t result,
-                                                input logic [31:0] linear_pc);
-        return result.valid &&
-            result.linear_base == {linear_pc[31:4], 4'b0} &&
-            result.lookup_offset <= linear_pc[3:0] &&
-            (!result.taken || result.end_offset >= linear_pc[3:0]);
-    endfunction
+        logic        valid;
+        logic [31:0] addr;
+        logic [31:0] id;
+        logic [63:0] data;
+        logic [7:0]  be;
+        logic        write, bypass, io, wide, alloc;
+    } dcu_req_t;
 
     typedef struct packed {
-        logic [31:0] pc;
-        logic [127:0] bytes;
-        instruction_byte_mark_t [15:0] marks;
-        logic [15:0] page_fault;
-        logic [15:0][3:0] pf_error;
-        btb_block_t [1:0] predictions;
-        logic [4:0] count;
-    } marked_instruction_window_t;
-
-    // Combinational ID steering view, not a stored per-uop record.
-    typedef struct packed {
-        logic [31:0] pc;
-        logic [4:0] length;
-        logic [3:0] opcode_position;
-        logic known, complete, overlength;
-        prefixes_t prefixes;
-    } instruction_view_t;
-
-    typedef enum logic [1:0] {
-        DECODE_NORMAL, DECODE_UNKNOWN, DECODE_OVERLENGTH
-    } decode_diagnostic_t;
-
-    // Both decode lanes refer to the same retained 16-byte ID window.
-    // These are combinational annotations, not copies of instruction bytes.
-    typedef struct packed {
-        logic [4:0] offset, length;
-        logic [3:0] opcode_position;
-        logic valid; // Steering offers a complete instruction or explicit diagnostic.
-        decode_diagnostic_t diagnostic;
-        prefixes_t prefixes;
-        btb_prediction_t prediction;
-        logic fast_hints_valid;
-        logic fast_escaped;
-        logic fast_has_modrm;
-    } decode_lane_t;
-
-    // Pure two-byte opcode ModR/M presence predicate (`opc16 = {b1, b0}` starting at first opcode byte).
-    function automatic logic raw_opc_has_modrm(input logic [15:0] opc16);
-        logic       esc;
-        logic [7:0] op;
-        esc = (opc16[7:0] == 8'h0f);
-        op  = esc ? opc16[15:8] : opc16[7:0];
-        if (esc) begin
-            return (op inside {8'h00, 8'h01, 8'h02, 8'h03,
-                8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h26,
-                8'ha3, 8'ha4, 8'ha5, 8'hab, 8'hac, 8'had, 8'haf,
-                8'hb0, 8'hb1, 8'hb2, 8'hb3, 8'hb4, 8'hb5, 8'hb6, 8'hb7,
-                8'hba, 8'hbb, 8'hbc, 8'hbd, 8'hbe, 8'hbf, 8'hc0, 8'hc1, 8'hc7}) ||
-                (op[7:4] inside {4'h4, 4'h9});
-        end else begin
-            return (op < 8'h40 && !op[2]) ||
-                op[7:4] == 4'h8 || op[7:3] == 5'b11011 ||
-                (op inside {8'h62, 8'h63, 8'h69, 8'h6b, 8'hc0, 8'hc1,
-                    8'hc4, 8'hc5, 8'hc6, 8'hc7, 8'hd0, 8'hd1, 8'hd2, 8'hd3,
-                    8'hf6, 8'hf7, 8'hfe, 8'hff});
-        end
-    endfunction
+        logic        valid;
+        logic [31:0] id;
+        logic [63:0] data;
+    } dcu_resp_t;
 
     typedef struct packed {
-        logic [127:0] bytes;
-        logic [31:0] pc;
-        logic [4:0] count;
-        logic [15:0] page_fault;
-        logic [15:0][3:0] pf_error;
-        prefix_byte_vector_t [15:0] prefix_vectors;
-        decode_lane_t [2:0] lanes;
-    } decode_window_t;
-
-    // Prefix facts precede XLAT lookup (US5559974 Fig. 6). Repeated 66/67
-    // overrides do not toggle the default size; the last segment/REP wins.
-    // This bounded combinational scan is authored, not P6's prefix circuit.
-    function automatic prefixes_t scan_prefixes(input logic [119:0] bytes_in,
-                                               input logic [4:0] available);
-        prefixes_t result;
-        logic leading, is_prefix;
-        logic [7:0] byte_value;
-        result = '0;
-        leading = 1;
-        for (int index = 0; index < 15; index++) begin
-            byte_value = bytes_in[index*8 +: 8];
-            is_prefix = byte_value inside {8'h26, 8'h2e, 8'h36, 8'h3e, 8'h64, 8'h65,
-                8'h66, 8'h67, 8'hf0, 8'hf2, 8'hf3};
-            if (leading && 5'(index) < available) begin
-                if (!is_prefix) begin
-                    result.present = 1;
-                    result.opcode_offset = 4'(index);
-                end else begin
-                    case (byte_value)
-                        8'h66: result.operand32 = 1;
-                        8'h67: result.address32 = 1;
-                        8'hf0: result.locked = 1;
-                        8'hf2: result.rep = 1;
-                        8'hf3: result.rep = 2;
-                        default: begin
-                            result.segment_valid = 1;
-                            case (byte_value)
-                                8'h26: result.segment = 0;
-                                8'h2e: result.segment = 1;
-                                8'h36: result.segment = 2;
-                                8'h3e: result.segment = 3;
-                                8'h64: result.segment = 4;
-                                8'h65: result.segment = 5;
-                                default: result.segment = 3;
-                            endcase
-                        end
-                    endcase
-                end
-            end
-            leading = leading && is_prefix;
-        end
-        result.overlength = leading && available >= 15;
-        return result;
-    endfunction
-
-    // Instruction lengths are bounded to 15 bytes (the input accommodates 31).
-    // Only the last 32-byte block can cross the real-mode code limit. Keep the
-    // length-dependent sum six bits wide, outside the 32-bit IP/target datapath.
-    function automatic logic real_code_extent(
-        input logic [31:0] offset,
-        input logic [4:0] byte_count
-    );
-        logic [5:0] block_end;
-        block_end = {1'b0, offset[4:0]} + {1'b0, byte_count};
-        return byte_count != 0 && offset[31:16] == 0 &&
-            (offset[15:5] != 11'h7ff || block_end <= 6'd32);
-    endfunction
-
-    // General IA-32 code-segment limit check: last instruction byte must neither
-    // exceed CS.limit nor wrap 32-bit EIP past FFFFFFFFh.
-    function automatic logic code_extent_ok(
-        input logic [31:0] offset,
-        input logic [4:0]  byte_count,
-        input logic [31:0] cs_limit
-    );
-        logic [32:0] last_byte;
-        last_byte = {1'b0, offset} + {28'd0, byte_count} - 33'd1;
-        return byte_count != 5'd0 && last_byte <= {1'b0, cs_limit};
-    endfunction
-
-    function automatic macro_info_t decode_macro_header(input decode_metadata_t metadata);
-        macro_info_t header;
-        header = '0;
-        header.pc = metadata.pc;
-        header.count = metadata.count;
-        header.length = metadata.length;
-        header.stores = metadata.stores;
-        header.loads = metadata.loads;
-        header.serial = metadata.serial;
-        header.fault_prefix = metadata.fault_prefix;
-        header.streaming = metadata.dynamic;
-        header.buffered_stores = metadata.buffered_stores;
-        header.rep_compare = metadata.rep_compare;
-        header.string_bytes = metadata.string_bytes;
-        header.string_source = metadata.string_source;
-        header.addr32 = metadata.addr32;
-        header.md = metadata.md;
-        header.flags_state = metadata.flags_state;
-        header.branch = metadata.branch;
-        header.conditional = metadata.conditional;
-        header.branch_type = metadata.branch_type;
-        header.rsb_used = metadata.rsb_used;
-        header.train_ghr = metadata.train_ghr;
-        header.restore_ghr = metadata.restore_ghr;
-        header.direct_target = metadata.target;
-        header.predicted_taken = metadata.prediction_taken;
-        header.predicted_target = metadata.prediction_target;
-        header.fop11 = metadata.fop11;
-        header.x87_gate = metadata.x87_gate;
-        return header;
-    endfunction
-
-    // -------------------------------------------------------------------------
-    // Stage-16L precomputed RAT & fRAT sidebands (eliminates Stage-21H SIMM/ctrl
-    // LUTRAM + row_writer_q mux + 150-line FP opcode decode from RAT critical path).
-    // -------------------------------------------------------------------------
-    localparam logic [7:0] FP_IMM_POP_MARK   = 8'h11,
-                           FP_IMM_PUSH       = 8'h12,
-                           FP_IMM_MARK_DST   = 8'h14,
-                           FP_IMM_PUSH_FBLD  = 8'h1a,
-                           FP_IMM_CHK_ST0    = 8'h24,
-                           FP_IMM_INC_TOP    = 8'h31,
-                           FP_IMM_DEC_TOP    = 8'h32,
-                           FP_IMM_CHK_ST7    = 8'h3c,
-                           FP_IMM_POP_SRC1   = 8'h79,
-                           FP_IMM_FSTP       = 8'h91,
-                           FP_IMM_FREE_POP   = 8'hb1,
-                           FP_IMM_FREE_SLOT  = 8'hb4,
-                           FP_IMM_POP_SRC2   = 8'hb9,
-                           FP_IMM_SYNC_0F4   = 8'hf4;
-
-    localparam logic [7:0] FP_U2_CMP_EF      = 8'h0f,
-                           FP_U2_CLEAR_C1    = 8'h49,
-                           FP_U2_CMP_X87     = 8'h4d,
-                           FP_U2_PUB_PE      = 8'h50,
-                           FP_U2_PUB_PE_C1   = 8'h59,
-                           FP_U2_CMP_EF_POP  = 8'h8f,
-                           FP_U2_FSTA_POP    = 8'hb1,
-                           FP_U2_CLEAR_C1_P  = 8'hc9,
-                           FP_U2_CMP_X87_P   = 8'hcd,
-                           FP_U2_PUB_PE_C1_P = 8'hd9;
-
-    localparam logic [1:0] FP_FCC_WR_NONE    = 2'd0,
-                           FP_FCC_WR_CLR_C1  = 2'd1,
-                           FP_FCC_WR_C1_WB   = 2'd2,
-                           FP_FCC_WR_ALL4_WB = 2'd3;
+        logic                   valid;
+        logic [31:0]            addr;
+        logic [$clog2(NST)-1:0] idx;
+        uop_tag_t               macrotag;
+        logic                   last;
+    } smc_probe_t;
 
     typedef struct packed {
-        flag_mask_t guaranteed_fmask;
-        logic       z24_imm;
-        logic       z16_imm;
-        logic       z8_mid_imm;
-        logic       z8_lo_imm;
-        logic       merge_b_base;
-        logic       merge_b_cs_dep;
-    } rat_int_predec_t;
-
-    typedef struct packed {
-        fp_retire_op_t op;
-        logic [1:0]    fcc_write;
-        logic [3:0]    fcc_wr_mask;
-        logic          env_reg;
-        logic          env_mem;
-        logic          a_stk;
-        logic          b_stk;
-        logic          d_stk;
-        logic          slot_a_is_a;
-        logic          slot_a_is_b;
-        logic          slot_b_is_b;
-        logic          chk_src_b;
-        logic          chk_dst_occ;
-        logic          chk_st0_empty;
-        logic          chk_fxch;
-        logic          pipe_arith_src;
-        logic          pipe_pop_guard;
-        logic          is_merge;
-        logic          is_check_wait;
-        logic          is_cmp_x87;
-    } fp_rat_dec_t;
-
-    typedef struct packed {
-        rat_int_predec_t int_dec;
-        fp_rat_dec_t     fp_dec;
-    } rat_predec_t;
-
-    function automatic rat_int_predec_t compute_rat_int_predec(input uop_t u);
-        rat_int_predec_t r;
-        extraction_t dl_p;
-        logic gpr_partial_b0;
-        logic imm_ok, a_is_zero, a_is_pay, b_is_zero, b_is_pay;
-        logic imm_mov_zero, imm_mov_pay, imm_and_zero, imm_and_pay;
-        logic imm_shr_hi24, imm_shr_hi16;
-        logic imm_hi16_z, imm_mid8_z, imm_lo8_z, imm_hi24_z;
-        dl_p           = written_lane(u);
-        gpr_partial_b0 = (u.dest != 8'(NONE)) && (u.dest < 8'd8) && (dl_p.size < 2'd2) &&
-                         u.b.imm && (u.b.selector == 8'(LITERAL_ZERO));
-        imm_ok       = !u.immediate_rom;
-        a_is_zero    = (u.a.selector == LITERAL_ZERO);
-        a_is_pay     = (u.a.selector == LITERAL_PAYLOAD);
-        b_is_zero    = (u.b.selector == LITERAL_ZERO);
-        b_is_pay     = (u.b.selector == LITERAL_PAYLOAD);
-        imm_hi16_z   = (u.immediate[31:16] == 16'd0);
-        imm_mid8_z   = (u.immediate[15:8]  == 8'd0);
-        imm_lo8_z    = (u.immediate[7:0]   == 8'd0);
-        imm_hi24_z   = imm_hi16_z && imm_mid8_z;
-        imm_mov_zero = (u.kind == U_MOV) && (u.op == 5'd0) && u.a.imm && imm_ok && a_is_zero;
-        imm_mov_pay  = (u.kind == U_MOV) && (u.op == 5'd0) && u.a.imm && imm_ok && a_is_pay;
-        imm_and_zero = (u.kind == U_ALU) && (u.op == ALU_AND) && u.b.imm && imm_ok && b_is_zero;
-        imm_and_pay  = (u.kind == U_ALU) && (u.op == ALU_AND) && u.b.imm && imm_ok && b_is_pay;
-        imm_shr_hi24 = (u.kind == U_SHIFT) && (u.op == 5'd5) && u.b.imm && imm_ok &&
-                       b_is_pay && (u.immediate[4:3] == 2'b11);
-        imm_shr_hi16 = (u.kind == U_SHIFT) && (u.op == 5'd5) && u.b.imm && imm_ok &&
-                       b_is_pay && u.immediate[4];
-        r.guaranteed_fmask = guaranteed_flags(u);
-        r.z24_imm          = imm_mov_zero || imm_and_zero || imm_shr_hi24 ||
-                             ((imm_mov_pay || imm_and_pay) && imm_hi24_z);
-        r.z16_imm          = imm_mov_zero || imm_and_zero || imm_shr_hi16 ||
-                             ((imm_mov_pay || imm_and_pay) && imm_hi16_z);
-        r.z8_mid_imm       = imm_mov_zero || imm_and_zero ||
-                             (imm_mov_pay && imm_mid8_z) || (imm_and_pay && imm_hi24_z);
-        r.z8_lo_imm        = imm_mov_zero || (imm_mov_pay && imm_lo8_z);
-        r.merge_b_base     = gpr_partial_b0 &&
-            ((u.kind == U_MOV && u.op == 5'd0) ||
-             (u.kind == U_SET) ||
-             (u.kind == U_SEXT) ||
-             (u.kind == U_LD && (dl_p.size == 2'd0) &&
-              (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted));
-        r.merge_b_cs_dep   = gpr_partial_b0 && (u.kind == U_LD) && (dl_p.size == 2'd1) &&
-            (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted;
-        return r;
-    endfunction
-
-    function automatic fp_rat_dec_t decode_fp_rat_uop(input uop_t u);
-        fp_rat_dec_t d;
-        logic [7:0] fp_imm8, fp_u2;
-        logic [3:0] fcc_m;
-        fp_imm8 = u.immediate[7:0];
-        fp_u2   = u.immediate[15:8];
-        fcc_m   = 4'd0;
-        d       = '0;
-        d.a_stk = !u.a.imm && is_fp_stack_reg(u.a.selector);
-        d.b_stk = !u.b.imm && is_fp_stack_reg(u.b.selector);
-        d.d_stk = is_fp_stack_reg(u.dest);
-
-        if (u.kind == U_FP) begin
-            d.fcc_write = (fp_u2 == FP_U2_CLEAR_C1 || fp_u2 == FP_U2_CLEAR_C1_P) ? FP_FCC_WR_CLR_C1 : FP_FCC_WR_NONE;
-            d.env_reg   = (u.op != FP_OP_FSW_AND) && u.immediate[16];
-            d.env_mem   = (u.op != FP_OP_FSW_AND) && u.immediate[17];
-            if (d.fcc_write != FP_FCC_WR_NONE) d.fcc_wr_mask = 4'b0010;
-            case (u.op)
-                FP_OP_MOV: begin
-                    case (fp_imm8)
-                        FP_IMM_PUSH, FP_IMM_PUSH_FBLD: begin
-                            d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1; d.chk_src_b = 1'b1;
-                        end
-                        FP_IMM_MARK_DST: begin
-                            d.op = FP_RET_MARK_DST; d.chk_src_b = 1'b1;
-                        end
-                        FP_IMM_POP_MARK: begin
-                            d.op = FP_RET_POP_MARK; d.chk_src_b = 1'b1;
-                        end
-                        FP_IMM_FSTP: begin
-                            d.op = FP_RET_FSTP; d.chk_src_b = 1'b1;
-                        end
-                        FP_IMM_FREE_POP:  d.op = FP_RET_FREE_POP;
-                        FP_IMM_FREE_SLOT: begin d.op = FP_RET_FREE_SLOT; d.slot_a_is_b = 1'b1; end
-                        FP_IMM_INC_TOP:   d.op = FP_RET_INC_TOP;
-                        FP_IMM_DEC_TOP:   d.op = FP_RET_DEC_TOP;
-                        FP_IMM_CHK_ST0:   d.chk_st0_empty = 1'b1;
-                        FP_IMM_CHK_ST7:   d.chk_dst_occ = d.d_stk;
-                        default: ;
-                    endcase
-                end
-                FP_OP_FXCH: begin
-                    if (fp_imm8 == FP_IMM_SYNC_0F4) begin
-                        d.op = FP_RET_SYNC_0F4;
-                    end else begin
-                        d.op = FP_RET_FXCH;
-                        d.slot_b_is_b = 1'b1;
-                        d.chk_fxch = d.env_reg;
-                    end
-                end
-                FP_OP_CHECK:     d.is_check_wait = (u.immediate[1:0] != 2'd0);
-                FP_OP_MERGE:     d.is_merge = 1'b1;
-                FP_OP_FCC_CLEAR: begin
-                    fcc_m         = (u.mask[3:0] == 4'd0 && !u.mask[5]) ? 4'b1111 : u.mask[3:0];
-                    d.env_reg     = u.mask[4];
-                    d.op          = FP_RET_FCC_CLEAR;
-                    d.fcc_write   = (fcc_m == 4'b1111) ? FP_FCC_WR_ALL4_WB :
-                                    (fcc_m != 4'd0 ? FP_FCC_WR_C1_WB : FP_FCC_WR_NONE);
-                    d.fcc_wr_mask = fcc_m;
-                end
-                FP_OP_FSW_AND: begin
-                    d.op = FP_RET_FSW_AND; d.fcc_write = FP_FCC_WR_C1_WB; d.fcc_wr_mask = 4'b0010;
-                end
-                FP_OP_FSW_WRITE: begin
-                    d.op = FP_RET_FSW_WRITE; d.fcc_write = FP_FCC_WR_ALL4_WB; d.fcc_wr_mask = 4'b1111;
-                end
-                FP_OP_FIP_WRITE: d.op = FP_RET_FIP_WRITE;
-                FP_OP_TOP_RESET: d.op = FP_RET_TOP_RESET;
-                FP_OP_EXAMINE: begin
-                    if (u.immediate[18] || u.immediate[19]) begin
-                        d.fcc_write = FP_FCC_WR_ALL4_WB; d.fcc_wr_mask = 4'b1111;
-                    end
-                end
-                FP_OP_MERGE_SE: begin
-                    if (fp_imm8 == FP_IMM_PUSH && d.d_stk) begin
-                        d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1;
-                    end
-                end
-                FP_OP_INSERT_SUB: begin
-                    if (fp_imm8 == FP_IMM_DEC_TOP && fp_u2[7]) d.op = FP_RET_DEC_TOP;
-                    else if (d.d_stk)                          d.op = FP_RET_MARK_DST;
-                end
-                default: begin
-                    if (d.d_stk) d.op = FP_RET_MARK_DST;
-                end
-            endcase
-        end else if (u.kind == U_FP_PIPE) begin
-            d.env_reg        = u.immediate[16];
-            d.env_mem        = u.immediate[17];
-            d.pipe_arith_src = (u.op inside {FP_PIPE_ADD, FP_PIPE_SUB, FP_PIPE_MUL, FP_PIPE_DIV,
-                                             FP_PIPE_SQRT, FP_PIPE_CMP_X87, FP_PIPE_CMP_EF});
-            d.is_cmp_x87     = (u.op == FP_PIPE_CMP_X87);
-            if (u.op == FP_PIPE_CMP_X87 && (fp_u2 inside {FP_U2_CMP_X87, FP_U2_CMP_X87_P})) begin
-                d.fcc_write = FP_FCC_WR_ALL4_WB; d.fcc_wr_mask = 4'b1111;
-            end else if (fp_u2 inside {FP_U2_CLEAR_C1, FP_U2_PUB_PE_C1, FP_U2_CLEAR_C1_P, FP_U2_PUB_PE_C1_P,
-                                       FP_U2_PUB_PE, FP_U2_CMP_EF_POP, FP_U2_CMP_EF}) begin
-                d.fcc_write = FP_FCC_WR_C1_WB; d.fcc_wr_mask = 4'b0010;
-            end
-            if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_PUSH && d.d_stk) begin
-                d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1;
-            end else if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_DEC_TOP && d.d_stk) begin
-                d.op = FP_RET_DEC_TOP;
-            end else if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_POP_SRC1 && fp_u2[7]) begin
-                d.op = d.d_stk ? FP_RET_FSTP : FP_RET_FREE_POP;
-                d.slot_a_is_a = 1'b1;
-                d.pipe_pop_guard = 1'b1;
-            end else if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_POP_SRC2 && fp_u2[7]) begin
-                d.op = FP_RET_FSTP;
-                d.slot_a_is_b = 1'b1;
-                d.pipe_pop_guard = 1'b1;
-            end else if (d.d_stk) begin
-                d.op = FP_RET_MARK_DST;
-                d.pipe_pop_guard = 1'b1;
-            end
-        end else if (u.kind == U_LD && (u.op inside {LD_FP_REAL32, LD_FP_REAL64, LD_FP_MANT64, LD_FP_SEXPT16, LD_FP_SINT16, LD_FP_RAW32, LD_FP_RAW64})) begin
-            d.env_mem = u.high8;
-            if (u.op inside {LD_FP_REAL32, LD_FP_REAL64}) begin
-                d.fcc_write   = d.d_stk ? FP_FCC_WR_CLR_C1 : FP_FCC_WR_C1_WB;
-                d.fcc_wr_mask = 4'b0010;
-                if (d.d_stk) begin
-                    d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1;
-                end
-            end else if (u.op == LD_FP_SEXPT16 && u.mask[0]) begin
-                d.fcc_write = FP_FCC_WR_CLR_C1; d.fcc_wr_mask = 4'b0010;
-            end
-        end else if (u.kind == U_STA && (u.high8 || u.mask[4])) begin
-            d.env_mem = u.high8;
-            if (u.mask[4]) d.op = FP_RET_INC_TOP;
-        end else if (u.kind == U_CHECK_ADDR && u.op == CHECK_SET_FP_DP) begin
-            d.env_reg = 1'b1; d.env_mem = 1'b1;
-        end else if (u.kind == U_STD && u.op[4]) begin
-            if (u.high8) begin
-                d.fcc_write = FP_FCC_WR_C1_WB; d.fcc_wr_mask = 4'b0010;
-            end else if (fp_u2 inside {FP_U2_CLEAR_C1, FP_U2_CLEAR_C1_P}) begin
-                d.fcc_write = FP_FCC_WR_CLR_C1; d.fcc_wr_mask = 4'b0010;
-            end
-            if ((fp_imm8 == FP_IMM_FREE_POP || fp_imm8 == FP_IMM_POP_SRC1) && fp_u2[7])
-                d.op = FP_RET_FREE_POP;
-            else if (fp_imm8 == FP_IMM_FREE_SLOT && fp_u2[7])
-                d.op = FP_RET_FREE_SLOT;
-        end else if (u.kind == U_SELECT && d.d_stk) begin
-            d.env_reg = 1'b1;
-        end
-        return d;
-    endfunction
+        logic                   valid;
+        logic                   hit;
+        logic [$clog2(NST)-1:0] idx;
+        uop_tag_t               macrotag;
+        logic                   last;
+    } smc_resp_t;
 endpackage

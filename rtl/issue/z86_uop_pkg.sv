@@ -5,6 +5,7 @@
 // A name identifies raw encoding bits only; OA/IA/U2/flow guards remain
 // enforced explicitly by issue_pkg.sv and microcode/tools/predecode.py.
 package z86_uop_pkg;
+    import z86_pkg::*;
 
     // -------------------------------------------------------------------------
     // 12-bit Cuop family masks & namespace boundaries
@@ -373,37 +374,381 @@ package z86_uop_pkg;
                            PRE_IMM_DISP_FP_PIPE    = 5'd27;
 
     // -------------------------------------------------------------------------
-    // 619 x87 stack-control immediate[7:0] & U2[7:0] encodings (re-exported from z86_pkg)
+    // Macro aliases, UAR views, Stage 15->16 decode metadata, and BAC packets
+    // (US5559974 Fig. 5; US5721855 Fig. 11a).
     // -------------------------------------------------------------------------
-    localparam logic [7:0] FP_IMM_POP_MARK   = z86_pkg::FP_IMM_POP_MARK,
-                           FP_IMM_PUSH       = z86_pkg::FP_IMM_PUSH,
-                           FP_IMM_MARK_DST   = z86_pkg::FP_IMM_MARK_DST,
-                           FP_IMM_PUSH_FBLD  = z86_pkg::FP_IMM_PUSH_FBLD,
-                           FP_IMM_CHK_ST0    = z86_pkg::FP_IMM_CHK_ST0,
-                           FP_IMM_INC_TOP    = z86_pkg::FP_IMM_INC_TOP,
-                           FP_IMM_DEC_TOP    = z86_pkg::FP_IMM_DEC_TOP,
-                           FP_IMM_CHK_ST7    = z86_pkg::FP_IMM_CHK_ST7,
-                           FP_IMM_POP_SRC1   = z86_pkg::FP_IMM_POP_SRC1,
-                           FP_IMM_FSTP       = z86_pkg::FP_IMM_FSTP,
-                           FP_IMM_FREE_POP   = z86_pkg::FP_IMM_FREE_POP,
-                           FP_IMM_FREE_SLOT  = z86_pkg::FP_IMM_FREE_SLOT,
-                           FP_IMM_POP_SRC2   = z86_pkg::FP_IMM_POP_SRC2,
-                           FP_IMM_SYNC_0F4   = z86_pkg::FP_IMM_SYNC_0F4;
+    typedef struct packed {
+        logic operand32;
+        logic stack32;
+        logic data_size_valid;
+        logic [1:0] data_size;
+        logic [2:0] string_bytes;
+        logic [1:0] alu_alias_family;
+        logic [2:0] alu_group;
+        logic [3:0] condition;
+        logic [2:0] opreg;
+        logic opreg_valid;
+        logic [2:0] modreg, modrm;
+        logic modrm_valid;
+        logic modrm_register;
+        logic modrm_size_valid;
+        logic [1:0] modrm_size;
+        logic [31:0] immediate;
+        logic immediate_valid;
+        logic [15:0] immediate_second;
+        logic immediate_second_valid;
+        logic ram_only_loads;
+        logic [31:0] relative_ip;
+        logic [31:0] next_ip;
+        logic [31:0] cs_base;
+        address_t address;
+        logic base_present, index_present;
+        logic [2:0] base, index, segment;
+    } macro_alias_t;
 
-    localparam logic [7:0] FP_U2_CMP_EF      = z86_pkg::FP_U2_CMP_EF,
-                           FP_U2_CLEAR_C1    = z86_pkg::FP_U2_CLEAR_C1,
-                           FP_U2_CMP_X87     = z86_pkg::FP_U2_CMP_X87,
-                           FP_U2_PUB_PE      = z86_pkg::FP_U2_PUB_PE,
-                           FP_U2_PUB_PE_C1   = z86_pkg::FP_U2_PUB_PE_C1,
-                           FP_U2_CMP_EF_POP  = z86_pkg::FP_U2_CMP_EF_POP,
-                           FP_U2_FSTA_POP    = z86_pkg::FP_U2_FSTA_POP,
-                           FP_U2_CLEAR_C1_P  = z86_pkg::FP_U2_CLEAR_C1_P,
-                           FP_U2_CMP_X87_P   = z86_pkg::FP_U2_CMP_X87_P,
-                           FP_U2_PUB_PE_C1_P = z86_pkg::FP_U2_PUB_PE_C1_P;
+    typedef struct packed {
+        logic valid;
+        logic [2:0][7:0] selector;
+        logic [2:0][3:0] role;
+        logic [2:0][5:0] qualifier;
+    } micro_alias_t;
 
-    localparam logic [1:0] FP_FCC_WR_NONE    = z86_pkg::FP_FCC_WR_NONE,
-                           FP_FCC_WR_CLR_C1  = z86_pkg::FP_FCC_WR_CLR_C1,
-                           FP_FCC_WR_C1_WB   = z86_pkg::FP_FCC_WR_C1_WB,
-                           FP_FCC_WR_ALL4_WB = z86_pkg::FP_FCC_WR_ALL4_WB;
+    typedef struct packed {
+        logic valid;
+        logic [2:0] usable;
+        logic [2:0][15:0] operand;
+        logic [2:0][1:0] size_alias;
+    } micro_alias_view_t;
+
+    typedef struct packed {
+        logic [31:0] pc, target, prediction_target;
+        logic prediction_taken;
+        logic [4:0] count, length, stores, loads;
+        logic serial, md, flags_state, branch, conditional, dynamic, fault_prefix, interrupt_flow;
+        logic buffered_stores;
+        logic [1:0] rep_compare;
+        logic [2:0] string_bytes;
+        logic string_source, addr32;
+        logic [1:0] branch_type;
+        logic [4:0] rsb_used;
+        logic [10:0] train_ghr, restore_ghr;
+        logic [10:0] fop11;
+        logic [1:0] x87_gate;
+    } decode_metadata_t;
+
+    typedef struct packed {
+        logic [31:0] pc, payload, prediction_target;
+        logic [4:0] length;
+        logic [1:0] kind, token;
+        logic lane2;
+        logic conditional, serial, wide, operand32, near_call, near_ret;
+        logic prediction_enabled, prediction_hit, prediction_taken, rsb_spec_applied;
+        logic fast_spec_valid, fast_early_take, fast_cond;
+    } bac_request_t;
+
+    typedef struct packed {
+        logic [31:0] pc, target, relative_ip, prediction_target;
+        logic prediction_taken;
+        logic [4:0] rsb_used;
+        logic [1:0] token;
+        logic lane2;
+    } bac_result_t;
+
+    function automatic macro_info_t decode_macro_header(input decode_metadata_t metadata);
+        macro_info_t header;
+        header = '0;
+        header.pc = metadata.pc;
+        header.count = metadata.count;
+        header.length = metadata.length;
+        header.stores = metadata.stores;
+        header.loads = metadata.loads;
+        header.serial = metadata.serial;
+        header.fault_prefix = metadata.fault_prefix;
+        header.streaming = metadata.dynamic;
+        header.buffered_stores = metadata.buffered_stores;
+        header.rep_compare = metadata.rep_compare;
+        header.string_bytes = metadata.string_bytes;
+        header.string_source = metadata.string_source;
+        header.addr32 = metadata.addr32;
+        header.md = metadata.md;
+        header.flags_state = metadata.flags_state;
+        header.branch = metadata.branch;
+        header.conditional = metadata.conditional;
+        header.branch_type = metadata.branch_type;
+        header.rsb_used = metadata.rsb_used;
+        header.train_ghr = metadata.train_ghr;
+        header.restore_ghr = metadata.restore_ghr;
+        header.direct_target = metadata.target;
+        header.predicted_taken = metadata.prediction_taken;
+        header.predicted_target = metadata.prediction_target;
+        header.fop11 = metadata.fop11;
+        header.x87_gate = metadata.x87_gate;
+        return header;
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // 619 x87 stack-control immediate[7:0], U2[7:0] & Stage-16L RAT/fRAT predecode
+    // -------------------------------------------------------------------------
+    localparam logic [7:0] FP_IMM_POP_MARK   = 8'h11,
+                           FP_IMM_PUSH       = 8'h12,
+                           FP_IMM_MARK_DST   = 8'h14,
+                           FP_IMM_PUSH_FBLD  = 8'h1a,
+                           FP_IMM_CHK_ST0    = 8'h24,
+                           FP_IMM_INC_TOP    = 8'h31,
+                           FP_IMM_DEC_TOP    = 8'h32,
+                           FP_IMM_CHK_ST7    = 8'h3c,
+                           FP_IMM_POP_SRC1   = 8'h79,
+                           FP_IMM_FSTP       = 8'h91,
+                           FP_IMM_FREE_POP   = 8'hb1,
+                           FP_IMM_FREE_SLOT  = 8'hb4,
+                           FP_IMM_POP_SRC2   = 8'hb9,
+                           FP_IMM_SYNC_0F4   = 8'hf4;
+
+    localparam logic [7:0] FP_U2_CMP_EF      = 8'h0f,
+                           FP_U2_CLEAR_C1    = 8'h49,
+                           FP_U2_CMP_X87     = 8'h4d,
+                           FP_U2_PUB_PE      = 8'h50,
+                           FP_U2_PUB_PE_C1   = 8'h59,
+                           FP_U2_CMP_EF_POP  = 8'h8f,
+                           FP_U2_FSTA_POP    = 8'hb1,
+                           FP_U2_CLEAR_C1_P  = 8'hc9,
+                           FP_U2_CMP_X87_P   = 8'hcd,
+                           FP_U2_PUB_PE_C1_P = 8'hd9;
+
+    localparam logic [1:0] FP_FCC_WR_NONE    = 2'd0,
+                           FP_FCC_WR_CLR_C1  = 2'd1,
+                           FP_FCC_WR_C1_WB   = 2'd2,
+                           FP_FCC_WR_ALL4_WB = 2'd3;
+
+    typedef struct packed {
+        flag_mask_t guaranteed_fmask;
+        logic       z24_imm;
+        logic       z16_imm;
+        logic       z8_mid_imm;
+        logic       z8_lo_imm;
+        logic       merge_b_base;
+        logic       merge_b_cs_dep;
+    } rat_int_predec_t;
+
+    typedef struct packed {
+        fp_retire_op_t op;
+        logic [1:0]    fcc_write;
+        logic [3:0]    fcc_wr_mask;
+        logic          env_reg;
+        logic          env_mem;
+        logic          a_stk;
+        logic          b_stk;
+        logic          d_stk;
+        logic          slot_a_is_a;
+        logic          slot_a_is_b;
+        logic          slot_b_is_b;
+        logic          chk_src_b;
+        logic          chk_dst_occ;
+        logic          chk_st0_empty;
+        logic          chk_fxch;
+        logic          pipe_arith_src;
+        logic          pipe_pop_guard;
+        logic          is_merge;
+        logic          is_check_wait;
+        logic          is_cmp_x87;
+    } fp_rat_dec_t;
+
+    typedef struct packed {
+        rat_int_predec_t int_dec;
+        fp_rat_dec_t     fp_dec;
+    } rat_predec_t;
+
+    function automatic rat_int_predec_t compute_rat_int_predec(input uop_t u);
+        rat_int_predec_t r;
+        extraction_t dl_p;
+        logic gpr_partial_b0;
+        logic imm_ok, a_is_zero, a_is_pay, b_is_zero, b_is_pay;
+        logic imm_mov_zero, imm_mov_pay, imm_and_zero, imm_and_pay;
+        logic imm_shr_hi24, imm_shr_hi16;
+        logic imm_hi16_z, imm_mid8_z, imm_lo8_z, imm_hi24_z;
+        dl_p           = written_lane(u);
+        gpr_partial_b0 = (u.dest != 8'(NONE)) && (u.dest < 8'd8) && (dl_p.size < 2'd2) &&
+                         u.b.imm && (u.b.selector == 8'(LITERAL_ZERO));
+        imm_ok       = !u.immediate_rom;
+        a_is_zero    = (u.a.selector == LITERAL_ZERO);
+        a_is_pay     = (u.a.selector == LITERAL_PAYLOAD);
+        b_is_zero    = (u.b.selector == LITERAL_ZERO);
+        b_is_pay     = (u.b.selector == LITERAL_PAYLOAD);
+        imm_hi16_z   = (u.immediate[31:16] == 16'd0);
+        imm_mid8_z   = (u.immediate[15:8]  == 8'd0);
+        imm_lo8_z    = (u.immediate[7:0]   == 8'd0);
+        imm_hi24_z   = imm_hi16_z && imm_mid8_z;
+        imm_mov_zero = (u.kind == U_MOV) && (u.op == 5'd0) && u.a.imm && imm_ok && a_is_zero;
+        imm_mov_pay  = (u.kind == U_MOV) && (u.op == 5'd0) && u.a.imm && imm_ok && a_is_pay;
+        imm_and_zero = (u.kind == U_ALU) && (u.op == ALU_AND) && u.b.imm && imm_ok && b_is_zero;
+        imm_and_pay  = (u.kind == U_ALU) && (u.op == ALU_AND) && u.b.imm && imm_ok && b_is_pay;
+        imm_shr_hi24 = (u.kind == U_SHIFT) && (u.op == 5'd5) && u.b.imm && imm_ok &&
+                       b_is_pay && (u.immediate[4:3] == 2'b11);
+        imm_shr_hi16 = (u.kind == U_SHIFT) && (u.op == 5'd5) && u.b.imm && imm_ok &&
+                       b_is_pay && u.immediate[4];
+        r.guaranteed_fmask = guaranteed_flags(u);
+        r.z24_imm          = imm_mov_zero || imm_and_zero || imm_shr_hi24 ||
+                             ((imm_mov_pay || imm_and_pay) && imm_hi24_z);
+        r.z16_imm          = imm_mov_zero || imm_and_zero || imm_shr_hi16 ||
+                             ((imm_mov_pay || imm_and_pay) && imm_hi16_z);
+        r.z8_mid_imm       = imm_mov_zero || imm_and_zero ||
+                             (imm_mov_pay && imm_mid8_z) || (imm_and_pay && imm_hi24_z);
+        r.z8_lo_imm        = imm_mov_zero || (imm_mov_pay && imm_lo8_z);
+        r.merge_b_base     = gpr_partial_b0 &&
+            ((u.kind == U_MOV && u.op == 5'd0) ||
+             (u.kind == U_SET) ||
+             (u.kind == U_SEXT) ||
+             (u.kind == U_LD && (dl_p.size == 2'd0) &&
+              (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted));
+        r.merge_b_cs_dep   = gpr_partial_b0 && (u.kind == U_LD) && (dl_p.size == 2'd1) &&
+            (u.op inside {LD_READ, LD_RMW, LD_RAM_ONLY}) && !u.address_counted;
+        return r;
+    endfunction
+
+    function automatic fp_rat_dec_t decode_fp_rat_uop(input uop_t u);
+        fp_rat_dec_t d;
+        logic [7:0] fp_imm8, fp_u2;
+        logic [3:0] fcc_m;
+        fp_imm8 = u.immediate[7:0];
+        fp_u2   = u.immediate[15:8];
+        fcc_m   = 4'd0;
+        d       = '0;
+        d.a_stk = !u.a.imm && is_fp_stack_reg(u.a.selector);
+        d.b_stk = !u.b.imm && is_fp_stack_reg(u.b.selector);
+        d.d_stk = is_fp_stack_reg(u.dest);
+
+        if (u.kind == U_FP) begin
+            d.fcc_write = (fp_u2 == FP_U2_CLEAR_C1 || fp_u2 == FP_U2_CLEAR_C1_P) ? FP_FCC_WR_CLR_C1 : FP_FCC_WR_NONE;
+            d.env_reg   = (u.op != FP_OP_FSW_AND) && u.immediate[16];
+            d.env_mem   = (u.op != FP_OP_FSW_AND) && u.immediate[17];
+            if (d.fcc_write != FP_FCC_WR_NONE) d.fcc_wr_mask = 4'b0010;
+            case (u.op)
+                FP_OP_MOV: begin
+                    case (fp_imm8)
+                        FP_IMM_PUSH, FP_IMM_PUSH_FBLD: begin
+                            d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1; d.chk_src_b = 1'b1;
+                        end
+                        FP_IMM_MARK_DST: begin
+                            d.op = FP_RET_MARK_DST; d.chk_src_b = 1'b1;
+                        end
+                        FP_IMM_POP_MARK: begin
+                            d.op = FP_RET_POP_MARK; d.chk_src_b = 1'b1;
+                        end
+                        FP_IMM_FSTP: begin
+                            d.op = FP_RET_FSTP; d.chk_src_b = 1'b1;
+                        end
+                        FP_IMM_FREE_POP:  d.op = FP_RET_FREE_POP;
+                        FP_IMM_FREE_SLOT: begin d.op = FP_RET_FREE_SLOT; d.slot_a_is_b = 1'b1; end
+                        FP_IMM_INC_TOP:   d.op = FP_RET_INC_TOP;
+                        FP_IMM_DEC_TOP:   d.op = FP_RET_DEC_TOP;
+                        FP_IMM_CHK_ST0:   d.chk_st0_empty = 1'b1;
+                        FP_IMM_CHK_ST7:   d.chk_dst_occ = d.d_stk;
+                        default: ;
+                    endcase
+                end
+                FP_OP_FXCH: begin
+                    if (fp_imm8 == FP_IMM_SYNC_0F4) begin
+                        d.op = FP_RET_SYNC_0F4;
+                    end else begin
+                        d.op = FP_RET_FXCH;
+                        d.slot_b_is_b = 1'b1;
+                        d.chk_fxch = d.env_reg;
+                    end
+                end
+                FP_OP_CHECK:     d.is_check_wait = (u.immediate[1:0] != 2'd0);
+                FP_OP_MERGE:     d.is_merge = 1'b1;
+                FP_OP_FCC_CLEAR: begin
+                    fcc_m         = (u.aux.fp.fcc_mask == 4'd0 && !u.aux.fp.pub_pe) ? 4'b1111 : u.aux.fp.fcc_mask;
+                    d.env_reg     = u.aux.fp.env_reg;
+                    d.op          = FP_RET_FCC_CLEAR;
+                    d.fcc_write   = (fcc_m == 4'b1111) ? FP_FCC_WR_ALL4_WB :
+                                    (fcc_m != 4'd0 ? FP_FCC_WR_C1_WB : FP_FCC_WR_NONE);
+                    d.fcc_wr_mask = fcc_m;
+                end
+                FP_OP_FSW_AND: begin
+                    d.op = FP_RET_FSW_AND; d.fcc_write = FP_FCC_WR_C1_WB; d.fcc_wr_mask = 4'b0010;
+                end
+                FP_OP_FSW_WRITE: begin
+                    d.op = FP_RET_FSW_WRITE; d.fcc_write = FP_FCC_WR_ALL4_WB; d.fcc_wr_mask = 4'b1111;
+                end
+                FP_OP_FIP_WRITE: d.op = FP_RET_FIP_WRITE;
+                FP_OP_TOP_RESET: d.op = FP_RET_TOP_RESET;
+                FP_OP_EXAMINE: begin
+                    if (u.immediate[18] || u.immediate[19]) begin
+                        d.fcc_write = FP_FCC_WR_ALL4_WB; d.fcc_wr_mask = 4'b1111;
+                    end
+                end
+                FP_OP_MERGE_SE: begin
+                    if (fp_imm8 == FP_IMM_PUSH && d.d_stk) begin
+                        d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1;
+                    end
+                end
+                FP_OP_INSERT_SUB: begin
+                    if (fp_imm8 == FP_IMM_DEC_TOP && fp_u2[7]) d.op = FP_RET_DEC_TOP;
+                    else if (d.d_stk)                          d.op = FP_RET_MARK_DST;
+                end
+                default: begin
+                    if (d.d_stk) d.op = FP_RET_MARK_DST;
+                end
+            endcase
+        end else if (u.kind == U_FP_PIPE) begin
+            d.env_reg        = u.immediate[16];
+            d.env_mem        = u.immediate[17];
+            d.pipe_arith_src = (u.op inside {FP_PIPE_ADD, FP_PIPE_SUB, FP_PIPE_MUL, FP_PIPE_DIV,
+                                             FP_PIPE_SQRT, FP_PIPE_CMP_X87, FP_PIPE_CMP_EF});
+            d.is_cmp_x87     = (u.op == FP_PIPE_CMP_X87);
+            if (u.op == FP_PIPE_CMP_X87 && (fp_u2 inside {FP_U2_CMP_X87, FP_U2_CMP_X87_P})) begin
+                d.fcc_write = FP_FCC_WR_ALL4_WB; d.fcc_wr_mask = 4'b1111;
+            end else if (fp_u2 inside {FP_U2_CLEAR_C1, FP_U2_PUB_PE_C1, FP_U2_CLEAR_C1_P, FP_U2_PUB_PE_C1_P,
+                                       FP_U2_PUB_PE, FP_U2_CMP_EF_POP, FP_U2_CMP_EF}) begin
+                d.fcc_write = FP_FCC_WR_C1_WB; d.fcc_wr_mask = 4'b0010;
+            end
+            if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_PUSH && d.d_stk) begin
+                d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1;
+            end else if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_DEC_TOP && d.d_stk) begin
+                d.op = FP_RET_DEC_TOP;
+            end else if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_POP_SRC1 && fp_u2[7]) begin
+                d.op = d.d_stk ? FP_RET_FSTP : FP_RET_FREE_POP;
+                d.slot_a_is_a = 1'b1;
+                d.pipe_pop_guard = 1'b1;
+            end else if (u.op != FP_PIPE_READROM && fp_imm8 == FP_IMM_POP_SRC2 && fp_u2[7]) begin
+                d.op = FP_RET_FSTP;
+                d.slot_a_is_b = 1'b1;
+                d.pipe_pop_guard = 1'b1;
+            end else if (d.d_stk) begin
+                d.op = FP_RET_MARK_DST;
+                d.pipe_pop_guard = 1'b1;
+            end
+        end else if (u.kind == U_LD && (u.op inside {LD_FP_REAL32, LD_FP_REAL64, LD_FP_MANT64, LD_FP_SEXPT16, LD_FP_SINT16, LD_FP_RAW32, LD_FP_RAW64})) begin
+            d.env_mem = u.high8;
+            if (u.op inside {LD_FP_REAL32, LD_FP_REAL64}) begin
+                d.fcc_write   = d.d_stk ? FP_FCC_WR_CLR_C1 : FP_FCC_WR_C1_WB;
+                d.fcc_wr_mask = 4'b0010;
+                if (d.d_stk) begin
+                    d.op = FP_RET_PUSH; d.chk_dst_occ = 1'b1;
+                end
+            end else if (u.op == LD_FP_SEXPT16 && u.aux.ld.sexpt_clr_c1) begin
+                d.fcc_write = FP_FCC_WR_CLR_C1; d.fcc_wr_mask = 4'b0010;
+            end
+        end else if (u.kind == U_STA && (u.high8 || u.aux.sta.fp_inc_top)) begin
+            d.env_mem = u.high8;
+            if (u.aux.sta.fp_inc_top) d.op = FP_RET_INC_TOP;
+        end else if (u.kind == U_CHECK_ADDR && u.op == CHECK_SET_FP_DP) begin
+            d.env_reg = 1'b1; d.env_mem = 1'b1;
+        end else if (u.kind == U_STD && u.op[4]) begin
+            if (u.high8) begin
+                d.fcc_write = FP_FCC_WR_C1_WB; d.fcc_wr_mask = 4'b0010;
+            end else if (fp_u2 inside {FP_U2_CLEAR_C1, FP_U2_CLEAR_C1_P}) begin
+                d.fcc_write = FP_FCC_WR_CLR_C1; d.fcc_wr_mask = 4'b0010;
+            end
+            if ((fp_imm8 == FP_IMM_FREE_POP || fp_imm8 == FP_IMM_POP_SRC1) && fp_u2[7])
+                d.op = FP_RET_FREE_POP;
+            else if (fp_imm8 == FP_IMM_FREE_SLOT && fp_u2[7])
+                d.op = FP_RET_FREE_SLOT;
+        end else if (u.kind == U_SELECT && d.d_stk) begin
+            d.env_reg = 1'b1;
+        end
+        return d;
+    endfunction
 
 endpackage

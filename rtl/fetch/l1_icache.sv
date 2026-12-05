@@ -21,6 +21,7 @@
 // commit re-reads the set (one replay clock) instead of trusting it.
 module l1_icache
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
     parameter int          SIZE_KIB        = L1I_KIB,
     parameter logic [31:0] CACHEABLE_LIMIT = 32'h0800_0000
@@ -54,6 +55,8 @@ module l1_icache
     output logic [31:0]  hits,
     output logic [31:0]  misses,
     output logic [31:0]  merges,         // replays of an outdated stage-11 sample
+    output logic         ev_hit,
+    output logic         ev_miss,
     // Self-modifying-code snoop (US5721855 Fig. 4 snoop 455 / US5434987):
     // read-only tag probe for STA and SAB set-conflict stall for stage 11/12.
     input  logic         smc_probe_valid = 1'b0,
@@ -220,10 +223,7 @@ module l1_icache
     end
     // Fill: select invalid way first, else distributed-LUTRAM PLRU victim.
     always_comb begin
-        if (WAYS == 2)
-            victim = WAY_BITS'(plru_fill_b0);
-        else
-            victim = WAY_BITS'(!plru_fill_b0 ? {1'b0, plru_fill_b1} : {1'b1, plru_fill_b2});
+        victim = WAY_BITS'(plru4_victim({plru_fill_b2, plru_fill_b1, plru_fill_b0}, WAYS == 2));
         for (int w = WAYS - 1; w >= 0; w--) if (!valid[fill_set][w]) victim = WAY_BITS'(w);
     end
 
@@ -274,8 +274,13 @@ module l1_icache
             dcu_store_set_local_q <= 28'd0;
             smc_s2_valid_q <= 0; smc_s2_t1_hit_q <= 0; smc_s2_line_q <= 0;
             resp_valid <= 0; resp_id <= 0; resp_data <= 0; resp_pre <= '0;
+            ev_hit <= 1'b0; ev_miss <= 1'b0;
+`ifndef Z86_HARDWARE
             hits <= 0; misses <= 0; merges <= 0;
+`endif
         end else begin
+            ev_hit <= 1'b0;
+            ev_miss <= 1'b0;
             // 13: the registered response is held until consumed.
             if (resp_valid && resp_ready) resp_valid <= 0;
             // 11: a lookup or replay samples its set; idle cycles with no stalled req drop sample_valid
@@ -297,16 +302,24 @@ module l1_icache
                 (invalidate_valid && set_of(invalidate_addr) == (read_enable ? read_set : sample_set)) ||
                 (sample_valid && !read_enable && sab_conflict))
                 sample_stale <= 1;
+`ifndef Z86_HARDWARE
             if (replay) merges <= merges + 1;
+`endif
             // 12: a hit answers at 13; a miss owns the single fill.
             if (accept) begin
                 if (hit) begin
+                    ev_hit <= 1'b1;
+`ifndef Z86_HARDWARE
                     hits <= hits + 1;
+`endif
                     resp_valid <= 1;
                     resp_id <= req_id;
                     {resp_pre, resp_data} <= hit_word;
                 end else begin
+                    ev_miss <= 1'b1;
+`ifndef Z86_HARDWARE
                     misses <= misses + 1;
+`endif
                     miss_active <= 1;
                     miss_sent <= 0;
                     miss_cacheable <= cacheable;
@@ -360,5 +373,10 @@ module l1_icache
         assert (!(miss_active && mem_resp_valid && resp_valid && !resp_ready))
         else $fatal(1, "I-cache fill would overwrite a held response");
     end
+`endif
+`ifdef Z86_HARDWARE
+    assign hits = 32'd0;
+    assign misses = 32'd0;
+    assign merges = 32'd0;
 `endif
 endmodule

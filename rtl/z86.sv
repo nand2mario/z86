@@ -5,6 +5,7 @@
 // master; the platform's memory masters use the coherent port.
 module z86
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
     parameter        PROTECT_UMA_ROM    = 0,
     parameter        DCACHE_SET_BITS    = 7,
@@ -184,38 +185,31 @@ module z86
 );
 
     // Instruction/data paths, elastic translation, and shared BIU channels.
-    logic i_req_valid;
-    logic i_lookup_valid;
-    logic [31:0] i_lookup_linear, i_lookup_id;
-    logic i_req_ready;
-    logic i_resp_valid;
-    logic i_resp_ready;
-    logic d_req_valid;
-    logic d_req_ready;
-    logic d_resp_valid;
-    logic d_resp_ready;
-    logic d_req_write;
-    logic d_req_bypass;
-    logic d_req_io;
-    logic d_req_wide;
-    logic d_req_alloc;
-    logic d_vipt_probe_valid;
-    logic [6:0] d_vipt_probe_set;
-    logic [3:0] d_req_lb_idx, d_hit_wake_idx;
-    logic d_vipt_wake_hint, d_hit_wake_valid, d_hit_wake_vipt;
+    icache_fetch_req_t  i_bus_req;
+    icache_fetch_resp_t i_bus_resp;
+    dcu_req_t           d_bus_req;
+    dcu_resp_t          d_bus_resp;
+    smc_probe_t         smc_probe;
+    smc_resp_t          smc_resp;
+    // Flat aliases preserved for platform/benchmark observers (perf.sv, bench.sv).
+    wire         i_req_valid  = i_bus_req.valid;
+    logic        i_req_ready;
+    logic        i_resp_ready;
+    wire         d_req_valid  = d_bus_req.valid;
+    wire         d_req_write  = d_bus_req.write;
+    wire         d_req_bypass = d_bus_req.bypass;
+    wire         d_req_io     = d_bus_req.io;
+    logic        d_req_ready;
+    logic        d_resp_ready;
+    logic        d_vipt_probe_valid;
+    logic [6:0]  d_vipt_probe_set;
+    logic [3:0]  d_req_lb_idx, d_hit_wake_idx;
+    logic        d_vipt_wake_hint, d_hit_wake_valid, d_hit_wake_vipt;
     logic [31:0] d_vipt_wake_addr, d_vipt_wake_id, d_hit_wake_id;
-    logic [31:0] i_req_addr;
-    logic [31:0] i_req_id;
-    logic [31:0] i_resp_id;
-    logic [31:0] d_req_addr;
-    logic [31:0] d_req_id;
-    logic [63:0] d_req_data;
-    logic [31:0] d_resp_id;
     logic [3:0]  d_resp_slot_fast;
     logic [3:0][3:0] d_resp_slot_rep;
-    logic [127:0] i_resp_data;
-    logic [127:0] d_resp_data;
-    logic [7:0] d_req_be;
+    logic [127:0] d_resp_data_128;
+    assign d_bus_resp.data = d_resp_data_128[63:0];
     logic [1:0] bus_req_valid;
     logic [1:0] bus_req_ready;
     logic [1:0] bus_req_write;
@@ -248,7 +242,6 @@ module z86
     logic bbl_valid, bbl_ready, bbl_write, bbl_response_valid, bbl_idle, bbl_memory_idle;
     logic [31:0] bbl_address;
     logic [127:0] bbl_data, bbl_response_data;
-    ild_byte_pre_t [15:0] i_resp_pre;
     logic [4:0] bbl_tag, bbl_response_tag;
     logic [15:0] bbl_mask;
     logic bbl_snoop_valid, bbl_snoop_coherent, ebl_write_snoop_valid, ebl_bq_writes_pending;
@@ -301,30 +294,13 @@ module z86
     assign bus_req_wline[0]  = 128'd0;
 
     logic mob_senior_drained;
-    logic smc_probe_valid, smc_probe_last;
-    logic [31:0] smc_probe_addr;
-    logic [$clog2(NST)-1:0] smc_probe_idx;
-    uop_tag_t smc_probe_macro;
-    logic smc_resp_valid, smc_resp_hit, smc_resp_last;
-    logic [$clog2(NST)-1:0] smc_resp_idx;
-    uop_tag_t smc_resp_macro;
     sb_sab_t sb_sab;
     logic dcu_store_valid, d_store_busy, i_snoop_busy, smc_flush_recent;
     logic [27:0] dcu_store_set;
-    logic [7:0] cache_lsb_q;
+    logic icache_ev_hit, icache_ev_miss;
+    logic dcache_ev_hit, dcache_ev_miss, dcache_ev_wb, dcache_ev_coal;
+    logic l2_ev_hit, l2_ev_miss;
     logic [31:0] perf_fast_rep_chunks, perf_scalar_rep_elems;
-    wire [7:0] cache_lsb_now = {
-        l2_misses[0], l2_hits[0],
-        dcache_alloc_coalesced[0], dcache_writebacks[0],
-        cache_misses[1][0], cache_hits[1][0],
-        cache_misses[0][0], cache_hits[0][0]
-    };
-    wire [7:0] cache_event_pulse = cache_lsb_now ^ cache_lsb_q;
-    // Non-pipelined PMU helper: edge-detect monotonic cache counter LSBs.
-    always_ff @(posedge clk) begin
-        if (!reset_n) cache_lsb_q <= 8'd0;
-        else cache_lsb_q <= cache_lsb_now;
-    end
 
     // Non-pipelined control: register post-termination dirty-cache sweep trigger
     // so mob_senior_drained never feeds back combinationally into dcu.req_ready.
@@ -370,12 +346,12 @@ module z86
     assert property (@(posedge clk) disable iff (!reset_n) init_valid |-> !$past(reset_n))
     else $fatal(1, "Load fixtures only on the first edge after coordinated reset");
     assert property (
-        @(posedge clk) disable iff (!reset_n || init_valid) i_req_valid && !i_req_ready |=> i_req_valid && $stable(
-        {i_req_addr, i_req_id}
+        @(posedge clk) disable iff (!reset_n || init_valid) i_bus_req.valid && !i_req_ready |=> i_bus_req.valid && $stable(
+        {i_bus_req.addr, i_bus_req.id}
     ));
     assert property (
-        @(posedge clk) disable iff (!reset_n || init_valid) d_req_valid && !d_req_ready |=> d_req_valid && $stable(
-        {d_req_addr, d_req_id, d_req_data, d_req_be, d_req_write, d_req_bypass, d_req_io, d_req_wide, d_req_alloc}
+        @(posedge clk) disable iff (!reset_n || init_valid) d_bus_req.valid && !d_req_ready |=> d_bus_req.valid && $stable(
+        {d_bus_req.addr, d_bus_req.id, d_bus_req.data, d_bus_req.be, d_bus_req.write, d_bus_req.bypass, d_bus_req.io, d_bus_req.wide, d_bus_req.alloc}
     ));
 
     (* max_fanout = 32 *) logic a20_enable_q = 1'b1;
@@ -408,29 +384,12 @@ module z86
         .device_mmio_mask  (DEVICE_MMIO_MASK),
         .protect_uma       (1'(PROTECT_UMA_ROM)),
         .writes_drained    (writes_drained_q),
-        .i_valid           (i_req_valid),
-        .i_lookup_valid,
-        .i_lookup_linear,
-        .i_lookup_id,
+        .i_req             (i_bus_req),
         .i_ready           (i_req_ready),
-        .i_addr            (i_req_addr),
-        .i_id              (i_req_id),
-        .i_resp_valid      (i_resp_valid),
+        .i_resp            (i_bus_resp),
         .i_resp_ready      (i_resp_ready),
-        .i_resp_id         (i_resp_id),
-        .i_data            (i_resp_data),
-        .i_pre             (i_resp_pre),
-        .d_valid           (d_req_valid),
+        .d_req             (d_bus_req),
         .d_ready           (d_req_ready),
-        .d_addr            (d_req_addr),
-        .d_id              (d_req_id),
-        .d_data            (d_req_data),
-        .d_be              (d_req_be),
-        .d_write           (d_req_write),
-        .d_bypass          (d_req_bypass),
-        .d_io              (d_req_io),
-        .d_wide            (d_req_wide),
-        .d_alloc           (d_req_alloc),
         .d_vipt_probe_valid,
         .d_vipt_probe_set,
         .d_req_lb_idx,
@@ -441,12 +400,10 @@ module z86
         .d_hit_wake_vipt,
         .d_hit_wake_id,
         .d_hit_wake_idx,
-        .d_resp_valid      (d_resp_valid),
+        .d_resp            (d_bus_resp),
         .d_resp_ready      (d_resp_ready),
-        .d_resp_id         (d_resp_id),
         .d_resp_slot_fast  (d_resp_slot_fast),
         .d_resp_slot_rep   (d_resp_slot_rep),
-        .d_rdata           (d_resp_data[63:0]),
         .committed_ip      (dbg_EIP),
         .cs_base           (dbg_CS_base),
         .gpr               (gpr),
@@ -499,27 +456,19 @@ module z86
         .event_ack_response,
         .event_ack_vector,
         .mob_senior_drained,
-        .icache_hit_pulse    (cache_event_pulse[0]),
-        .icache_miss_pulse   (cache_event_pulse[1]),
-        .dcache_hit_pulse    (cache_event_pulse[2]),
-        .dcache_miss_pulse   (cache_event_pulse[3]),
-        .dcache_wb_pulse     (cache_event_pulse[4]),
-        .dcache_coal_pulse   (cache_event_pulse[5]),
-        .l2_hit_pulse        (cache_event_pulse[6]),
-        .l2_miss_pulse       (cache_event_pulse[7]),
+        .icache_hit_pulse    (icache_ev_hit),
+        .icache_miss_pulse   (icache_ev_miss),
+        .dcache_hit_pulse    (dcache_ev_hit),
+        .dcache_miss_pulse   (dcache_ev_miss),
+        .dcache_wb_pulse     (dcache_ev_wb),
+        .dcache_coal_pulse   (dcache_ev_coal),
+        .l2_hit_pulse        (l2_ev_hit),
+        .l2_miss_pulse       (l2_ev_miss),
         .perf_fast_rep_chunks,
         .perf_scalar_rep_elems,
         .smc_enable          (1'b1),
-        .smc_probe_valid,
-        .smc_probe_addr,
-        .smc_probe_idx,
-        .smc_probe_macro,
-        .smc_probe_last,
-        .smc_resp_valid,
-        .smc_resp_hit,
-        .smc_resp_idx,
-        .smc_resp_macro,
-        .smc_resp_last,
+        .smc_probe           (smc_probe),
+        .smc_resp            (smc_resp),
         .sb_sab,
         .i_snoop_busy,
         .smc_flush_recent,
@@ -537,18 +486,18 @@ module z86
     ) icache (
         .clk             (clk),
         .reset_n         (reset_n),
-        .lookup_valid    (i_lookup_valid),
-        .lookup_linear   (i_lookup_linear),
-        .lookup_id       (i_lookup_id),
-        .req_valid       (i_req_valid),
+        .lookup_valid    (i_bus_req.lookup_valid),
+        .lookup_linear   (i_bus_req.lookup_linear),
+        .lookup_id       (i_bus_req.lookup_id),
+        .req_valid       (i_bus_req.valid),
         .req_ready       (i_req_ready),
-        .req_addr        (i_req_addr),
-        .req_id          (i_req_id),
-        .resp_valid      (i_resp_valid),
+        .req_addr        (i_bus_req.addr),
+        .req_id          (i_bus_req.id),
+        .resp_valid      (i_bus_resp.valid),
         .resp_ready      (i_resp_ready),
-        .resp_id         (i_resp_id),
-        .resp_data       (i_resp_data),
-        .resp_pre        (i_resp_pre),
+        .resp_id         (i_bus_resp.id),
+        .resp_data       (i_bus_resp.data),
+        .resp_pre        (i_bus_resp.pre),
         .invalidate_all  (init_valid || i_snoop_flush),
         .invalidate_valid(i_snoop_valid),
         .invalidate_addr (i_snoop_address),
@@ -565,16 +514,18 @@ module z86
         .hits            (cache_hits[0]),
         .misses          (cache_misses[0]),
         .merges          (cache_merges[0]),
-        .smc_probe_valid,
-        .smc_probe_addr,
-        .smc_probe_idx,
-        .smc_probe_macro,
-        .smc_probe_last,
-        .smc_resp_valid,
-        .smc_resp_hit,
-        .smc_resp_idx,
-        .smc_resp_macro,
-        .smc_resp_last,
+        .ev_hit          (icache_ev_hit),
+        .ev_miss         (icache_ev_miss),
+        .smc_probe_valid (smc_probe.valid),
+        .smc_probe_addr  (smc_probe.addr),
+        .smc_probe_idx   (smc_probe.idx),
+        .smc_probe_macro (smc_probe.macrotag),
+        .smc_probe_last  (smc_probe.last),
+        .smc_resp_valid  (smc_resp.valid),
+        .smc_resp_hit    (smc_resp.hit),
+        .smc_resp_idx    (smc_resp.idx),
+        .smc_resp_macro  (smc_resp.macrotag),
+        .smc_resp_last   (smc_resp.last),
         .snoop_busy      (i_snoop_busy),
         .sb_sab,
         .dcu_store_valid,
@@ -597,101 +548,34 @@ module z86
 `ifdef Z86_IDEAL_DCACHE
     logic unused_d_vipt;
     assign unused_d_vipt = d_vipt_probe_valid ^ (^d_vipt_probe_set) ^ (^d_req_lb_idx) ^
-                           d_vipt_wake_hint ^ (^d_vipt_wake_addr) ^ (^d_vipt_wake_id);
+                           d_vipt_wake_hint ^ (^d_vipt_wake_addr) ^ (^d_vipt_wake_id) ^ d_bus_req.alloc;
     assign d_hit_wake_valid = 1'b0;
     assign d_hit_wake_vipt  = 1'b0;
     assign d_hit_wake_id    = 32'd0;
     assign d_hit_wake_idx   = 4'd0;
-    assign d_resp_slot_fast = d_resp_id[19:16];
-    assign d_resp_slot_rep  = {4{d_resp_id[19:16]}};
+    assign d_resp_slot_fast = d_bus_resp.id[19:16];
+    assign d_resp_slot_rep  = {4{d_bus_resp.id[19:16]}};
+    assign {dcache_ev_hit, dcache_ev_miss, dcache_ev_wb, dcache_ev_coal} = 4'd0;
     cache_mock #(
         .LINE(0),
         .DATA_BYTES(8)
     ) dcu (
-        .reset_n         (reset_n),
-        .req_wide        (d_req_wide),
-        .req_data        (d_req_data),
-        .req_be          (d_req_be),
-`elsif Z86_UNCACHED
-    logic unused_d_vipt;
-    assign unused_d_vipt = d_vipt_probe_valid ^ (^d_vipt_probe_set) ^ (^d_req_lb_idx) ^
-                           d_vipt_wake_hint ^ (^d_vipt_wake_addr) ^ (^d_vipt_wake_id);
-    assign d_hit_wake_valid = 1'b0;
-    assign d_hit_wake_vipt  = 1'b0;
-    assign d_hit_wake_id    = 32'd0;
-    assign d_hit_wake_idx   = 4'd0;
-    assign d_resp_slot_fast = d_resp_id[19:16];
-    assign d_resp_slot_rep  = {4{d_resp_id[19:16]}};
-    cache_bypass #(
-        .LINE(0)
-    ) dcu (
-        .reset_n         (reset_n),
-        .req_data        (d_req_data[31:0]),
-        .req_be          (d_req_be[3:0]),
-`else
-    l1_dcache #(
-        .L2             (L2),
-        .SIZE_KIB       (L1D_KIB),
-        .CACHEABLE_LIMIT(CACHEABLE_LIMIT),
-        .QUALIFIED_WRITE(1)
-    ) dcu (
-        .reset_n              (dcu_cold_reset_n),
-        .cpu_reset_n          (reset_n),
-        .req_wide             (d_req_wide),
-        .req_alloc            (d_req_alloc),
-        .req_data             (d_req_data),
-        .req_be               (d_req_be),
-        .vipt_probe_valid     (d_vipt_probe_valid),
-        .vipt_probe_set       (d_vipt_probe_set),
-        .req_lb_idx           (d_req_lb_idx),
-        .vipt_wake_hint       (d_vipt_wake_hint),
-        .vipt_wake_addr       (d_vipt_wake_addr),
-        .vipt_wake_id         (d_vipt_wake_id),
-        .hit_wake_valid       (d_hit_wake_valid),
-        .hit_wake_vipt        (d_hit_wake_vipt),
-        .hit_wake_id          (d_hit_wake_id),
-        .hit_wake_idx         (d_hit_wake_idx),
-        .resp_slot_fast       (d_resp_slot_fast),
-        .resp_slot_rep        (d_resp_slot_rep),
-        .clean_req_valid      (d_clean_req_valid),
-        .clean_req_addr       (d_clean_req_addr),
-        .clean_req_inv        (d_clean_req_inv),
-        .clean_busy           (d_clean_busy),
-        .flush_req            (d_flush_req),
-        .flush_invalidate     (d_flush_inv),
-        .dirty_empty          (d_dirty_empty),
-        .cpu_store_snoop_valid(d_cpu_store_snoop_valid),
-        .cpu_store_snoop_addr (d_cpu_store_snoop_addr),
-        .cpu_write_valid      (cpu_write_valid),
-        .cpu_write_addr       (cpu_write_addr),
-        .cpu_write_data       (cpu_write_data),
-        .cpu_write_be         (cpu_write_be),
-        .cpu_write_io         (cpu_write_io),
-        .cpu_write_walker     (cpu_write_walker),
-        .mem_wline            (bus_req_wline[1]),
-        .writebacks           (dcache_writebacks),
-        .alloc_coalesced      (dcache_alloc_coalesced),
-        .outbound_empty       (d_outbound_empty),
-        .store_pipe_busy      (d_store_busy),
-        .dcu_store_valid      (dcu_store_valid),
-        .dcu_store_set        (dcu_store_set),
-        .debug_state          (dcu_debug_state),
-        .mem_id               (bus_req_id[1]),
-        .mem_resp_id          (bus_resp_id[1]),
-`define Z86_DCU_OUTBOUND
-`endif
         .clk             (clk),
-        .req_valid       (d_req_valid),
+        .reset_n         (reset_n),
+        .req_valid       (d_bus_req.valid),
         .req_ready       (d_req_ready),
-        .req_addr        (d_req_addr),
-        .req_id          (d_req_id),
-        .req_write       (d_req_write),
-        .req_bypass      (d_req_bypass),
-        .req_io          (d_req_io),
-        .resp_valid      (d_resp_valid),
+        .req_addr        (d_bus_req.addr),
+        .req_id          (d_bus_req.id),
+        .req_wide        (d_bus_req.wide),
+        .req_data        (d_bus_req.data),
+        .req_be          (d_bus_req.be),
+        .req_write       (d_bus_req.write),
+        .req_bypass      (d_bus_req.bypass),
+        .req_io          (d_bus_req.io),
+        .resp_valid      (d_bus_resp.valid),
         .resp_ready      (d_resp_ready),
-        .resp_id         (d_resp_id),
-        .resp_data       (d_resp_data),
+        .resp_id         (d_bus_resp.id),
+        .resp_data       (d_resp_data_128),
         .invalidate_all  (init_valid),
         .invalidate_valid(d_snoop_valid),
         .invalidate_addr (d_snoop_address),
@@ -710,6 +594,140 @@ module z86
         .misses          (cache_misses[1]),
         .merges          (cache_merges[1])
     );
+`elsif Z86_UNCACHED
+    logic unused_d_vipt;
+    assign unused_d_vipt = d_vipt_probe_valid ^ (^d_vipt_probe_set) ^ (^d_req_lb_idx) ^
+                           d_vipt_wake_hint ^ (^d_vipt_wake_addr) ^ (^d_vipt_wake_id) ^
+                           d_bus_req.wide ^ d_bus_req.alloc ^ (^d_bus_req.data[63:32]) ^ (^d_bus_req.be[7:4]);
+    assign d_hit_wake_valid = 1'b0;
+    assign d_hit_wake_vipt  = 1'b0;
+    assign d_hit_wake_id    = 32'd0;
+    assign d_hit_wake_idx   = 4'd0;
+    assign d_resp_slot_fast = d_bus_resp.id[19:16];
+    assign d_resp_slot_rep  = {4{d_bus_resp.id[19:16]}};
+    assign {dcache_ev_hit, dcache_ev_miss, dcache_ev_wb, dcache_ev_coal} = 4'd0;
+    cache_bypass #(
+        .LINE(0)
+    ) dcu (
+        .clk             (clk),
+        .reset_n         (reset_n),
+        .req_valid       (d_bus_req.valid),
+        .req_ready       (d_req_ready),
+        .req_addr        (d_bus_req.addr),
+        .req_id          (d_bus_req.id),
+        .req_data        (d_bus_req.data[31:0]),
+        .req_be          (d_bus_req.be[3:0]),
+        .req_write       (d_bus_req.write),
+        .req_bypass      (d_bus_req.bypass),
+        .req_io          (d_bus_req.io),
+        .resp_valid      (d_bus_resp.valid),
+        .resp_ready      (d_resp_ready),
+        .resp_id         (d_bus_resp.id),
+        .resp_data       (d_resp_data_128),
+        .invalidate_all  (init_valid),
+        .invalidate_valid(d_snoop_valid),
+        .invalidate_addr (d_snoop_address),
+        .mem_valid       (bus_req_valid[1]),
+        .mem_ready       (bus_req_ready[1]),
+        .mem_addr        (bus_req_addr[1]),
+        .mem_data        (bus_req_data[1]),
+        .mem_be          (bus_req_be[1]),
+        .mem_write       (bus_req_write[1]),
+        .mem_line        (bus_req_line[1]),
+        .mem_io          (bus_req_io[1]),
+        .mem_posted      (bus_req_posted[1]),
+        .mem_resp_valid  (bus_resp_valid[1]),
+        .mem_resp_data   (bus_resp_data[1]),
+        .hits            (cache_hits[1]),
+        .misses          (cache_misses[1]),
+        .merges          (cache_merges[1])
+    );
+`else
+    l1_dcache #(
+        .L2             (L2),
+        .SIZE_KIB       (L1D_KIB),
+        .CACHEABLE_LIMIT(CACHEABLE_LIMIT),
+        .QUALIFIED_WRITE(1)
+    ) dcu (
+        .clk                  (clk),
+        .reset_n              (dcu_cold_reset_n),
+        .cpu_reset_n          (reset_n),
+        .req_valid            (d_bus_req.valid),
+        .req_ready            (d_req_ready),
+        .req_addr             (d_bus_req.addr),
+        .req_id               (d_bus_req.id),
+        .req_wide             (d_bus_req.wide),
+        .req_alloc            (d_bus_req.alloc),
+        .req_data             (d_bus_req.data),
+        .req_be               (d_bus_req.be),
+        .req_write            (d_bus_req.write),
+        .req_bypass           (d_bus_req.bypass),
+        .req_io               (d_bus_req.io),
+        .vipt_probe_valid     (d_vipt_probe_valid),
+        .vipt_probe_set       (d_vipt_probe_set),
+        .req_lb_idx           (d_req_lb_idx),
+        .vipt_wake_hint       (d_vipt_wake_hint),
+        .vipt_wake_addr       (d_vipt_wake_addr),
+        .vipt_wake_id         (d_vipt_wake_id),
+        .hit_wake_valid       (d_hit_wake_valid),
+        .hit_wake_vipt        (d_hit_wake_vipt),
+        .hit_wake_id          (d_hit_wake_id),
+        .hit_wake_idx         (d_hit_wake_idx),
+        .resp_valid           (d_bus_resp.valid),
+        .resp_ready           (d_resp_ready),
+        .resp_id              (d_bus_resp.id),
+        .resp_data            (d_resp_data_128),
+        .resp_slot_fast       (d_resp_slot_fast),
+        .resp_slot_rep        (d_resp_slot_rep),
+        .invalidate_all       (init_valid),
+        .invalidate_valid     (d_snoop_valid),
+        .invalidate_addr      (d_snoop_address),
+        .clean_req_valid      (d_clean_req_valid),
+        .clean_req_addr       (d_clean_req_addr),
+        .clean_req_inv        (d_clean_req_inv),
+        .clean_busy           (d_clean_busy),
+        .flush_req            (d_flush_req),
+        .flush_invalidate     (d_flush_inv),
+        .dirty_empty          (d_dirty_empty),
+        .cpu_store_snoop_valid(d_cpu_store_snoop_valid),
+        .cpu_store_snoop_addr (d_cpu_store_snoop_addr),
+        .cpu_write_valid      (cpu_write_valid),
+        .cpu_write_addr       (cpu_write_addr),
+        .cpu_write_data       (cpu_write_data),
+        .cpu_write_be         (cpu_write_be),
+        .cpu_write_io         (cpu_write_io),
+        .cpu_write_walker     (cpu_write_walker),
+        .mem_valid            (bus_req_valid[1]),
+        .mem_ready            (bus_req_ready[1]),
+        .mem_addr             (bus_req_addr[1]),
+        .mem_data             (bus_req_data[1]),
+        .mem_wline            (bus_req_wline[1]),
+        .mem_be               (bus_req_be[1]),
+        .mem_write            (bus_req_write[1]),
+        .mem_line             (bus_req_line[1]),
+        .mem_io               (bus_req_io[1]),
+        .mem_posted           (bus_req_posted[1]),
+        .mem_resp_valid       (bus_resp_valid[1]),
+        .mem_resp_data        (bus_resp_data[1]),
+        .hits                 (cache_hits[1]),
+        .misses               (cache_misses[1]),
+        .merges               (cache_merges[1]),
+        .writebacks           (dcache_writebacks),
+        .alloc_coalesced      (dcache_alloc_coalesced),
+        .ev_hit               (dcache_ev_hit),
+        .ev_miss              (dcache_ev_miss),
+        .ev_writeback         (dcache_ev_wb),
+        .ev_alloc_coalesced   (dcache_ev_coal),
+        .outbound_empty       (d_outbound_empty),
+        .store_pipe_busy      (d_store_busy),
+        .dcu_store_valid      (dcu_store_valid),
+        .dcu_store_set        (dcu_store_set),
+        .debug_state          (dcu_debug_state),
+        .mem_id               (bus_req_id[1]),
+        .mem_resp_id          (bus_resp_id[1])
+    );
+`define Z86_DCU_OUTBOUND
+`endif
     ebl #(
         .L2(L2),
         .CACHEABLE_LIMIT(CACHEABLE_LIMIT)
@@ -780,17 +798,17 @@ module z86
     assign bus_req_id[1]           = 4'd0;
     assign bus_req_wline[1]        = 128'd0;
 `ifdef Z86_IDEAL_DCACHE
-    wire mock_wr_go = reset_n && d_req_valid && d_req_ready && d_req_write;
-    assign cpu_write_valid[0] = mock_wr_go && (|d_req_be[3:0]);
-    assign cpu_write_valid[1] = mock_wr_go && d_req_wide && (|d_req_be[7:4]);
-    assign cpu_write_addr[0]  = d_req_wide ? {d_req_addr[31:3], 3'b000} : {d_req_addr[31:2], 2'b00};
-    assign cpu_write_addr[1]  = {d_req_addr[31:3], 3'b100};
-    assign cpu_write_data[0]  = d_req_data[31:0];
-    assign cpu_write_data[1]  = d_req_data[63:32];
-    assign cpu_write_be[0]    = d_req_be[3:0];
-    assign cpu_write_be[1]    = d_req_be[7:4];
-    assign cpu_write_io       = d_req_io;
-    assign cpu_write_walker   = d_req_id[31];
+    wire mock_wr_go = reset_n && d_bus_req.valid && d_req_ready && d_bus_req.write;
+    assign cpu_write_valid[0] = mock_wr_go && (|d_bus_req.be[3:0]);
+    assign cpu_write_valid[1] = mock_wr_go && d_bus_req.wide && (|d_bus_req.be[7:4]);
+    assign cpu_write_addr[0]  = d_bus_req.wide ? {d_bus_req.addr[31:3], 3'b000} : {d_bus_req.addr[31:2], 2'b00};
+    assign cpu_write_addr[1]  = {d_bus_req.addr[31:3], 3'b100};
+    assign cpu_write_data[0]  = d_bus_req.data[31:0];
+    assign cpu_write_data[1]  = d_bus_req.data[63:32];
+    assign cpu_write_be[0]    = d_bus_req.be[3:0];
+    assign cpu_write_be[1]    = d_bus_req.be[7:4];
+    assign cpu_write_io       = d_bus_req.io;
+    assign cpu_write_walker   = d_bus_req.id[31];
 `else
     assign cpu_write_valid[0]      = reset_n && bus_req_valid[1] && bus_req_ready[1] && bus_req_write[1];
     assign cpu_write_valid[1]      = 1'b0;
@@ -801,7 +819,7 @@ module z86
     assign cpu_write_be[0]         = bus_req_be[1];
     assign cpu_write_be[1]         = 4'd0;
     assign cpu_write_io            = bus_req_io[1];
-    assign cpu_write_walker        = translated_id[1][31];
+    assign cpu_write_walker        = d_bus_resp.id[31];
 `endif
 `endif
     assign bus_req_id[0] = 4'd0;
@@ -862,6 +880,8 @@ module z86
                 .cache_hits       (l2_hits),
                 .cache_misses     (l2_misses),
                 .cache_fill_beats (l2_fill_beats),
+                .ev_l2_hit        (l2_ev_hit),
+                .ev_l2_miss       (l2_ev_miss),
                 .read_beat_count  (l2_read_beats),
                 .response_error_count(l2_errors),
                 .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize, .m_axi_awburst,
@@ -896,6 +916,7 @@ module z86
             assign coherent_response_valid = 1'b0;
             assign coherent_response_data  = 128'd0;
             assign {l2_hits, l2_misses, l2_fill_beats, l2_read_beats, l2_errors} = '0;
+            assign {l2_ev_hit, l2_ev_miss} = 2'd0;
             assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize, m_axi_awburst,
                     m_axi_awlock, m_axi_awcache, m_axi_awprot, m_axi_awqos, m_axi_awvalid,
                     m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid, m_axi_bready,

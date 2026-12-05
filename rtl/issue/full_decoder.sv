@@ -23,10 +23,13 @@
 // follow the datapath; their blocks are z86 integration, not extra P6 stages.
 module full_decoder
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
     import z86_microcode_image_pkg::*;
     import z86_uop_pkg::*;
     import z86_uop_alias_pkg::*;
+`ifdef Z86_CHECK_NATIVE_DECODE
     import z86_uop_decode_pkg::*;
+`endif
     import z86_uop_predecode_pkg::*;
 (
     input  logic clk,
@@ -300,22 +303,12 @@ module full_decoder
             selected_prefixes = decode_window.lanes[0].prefixes;
         end
     end
-    instruction_fields #(.CHECK_MAX_BYTES(1'b0)) opcode_fields (
-        .bytes_in({32'd0, bytes_in}),
-        .selected_prefixes,
-        .opcode_offset(decode_window.lanes[0].prefixes.opcode_offset),
-        .fast_hints_valid(fast_hints_eff),
-        .fast_escaped(fast_escaped_eff),
-        .fast_has_modrm(fast_has_modrm_eff),
-        .format(instruction_format)
-    );
 `ifndef SYNTHESIS
     instruction_format_t ref_instruction_format;
-    instruction_fields #(.CHECK_MAX_BYTES(1'b1)) ref_opcode_fields (
-        .bytes_in({32'd0, bytes_in_shifted}),
-        .selected_prefixes,
-        .opcode_offset(decode_window.lanes[0].prefixes.opcode_offset),
-        .format(ref_instruction_format)
+    assign ref_instruction_format = extract_instruction_format(
+        bytes_in_shifted[31:0], selected_prefixes,
+        decode_window.lanes[0].prefixes.opcode_offset,
+        1'b0, 1'b0, 1'b0, 1'b1, 15
     );
     always_ff @(posedge clk) begin
         if (reset_n && candidate_normal && !frontend_fault && (!multi_prefix || prefix_state_q == PREFIX_READY)) begin
@@ -394,6 +387,11 @@ module full_decoder
     // than reproducing the patent's individual opcode-driven XLAT PLAs.
     field_locator entry_and_field_extractor (
         .bytes_in({32'd0, bytes_in}),
+        .selected_prefixes,
+        .opcode_offset(decode_window.lanes[0].prefixes.opcode_offset),
+        .fast_hints_valid(fast_hints_eff),
+        .fast_escaped(fast_escaped_eff),
+        .fast_has_modrm(fast_has_modrm_eff),
         .instruction_format,
         .cs_base,
         .stack32,
@@ -1337,64 +1335,64 @@ module full_decoder
     // MS may fetch the following row on an invalid operand's accepting edge;
     // image_abort_q then blocks every transfer and clears that speculative
     // lookup. No invalid Cuop or prefetched successor can escape to the queue.
-    // Stage 16: decode UAR selectors and suppress stale first-row aliases.
-    always_comb begin
-        uar_view = cuop_uar_view(uar_q);
-        uar_view.valid &= image_received_q != 0;
-    end
+    // Stage 16: Stepping-619 UAR donor mux & registers (gated out when
+    // ENABLE_LEGACY_619 == 0 so clean-room open microcode synthesizes 0 UAR LUTs/FFs).
+    generate
+        if (ENABLE_LEGACY_619) begin : gen_legacy_uar
+            // Stage 16: decode UAR selectors and suppress stale first-row aliases.
+            always_comb begin
+                uar_view = cuop_uar_view(uar_q);
+                uar_view.valid &= image_received_q != 0;
+            end
 
-    // Each lane binds the same MAR fields into its own Cuop. alias_mux
-    // also checks the authored raw-word/profile contract. Journal and stop
-    // payload patches below are z86 output controls, not additional alias banks.
-    // Fig. 5 mux 560 -> UAR 562 captures operand specifications before alias
-    // resolution. All lanes in the current row read the old UAR; an accepted
-    // load becomes visible to subsequent rows. Clear and END discard its owner.
-    // Capture raw slot identity; qualifiers undo backend source normalization
-    // and distinguish register roles from overloaded target/store-ID slots.
-    // Stage 16: select mux 560 donor and validate one UAR capture request.
-    always_comb begin : select_uar_donor
-        logic [1:0] donor_lane;
-        micro_alias_t donor_raw;
-        micro_alias_view_t donor_view;
-        uar_next = '0;
-        uar_load = 0;
-        uar_control_valid = 1;
-        donor_lane = 0;
-        donor_raw = '0;
-        donor_view = '0;
-        for (int lane = 0; lane < 4; lane++) begin
-            if (image_mask[lane] && image_uar_load[lane]) begin
-                uar_control_valid &= !uar_load && image_mask[image_uar_lane[lane]];
-                uar_load = 1;
-                donor_lane = image_uar_lane[lane];
+            // Stage 16: select mux 560 donor and validate one UAR capture request.
+            always_comb begin : select_uar_donor
+                logic [1:0] donor_lane;
+                micro_alias_t donor_raw;
+                micro_alias_view_t donor_view;
+                uar_next = '0;
+                uar_load = 0;
+                uar_control_valid = 1;
+                donor_lane = 0;
+                donor_raw = '0;
+                donor_view = '0;
+                for (int lane = 0; lane < 4; lane++) begin
+                    if (image_mask[lane] && image_uar_load[lane]) begin
+                        uar_control_valid &= !uar_load && image_mask[image_uar_lane[lane]];
+                        uar_load = 1;
+                        donor_lane = image_uar_lane[lane];
+                    end
+                end
+                if (uar_load) begin
+                    donor_raw  = image_uar_donor[donor_lane];
+                    donor_view = cuop_uar_view(donor_raw);
+                    uar_next   = donor_raw;
+                    if (!donor_view.usable[2] && donor_lane == 2'd0) begin
+                        // 0D86 LOADUAR(ZERO_VAL, TMP3) in x87 assist: bind @UAR_SRC2 (0xF2) to ST0.
+                        uar_next.valid       = 1'b1;
+                        uar_next.selector[2] = 8'h10;
+                        uar_next.role[2]     = 4'd5;
+                    end
+                end
             end
-        end
-        if (uar_load) begin
-            donor_raw  = image_uar_donor[donor_lane];
-            donor_view = cuop_uar_view(donor_raw);
-            uar_next   = donor_raw;
-            if (!donor_view.usable[2] && donor_lane == 2'd0) begin
-                // 0D86 LOADUAR(ZERO_VAL, TMP3) in x87 assist: bind @UAR_SRC2 (0xF2) to ST0.
-                uar_next.valid       = 1'b1;
-                uar_next.selector[2] = 8'h10;
-                uar_next.role[2]     = 4'd5;
+            // Stage 16 acceptance: capture UAR; END/recovery discard its owner.
+            always_ff @(posedge clk) begin
+                if (!reset_n || sequence_clear) begin
+                    uar_q <= '0;
+                end else if (image_transfer) begin
+                    if (image_received_q == 0) uar_q.valid <= 0;
+                    if (uar_load) uar_q <= uar_next;
+                    if (image_end || !image_supported) uar_q.valid <= 0;
+                end
             end
+        end else begin : gen_no_uar
+            assign uar_q             = '0;
+            assign uar_next          = '0;
+            assign uar_view          = '0;
+            assign uar_load          = 1'b0;
+            assign uar_control_valid = 1'b1;
         end
-    end
-    // Stage 16 acceptance: capture UAR; END/recovery discard its owner.
-    always_ff @(posedge clk) begin
-        if (!reset_n || sequence_clear) begin
-            uar_q <= '0;
-        end else if (image_transfer) begin
-            if (image_received_q == 0) uar_q.valid <= 0;
-            // Capture the donor without routing whole-row operand validation
-            // onto every UAR payload CE. A rejected row sets image_abort_q on
-            // this same edge, cancelling its lookup owner and clearing UAR
-            // before any subsequent row can transfer. Old UAR serves this row.
-            if (uar_load) uar_q <= uar_next;
-            if (image_end || !image_supported) uar_q.valid <= 0;
-        end
-    end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // Stage 16 — output alias muxes 590 (`EXPAND_LANES`: 2 on 1-wide, 4 on 2/3-wide) -> Auops
@@ -1610,6 +1608,7 @@ module full_decoder
                 assert(!image_mask[lane] || image_fields_supported[lane])
                     else $fatal(1, "Cuop image row is not a legal template word: lane %0d of %h",
                                 lane, cuops[lane]);
+`ifdef Z86_CHECK_NATIVE_DECODE
                 if (image_mask[lane] && lane < 3) begin
                     logic ref_fok, ref_sup, ref_uar_ld;
                     auop_t ref_pkt;
@@ -1632,6 +1631,7 @@ module full_decoder
                             lane, cuops[lane], ms_row.predecode[lane], auops[lane], ref_pkt,
                             image_lane_supported[lane], ref_sup);
                 end
+`endif
             end
         end
     end

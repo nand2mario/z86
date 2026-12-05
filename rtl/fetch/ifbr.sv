@@ -8,8 +8,6 @@ module ifbr
 #(
     parameter bit HAS_ALT_PC        = 1'b0,
     parameter bit HAS_PARALLEL_PCS  = 1'b0,
-    parameter bit HAS_PRED_PC       = 1'b0,
-    parameter bit HAS_CS_BASE_P16   = 1'b0,
     parameter bit HAS_CS_BASE_ROT   = 1'b0,
     parameter bit ALL_LINES_FULL16  = 1'b0,
     parameter bit REDIRECT_USES_SEL = 1'b0
@@ -17,7 +15,7 @@ module ifbr
     input  fetch_state_t state_view,             // Registered ISB bytes, ILD marks and captured BTB records.
     input  logic [31:0] cs_base,
     input  logic [31:0] cs_base_rot = 32'd0,
-    input  logic [31:0] cs_base_p16 = 32'd0,
+    input  logic [31:0] cs_base_p16,
     input  logic        code32,
     input  logic        a20_enable,
     input  logic        init_valid,
@@ -33,8 +31,6 @@ module ifbr
     input  logic        alt_select = 1'b0,       // Late hold_sequential mux after parallel PC block resolution.
     input  logic [31:0] alt_pc = 32'd0,
     input  logic        alt_redirect_valid = 1'b0,
-    input  logic        pred_select = 1'b0,      // Late BAC Stage-17 prediction_request mux (off 6 CARRY8s).
-    input  logic [31:0] pred_pc = 32'd0,
     input  logic        adv_select = 1'b0,       // Late ID advance_cursor_valid mux (off 6 CARRY8s).
     input  logic [31:0] adv_pc = 32'd0,
     input  logic        adv_redirect_valid = 1'b0,
@@ -72,25 +68,8 @@ module ifbr
         logic [1:0]           target_epoch;
     } pc_resolve_t;
 
-    // 14: single-increment next-block linear address (matching `ild.sv` `fast_succ_raw_lin`),
-    // using precomputed `cs_base_p16` and `linear_head_p16` to avoid serial CARRY8 chains.
-    function automatic logic [31:0] fast_succ_linear(
-        input logic [31:0] cur_pc,
-        input logic [31:0] base,
-        input logic [31:0] base_p16,
-        input logic [31:0] cur_lin,
-        input logic [31:0] cur_lin_p16,
-        input logic        is_code32
-    );
-        logic wraps16;
-        logic [27:0] wrap_hi;
-        wraps16 = !is_code32 && (cur_pc[15:4] == 12'hfff) && (cur_pc[3:0] >= cur_lin[3:0]);
-        wrap_hi = (base[3:0] == 4'd0) ? base[31:4] : base_p16[31:4];
-        return {wraps16 ? wrap_hi : cur_lin_p16[31:4], 4'b0000};
-    endfunction
-
     logic [31:0] eff_cs_base_p16;
-    assign eff_cs_base_p16 = HAS_CS_BASE_P16 ? cs_base_p16 : (cs_base + 32'd16);
+    assign eff_cs_base_p16 = cs_base_p16;
 
     logic                 hit_w0, hit_w1;
     logic [SLOT_BITS-1:0] idx_w0, idx_w1;
@@ -113,16 +92,13 @@ module ifbr
         end
     end
 
-    localparam int CANDS = HAS_PARALLEL_PCS ? (HAS_PRED_PC ? 4 : 3) : (HAS_ALT_PC ? 2 : 1);
+    localparam int CANDS = HAS_PARALLEL_PCS ? 3 : (HAS_ALT_PC ? 2 : 1);
     logic [31:0] cand_pc[CANDS];
     pc_resolve_t cand_res[CANDS], sel_res;
     if (HAS_PARALLEL_PCS) begin : gen_parallel_pcs
         assign cand_pc[0] = state_view.pc;
         assign cand_pc[1] = adv_pc;
         assign cand_pc[2] = alt_pc;
-        if (HAS_PRED_PC) begin : gen_pred_pc
-            assign cand_pc[3] = pred_pc;
-        end
     end else begin : gen_legacy_pcs
         assign cand_pc[0] = prepared_target_select ? prepared_target_pc : state_view.pc;
         if (HAS_ALT_PC) begin : gen_alt_pc
@@ -181,10 +157,7 @@ module ifbr
     // 14: select pre-resolved PC candidate using late BAC/ID/hold controls (off 6 CARRY8s).
     if (HAS_PARALLEL_PCS) begin : gen_parallel_pc_sel
         always_comb begin : select_resolved_pc
-            if (HAS_PRED_PC && pred_select) begin
-                sel_res            = cand_res[CANDS-1];
-                eff_redirect_valid = 1'b1;
-            end else if (alt_select) begin
+            if (alt_select) begin
                 sel_res            = cand_res[2];
                 eff_redirect_valid = alt_redirect_valid;
             end else if (adv_select) begin
@@ -260,7 +233,7 @@ module ifbr
     for (genvar line = 0; line < LINES; line++) begin : rotator_inputs
         assign line_valid[line] = state_view.lines[line].valid;
         assign line_base[line] = state_view.lines[line].base;
-        assign line_count[line] = state_view.lines[line].count;
+        assign line_count[line] = state_view.lines[line].valid ? 5'd16 : 5'd0;
         for (genvar byte_index = 0; byte_index < 16; byte_index++) begin : marked_bytes
             assign line_payload[line][byte_index * BYTE_BITS +: BYTE_BITS] =
                 {state_view.lines[line].data[byte_index * 8 +: 8],

@@ -6,6 +6,7 @@
 // (Z86_IDEAL_DCACHE) the behavioral mock.
 module icache
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
     parameter int          SIZE_KIB        = L1I_KIB,
     parameter logic [31:0] CACHEABLE_LIMIT = 32'h0800_0000
@@ -42,6 +43,8 @@ module icache
     output logic [31:0]  hits,
     output logic [31:0]  misses,
     output logic [31:0]  merges,
+    output logic         ev_hit,
+    output logic         ev_miss,
     // Self-modifying-code snoop (US5721855 Fig. 4 snoop 455 / US5434987).
     input  logic                  smc_probe_valid = 1'b0,
     input  logic [31:0]           smc_probe_addr  = 32'd0,
@@ -225,9 +228,15 @@ module icache
         .hits,
         .misses,
         .merges
+`ifdef Z86_L1_ICACHE
+        , .ev_hit
+        , .ev_miss
+`endif
     );
 `ifndef Z86_L1_ICACHE
     assign resp_pre = ild_predecode_line(resp_data);
+    assign ev_hit   = 1'b0;
+    assign ev_miss  = 1'b0;
 `endif
 `undef Z86_L1_ICACHE
 endmodule

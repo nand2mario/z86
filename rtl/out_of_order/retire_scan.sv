@@ -6,10 +6,7 @@
 // registered descriptor queue before stage-92 result reads or stage-93 events.
 module retire_scan
     import z86_pkg::*;
-#(
-    parameter bit USE_COMPACT_FAULT = 1'b0,
-    parameter bit STORE_FULL_MACRO  = 1'b1
-) (
+(
     input  logic              clk,
     input  logic              reset_n,
     input  logic              clear,
@@ -33,7 +30,6 @@ module retire_scan
     input  logic [2:0]        stream_fl3_vec = '0,
     input  logic [15:0]       uop_done,
     input  logic [15:0]       uop_has_fault = '0,
-    input  logic [7:0]        uop_fault[16],
     output logic [3:0]        fault0_offset,
     input  logic [7:0]        uop_fault0 = 8'd0,
     input  logic [7:0]        uop_fault1 = 8'd0,
@@ -155,16 +151,8 @@ module retire_scan
         return m;
     endfunction
 
-    // 91: derive 1-bit per-lane fault mask so preflight and priority scans never
-    // depend on 16x8-bit fault codes.
-    always_comb begin : derive_lane_faulted
-        if (USE_COMPACT_FAULT) begin
-            lane_faulted = uop_has_fault;
-        end else begin
-            for (int lane = 0; lane < 16; lane++)
-                lane_faulted[lane] = (uop_fault[lane] != 8'd0);
-        end
-    end
+    // 91: 1-bit per-lane fault mask keeps preflight and priority scans off 16x8-bit fault codes.
+    assign lane_faulted = uop_has_fault;
 
     function automatic logic window_ready(
         input macro_descriptor_t m,
@@ -239,8 +227,7 @@ module retire_scan
     assign read_has_fault = any_done_fault && ({1'b0, first_done_fault_idx} < read_count);
     assign read_fault_offset = read_has_fault ? first_done_fault_idx : 4'd0;
     assign fault0_offset = first_done_fault_idx;
-    assign read_fault = read_has_fault ?
-        (USE_COMPACT_FAULT ? uop_fault0 : uop_fault[first_done_fault_idx]) : 8'd0;
+    assign read_fault = read_has_fault ? uop_fault0 : 8'd0;
     assign bounded_ready = window_ready(query_macro, query_tag, 5'd0, uop_done, lane_faulted);
     assign watching = query_macro.valid &&
         (query_macro.streaming ? s_valid[0] : query_macro.closed);
@@ -277,7 +264,7 @@ module retire_scan
         second_fault = 8'd0;
         second_has_fault = 1'b0;
         second_fault_offset = 4'd0;
-        third_fault = lane_faulted[2] ? (USE_COMPACT_FAULT ? uop_fault2 : uop_fault[2]) : 8'd0;
+        third_fault = lane_faulted[2] ? uop_fault2 : 8'd0;
         issue1 = 1'b0;
         issue2 = 1'b0;
 
@@ -307,11 +294,11 @@ module retire_scan
                 second_count = query_macro1.count;
                 if (lane_faulted[1]) begin
                     second_has_fault = 1'b1;
-                    second_fault = USE_COMPACT_FAULT ? uop_fault1 : uop_fault[1];
+                    second_fault = uop_fault1;
                     second_fault_offset = 4'd0;
                 end else if (query_macro1.count == 5'd2 && uop_done[2]) begin
                     second_has_fault = lane_faulted[2];
-                    second_fault = lane_faulted[2] ? (USE_COMPACT_FAULT ? uop_fault2 : uop_fault[2]) : 8'd0;
+                    second_fault = lane_faulted[2] ? uop_fault2 : 8'd0;
                     second_fault_offset = lane_faulted[2] ? 4'd1 : 4'd0;
                 end
             end else if (ok1_at2) begin
@@ -320,7 +307,7 @@ module retire_scan
                 second_slot = query_slot2_q;
                 second_count = 5'd1;
                 second_has_fault = lane_faulted[2];
-                second_fault = lane_faulted[2] ? (USE_COMPACT_FAULT ? uop_fault2 : uop_fault[2]) : 8'd0;
+                second_fault = lane_faulted[2] ? uop_fault2 : 8'd0;
                 second_fault_offset = 4'd0;
             end
         end
@@ -369,9 +356,9 @@ module retire_scan
 
     // 92: pre-registered per-entry tags from `queue_tag` (zero Stage-92/93 prefix-sum
     // CARRY8 chains on `retire_scan -> retire_data -> RAT -> RS`).
-    // When !STORE_FULL_MACRO && RETIRE_LANES == 1, retirement consumes at most head+0..1,
+    // When RETIRE_LANES == 1, retirement consumes at most head+0..1,
     // pruning candidate2..4 8:1 queue muxes.
-    localparam bit NEED_CAND2_4 = STORE_FULL_MACRO || (RETIRE_LANES >= 2);
+    localparam bit NEED_CAND2_4 = (RETIRE_LANES >= 2);
     logic [4:0] c0, c1, c2, c3, c4;
     uop_tag_t   t_cand0, t_cand1, t_cand2, t_cand3, t_cand4;
     assign c0 = queue_count[h0];
@@ -385,36 +372,15 @@ module retire_scan
     assign t_cand3 = NEED_CAND2_4 ? queue_tag[h3] : 16'd0;
     assign t_cand4 = NEED_CAND2_4 ? queue_tag[h4] : 16'd0;
 
-    if (STORE_FULL_MACRO) begin : gen_full_macro_queue
-        macro_descriptor_t queue_context[DEPTH];
-        assign queued_macro     = queue_context[h0];
-        assign queued1_macro    = queue_context[h1];
-        assign candidate_macro  = queue_context[h0];
-        assign candidate1_macro = queue_context[h1];
-        assign candidate2_macro = queue_context[h2];
-        assign candidate3_macro = queue_context[h3];
-        assign candidate4_macro = queue_context[h4];
-        // 92: full-descriptor storage (unit testbenches without macro_table).
-        always_ff @(posedge clk) begin
-            if (!reset_n || clear || restart_identity) begin
-                queue_context <= '{default: '0};
-            end else begin
-                if (issue)  queue_context[tail] <= query_macro;
-                if (issue1) queue_context[$clog2(DEPTH)'(tail + 1'b1)] <= second_macro;
-                if (issue2) queue_context[tail + 3'd2] <= query_macro2;
-            end
-        end
-    end else begin : gen_slot_macro_queue
-        // In full CPU (rob.sv), macro_table provides full descriptors for head+0..2;
-        // candidate3/4 carry compact prefetch metadata (streaming/serial/flags_state/tag).
-        assign queued_macro     = unpack_compact_macro(used >= 4'd1, queue_cmacro[h0], c0, t_cand0);
-        assign queued1_macro    = unpack_compact_macro(used >= 4'd2, queue_cmacro[h1], c1, t_cand1);
-        assign candidate_macro  = queued_macro;
-        assign candidate1_macro = queued1_macro;
-        assign candidate2_macro = NEED_CAND2_4 ? unpack_compact_macro(used >= 4'd3, queue_cmacro[h2], c2, t_cand2) : '0;
-        assign candidate3_macro = NEED_CAND2_4 ? unpack_compact_macro(used >= 4'd4, queue_cmacro[h3], c3, t_cand3) : '0;
-        assign candidate4_macro = NEED_CAND2_4 ? unpack_compact_macro(used >= 4'd5, queue_cmacro[h4], c4, t_cand4) : '0;
-    end
+    // In rob.sv, macro_table provides full descriptors for head+0..2;
+    // candidate3/4 carry compact prefetch metadata (streaming/serial/flags_state/tag).
+    assign queued_macro     = unpack_compact_macro(used >= 4'd1, queue_cmacro[h0], c0, t_cand0);
+    assign queued1_macro    = unpack_compact_macro(used >= 4'd2, queue_cmacro[h1], c1, t_cand1);
+    assign candidate_macro  = queued_macro;
+    assign candidate1_macro = queued1_macro;
+    assign candidate2_macro = NEED_CAND2_4 ? unpack_compact_macro(used >= 4'd3, queue_cmacro[h2], c2, t_cand2) : '0;
+    assign candidate3_macro = NEED_CAND2_4 ? unpack_compact_macro(used >= 4'd4, queue_cmacro[h3], c3, t_cand3) : '0;
+    assign candidate4_macro = NEED_CAND2_4 ? unpack_compact_macro(used >= 4'd5, queue_cmacro[h4], c4, t_cand4) : '0;
 
     assign queued_valid = used != 0;
     assign queued_tag = t_cand0;

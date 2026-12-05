@@ -37,19 +37,9 @@ module isb
     input  logic        cr4_pge = 1'b0,
     input  logic        itlb_inv_valid = 1'b0,
     input  logic [3:0]  itlb_inv_cmd = 4'd0,
-    input  logic        itlb_fill_valid = 1'b0,
-    input  logic [31:0] itlb_fill_linear = 32'd0,
-    input  logic [19:0] itlb_fill_pfn = 20'd0,
-    input  logic        itlb_fill_large = 1'b0,
-    input  logic        itlb_fill_u = 1'b0,
-    input  logic        itlb_fill_g = 1'b0,
-    input  logic        itlb_fill_pcd = 1'b0,
-    input  logic        itlb_fill_pwt = 1'b0,
-    output logic        pmh_i_req_valid,
-    output logic [31:0] pmh_i_req_linear,
-    input  logic        pmh_i_resp_valid = 1'b0,
-    input  logic        pmh_i_resp_fault = 1'b0,
-    input  logic [15:0] pmh_i_resp_pf_error = 16'd0,
+    input  tlb_fill_t   itlb_fill = '0,
+    output pmh_req_t    pmh_i_req,
+    input  pmh_resp_t   pmh_i_resp = '0,
     input  logic        stop_fetch,
     input  logic        device_mmio_enable,
     input  logic [31:0] device_mmio_base,
@@ -60,10 +50,6 @@ module isb
     input  logic        redirect_valid,
     input  logic [31:0] redirect_pc,
     input  logic [31:0] restart_pc,         // redirect_pc whenever the redirect retains blocks.
-    // Registered BAC redirect request, the rotator's own select. Only it may
-    // suppress the stage-13 prediction bypass: a backend redirect clears
-    // every same-edge consumer of the view, so its late decision stays out.
-    input  logic        prediction_bypass_block,
     input  logic        retain_blocks,      // Preserve matching lines on a same-CS recovery redirect.
     input  logic        prefetch_valid,     // Prepare a target in either available ISB half.
     input  logic [31:0] prefetch_pc,
@@ -191,9 +177,47 @@ module isb
         return res;
     endfunction
 
+    // Shared Stage-13 line fill & speculative-target installation helpers.
+    function automatic line_t install_filled_line(input line_t old_line, input logic is_pf, input logic [3:0] pf_err);
+        line_t res;
+        res                 = old_line;
+        res.pending         = 1'b0;
+        res.valid           = 1'b1;
+        res.page_fault      = is_pf;
+        res.pf_error        = is_pf ? pf_err : 4'd0;
+        res.marks           = '0;
+        res.marks_from_zero = 1'b0;
+        return res;
+    endfunction
+
+    function automatic void set_spec_target(
+        inout state_t       s,
+        input logic [31:0]  t_pc,
+        input logic         force_reset
+    );
+        logic [31:0] t_next_pc;
+        t_next_pc = (FETCH_HALVES >= 3) ? fetch_successor_block_pc(t_pc, cs_base, code32) : 32'd0;
+        if (!state_q.target_valid || state_q.target_pc != t_pc) begin
+            for (int l = 0; l < LINES; l++)
+                if (s.lines[l].mark_epoch == (state_q.mark_epoch + 2'd1))
+                    s.lines[l].marks_self_only = 1'b1;
+        end
+        if (force_reset || !state_q.target_valid || state_q.target_pc != t_pc) begin
+            s.target_mark_attempted = 1'b0;
+            s.target_next_rescan    = 1'b0;
+            s.target_deferred       = 1'b0;
+        end
+        s.target_valid        = 1'b1;
+        s.target_pc           = t_pc;
+        s.target_raw_lin      = cs_base + fetch_offset_mask(t_pc, code32);
+        s.target_next_pc      = (FETCH_HALVES >= 3) ? t_next_pc : 32'd0;
+        s.target_next_raw_lin = (FETCH_HALVES >= 3) ? (cs_base + fetch_offset_mask(t_next_pc, code32)) : 32'd0;
+    endfunction
+
     function automatic logic is_device(input logic [31:0] address);
-        return (ENABLE_DEVICE_MMIO && address[31:17] == 15'h5) ||
-            (ENABLE_DEVICE_MMIO && device_mmio_enable && (address & device_mmio_mask) == (device_mmio_base & device_mmio_mask));
+        return ENABLE_DEVICE_MMIO &&
+            (is_vga_window(address) ||
+             is_device_mmio(address, device_mmio_enable, device_mmio_base, device_mmio_mask));
     endfunction
 
     // 11: the held target's block and whether the window's head block
@@ -343,8 +367,7 @@ module isb
     assign target_next_slot_available = target_next_slot() >= 0;
 
     logic [31:0] itlb_physical, stage12_phys_now, held_phys_addr_q;
-    logic        itlb_hit, itlb_miss, itlb_fault, held_pf_complete, held_phys_valid_q;
-    logic [15:0] itlb_pf_error;
+    logic        itlb_hit, itlb_miss, held_pf_complete, held_phys_valid_q;
     logic [3:0]  held_pf_err;
 
     // Precompute redirect line retention and BTB-discovery kill bits from registered
@@ -486,8 +509,8 @@ module isb
     end
 
     assign held_pf_complete = state_q.held && !held_phys_valid_q && reset_n && !init_valid &&
-        (itlb_fault || (pmh_i_resp_valid && pmh_i_resp_fault));
-    assign held_pf_err = itlb_fault ? itlb_pf_error[3:0] : pmh_i_resp_pf_error[3:0];
+        (pmh_i_resp.valid && pmh_i_resp.fault);
+    assign held_pf_err = pmh_i_resp.pf_error[3:0];
     // 12: commit the registered stage-11 lookup through the ITLB (or PMH on miss).
     itlb itlb (
         .clk          (clk),
@@ -498,21 +521,18 @@ module isb
         .cr4_pge      (cr4_pge),
         .inv_valid    (itlb_inv_valid),
         .inv_cmd      (itlb_inv_cmd),
-        .fill_valid   (itlb_fill_valid),
-        .fill_linear  (itlb_fill_linear),
-        .fill_pfn     (itlb_fill_pfn),
-        .fill_large   (itlb_fill_large),
-        .fill_u       (itlb_fill_u),
-        .fill_g       (itlb_fill_g),
-        .fill_pcd     (itlb_fill_pcd),
-        .fill_pwt     (itlb_fill_pwt),
+        .fill_valid   (itlb_fill.valid),
+        .fill_linear  (itlb_fill.linear),
+        .fill_pfn     (itlb_fill.pfn),
+        .fill_large   (itlb_fill.large_page),
+        .fill_u       (itlb_fill.u),
+        .fill_g       (itlb_fill.g),
+        .fill_pcd     (itlb_fill.pcd),
+        .fill_pwt     (itlb_fill.pwt),
         .linear       (stage12_linear_q),
         .physical     (itlb_physical),
         .hit          (itlb_hit),
-        .miss         (itlb_miss),
-        .fault        (itlb_fault),
-        .pf_error     (itlb_pf_error),
-        .memtype      ()
+        .miss         (itlb_miss)
     );
     assign stage12_phys_now = a20(itlb_physical, stage12_a20_q) & 32'hfffffff0;
     // 12: hold translated physical address stable once presented under I-cache backpressure.
@@ -525,9 +545,17 @@ module isb
             held_phys_addr_q  <= stage12_phys_now;
         end
     end
-    assign pmh_i_req_valid  = state_q.held && !held_phys_valid_q && reset_n && !init_valid &&
-                              !stop_fetch && !redirect_valid && itlb_miss;
-    assign pmh_i_req_linear = stage12_linear_q & 32'hffff_fff0;
+    wire pmh_i_req_v = state_q.held && !held_phys_valid_q && reset_n && !init_valid &&
+                       !stop_fetch && !redirect_valid && itlb_miss;
+    assign pmh_i_req = '{
+        valid:   pmh_i_req_v,
+        linear:  stage12_linear_q & 32'hffff_fff0,
+        write:   1'b0,
+        dirty:   1'b0,
+        user:    user_mode,
+        nonspec: 1'b0,
+        cancel:  !pmh_i_req_v
+    };
     assign lookup_valid = candidate_valid;
     assign lookup_linear = selected_linear;
     assign lookup_id = candidate_id;
@@ -652,7 +680,7 @@ module isb
         // the stage-14 rotator on this edge. The ISB stores the same result
         // below; the bypass avoids an extra wait when a resident block is
         // re-probed from a new starting byte.
-        if (btb_result_owner_q.valid && !prediction_bypass_block && !predictor_clear)
+        if (btb_result_owner_q.valid && !predictor_clear)
             for (int line = 0; line < LINES; line++)
                 if (state_q.lines[line].id == btb_result_owner_q.id &&
                         state_q.lines[line].base == btb_result_owner_q.physical &&
@@ -675,35 +703,23 @@ module isb
     // 13: select fresh response control alongside the retained ISB half.
     // Line bytes/predecode live in dedicated CE-only `line_data_q`/`line_pre_q` regs.
     state_t fill_view;
-    always_comb begin
+    always_comb begin : build_fill_view
         fill_view = state_q;
         if (response_valid)
             for (int line = 0; line < LINES; line++)
                 if (state_q.lines[line].pending && line_is_resp_id[line]) begin
-                    fill_view.lines[line].pending = 0;
-                    fill_view.lines[line].valid = 1;
-                    fill_view.lines[line].page_fault = 0;
-                    fill_view.lines[line].pf_error = 4'd0;
-                    fill_view.lines[line].count = 16;
-                    fill_view.lines[line].marks = '0;
-                    fill_view.lines[line].marks_from_zero = 1'b0;
-                    fill_view.target_mark_attempted = 0;
+                    fill_view.lines[line] = install_filled_line(state_q.lines[line], 1'b0, 4'd0);
+                    fill_view.target_mark_attempted = 1'b0;
                     if (line_is_target_next[line]) fill_view.target_next_rescan = 1'b1;
                 end
         if (held_pf_complete)
             for (int line = 0; line < LINES; line++)
                 if (state_q.lines[line].pending && line_is_held_id[line]) begin
-                    fill_view.lines[line].pending = 0;
-                    fill_view.lines[line].valid = 1;
-                    fill_view.lines[line].page_fault = 1;
-                    fill_view.lines[line].pf_error = held_pf_err;
-                    fill_view.lines[line].count = 16;
-                    fill_view.lines[line].marks = '0;
-                    fill_view.lines[line].marks_from_zero = 1'b0;
+                    fill_view.lines[line] = install_filled_line(state_q.lines[line], 1'b1, held_pf_err);
                     fill_view.lines[line].prediction = '0;
                     fill_view.lines[line].prediction.valid = !stage12_pf_train_kill;
                     fill_view.lines[line].prediction.linear_base = stage12_linear_q & 32'hffff_fff0;
-                    fill_view.target_mark_attempted = 0;
+                    fill_view.target_mark_attempted = 1'b0;
                     if (line_is_target_next[line]) fill_view.target_next_rescan = 1'b1;
                 end
         for (int line = 0; line < LINES; line++)
@@ -723,10 +739,7 @@ module isb
         logic catch_up_ahead, catch_up_behind;
         logic write_marks, block_current, mark_current;
         logic [1:0] mark_epoch;
-        logic [31:0] pf_next_pc, s13_next_pc;
         state_d = fill_view;
-        pf_next_pc = 32'd0;
-        s13_next_pc = 32'd0;
         mark_distance = 0;
         mark_dist32 = 0;
         mark_advance = 0;
@@ -799,45 +812,17 @@ module isb
             // `state_q.mark_epoch`, demote any prior target-epoch (`+1`) lines
             // to `marks_self_only` so the new target cannot glue onto stale
             // continuation marks from the abandoned target.
-            if (prefetch_valid && !redirect_valid) begin
-                pf_next_pc = (FETCH_HALVES >= 3) ? fetch_successor_block_pc(prefetch_pc, cs_base, code32) : 32'd0;
-                if (!state_q.target_valid || state_q.target_pc != prefetch_pc) begin
-                    state_d.target_mark_attempted = 0;
-                    state_d.target_next_rescan = 0;
-                    state_d.target_deferred = 0;
-                    for (int l = 0; l < LINES; l++)
-                        if (state_d.lines[l].mark_epoch == (state_q.mark_epoch + 2'd1))
-                            state_d.lines[l].marks_self_only = 1'b1;
-                end
-                state_d.target_valid = 1;
-                state_d.target_pc = prefetch_pc;
-                state_d.target_raw_lin = cs_base + fetch_offset_mask(prefetch_pc, code32);
-                state_d.target_next_pc = (FETCH_HALVES >= 3) ? pf_next_pc : 32'd0;
-                state_d.target_next_raw_lin = (FETCH_HALVES >= 3) ? (cs_base + fetch_offset_mask(pf_next_pc, code32)) : 32'd0;
-            end
-            if (stage13_taken) begin
-                s13_next_pc = (FETCH_HALVES >= 3) ? fetch_successor_block_pc(stage13_target, cs_base, code32) : 32'd0;
-                if (!state_q.target_valid || state_q.target_pc != stage13_target) begin
-                    for (int l = 0; l < LINES; l++)
-                        if (state_d.lines[l].mark_epoch == (state_q.mark_epoch + 2'd1))
-                            state_d.lines[l].marks_self_only = 1'b1;
-                end
-                state_d.target_valid = 1;
-                state_d.target_pc = stage13_target;
-                state_d.target_raw_lin = cs_base + fetch_offset_mask(stage13_target, code32);
-                state_d.target_next_pc = (FETCH_HALVES >= 3) ? s13_next_pc : 32'd0;
-                state_d.target_next_raw_lin = (FETCH_HALVES >= 3) ? (cs_base + fetch_offset_mask(s13_next_pc, code32)) : 32'd0;
-                state_d.target_mark_attempted = 0;
-                state_d.target_next_rescan = 0;
-                state_d.target_deferred = 0;
-            end
+            if (prefetch_valid && !redirect_valid)
+                set_spec_target(state_d, prefetch_pc, 1'b0);
+            if (stage13_taken)
+                set_spec_target(state_d, stage13_target, 1'b1);
             if ((state_d.target_valid != state_q.target_valid) ||
                 (state_d.target_valid && state_d.target_pc != state_q.target_pc)) begin
                 state_d.target_epoch = state_q.target_epoch + 5'd1;
             end
             if (request_valid && request_ready) begin
                 state_d.held = 0;
-                state_d.outstanding++;
+                state_d.outstanding = state_d.outstanding + 3'd1;
             end else if (held_pf_complete) begin
                 state_d.held = 0;
             end
@@ -878,21 +863,15 @@ module isb
                 state_d.held = 1;
                 state_d.address = candidate_address;
                 state_d.id = candidate_id;
-                state_d.lines[candidate_slot].valid = 0;
-                state_d.lines[candidate_slot].page_fault = 0;
-                state_d.lines[candidate_slot].pf_error = 4'd0;
-                state_d.lines[candidate_slot].count = 0;
-                state_d.lines[candidate_slot].pending = 1;
-                state_d.lines[candidate_slot].base = candidate_address;
-                state_d.lines[candidate_slot].id = candidate_id;
-                state_d.lines[candidate_slot].marks = '0;
-                state_d.lines[candidate_slot].marks_from_zero = 1'b0;
-                state_d.lines[candidate_slot].prediction = '0;
+                state_d.lines[candidate_slot] = clear_line_ctrl(state_d.lines[candidate_slot]);
+                state_d.lines[candidate_slot].pending = 1'b1;
+                state_d.lines[candidate_slot].base    = candidate_address;
+                state_d.lines[candidate_slot].id      = candidate_id;
             end
             // Match the fill by request identity rather than by slot index, so
             // a redirect's half permutation cannot strand its response.
             if (response_valid) begin
-                state_d.outstanding--;
+                state_d.outstanding = state_d.outstanding - 3'd1;
             end
             // ID has accepted a completely marked window and advanced the
             // stage-11 PC. Catch the independent ILD cursor up on the next
@@ -1006,7 +985,7 @@ module isb
         // `redirect_state_d.lines[*]` never depends on Stage-12 `request_ready`.
         if (request_valid && request_ready) begin
             redirect_state_d.held = 0;
-            redirect_state_d.outstanding++;
+            redirect_state_d.outstanding = redirect_state_d.outstanding + 3'd1;
         end
         if (!request_valid) begin
             redirect_state_d.held = 0;
@@ -1016,15 +995,11 @@ module isb
                         redirect_state_d.lines[line] = clear_line_ctrl(redirect_state_d.lines[line]);
         end
         if (response_valid) begin
-            redirect_state_d.outstanding--;
+            redirect_state_d.outstanding = redirect_state_d.outstanding - 3'd1;
             for (int line = 0; line < LINES; line++)
                 if (redirect_state_d.lines[line].pending && line_is_resp_id[line]) begin
-                    redirect_state_d.lines[line].pending = 0;
-                    redirect_state_d.lines[line].valid = 1;
-                    redirect_state_d.lines[line].count = 16;
-                    redirect_state_d.lines[line].marks = '0;
-                    redirect_state_d.lines[line].marks_from_zero = 1'b0;
-                    redirect_state_d.target_mark_attempted = 0;
+                    redirect_state_d.lines[line] = install_filled_line(redirect_state_d.lines[line], 1'b0, 4'd0);
+                    redirect_state_d.target_mark_attempted = 1'b0;
                 end
         end
 
@@ -1123,7 +1098,7 @@ module isb
         // 32-bit `outstanding++` adder: whenever `request_valid` is true, either `held`
         // stays 1 (!request_ready) or `outstanding` stays >= 1 (request_ready).
         if (redirect_state_d.epoch == 0 && !request_valid &&
-            (state_q.outstanding == 0 || (state_q.outstanding == 1 && response_valid)))
+            (state_q.outstanding == 3'd0 || (state_q.outstanding == 3'd1 && response_valid)))
             redirect_state_d.epoch = 1;
     end
 
@@ -1161,7 +1136,7 @@ module isb
             state_q.epoch <= 1;
         end else state_q <= state_d;
         if (reset_n && !init_valid) begin
-            assert (state_d.outstanding >= 0)
+            assert (!(response_valid && state_q.outstanding == 3'd0 && !(request_valid && request_ready)))
             else $fatal(1, "Unowned instruction response");
             for (int i = 0; i < HALVES; i++)
                 for (int j = i + 1; j < HALVES; j++)

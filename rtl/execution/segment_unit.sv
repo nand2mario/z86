@@ -48,11 +48,6 @@ module segment_unit
     input  logic              result_grant,
     input  logic              commit_valid,
     input  uop_tag_t          commit_macro,
-    // Legacy checked far-branch publication bridge.
-    input  logic              legacy_valid,
-    input  uop_tag_t          legacy_tag,
-    input  uop_tag_t          legacy_macro,
-    input  logic [15:0]       legacy_cs,
     input  logic [3:0]        p2_index = 4'd0,
     input  logic [3:0]        p3_index = 4'd0,
     output segment_state_t    p2_seg,
@@ -172,11 +167,10 @@ module segment_unit
          request.macrotag == owner_macro);
     assign launch = request_valid && !request_fault && phase == IDLE &&
         (!owner_valid || request.macrotag == owner_macro) &&
-        !legacy_valid && !killed && (!squash_valid || request.macrotag <= squash_cutoff);
+        !killed && (!squash_valid || request.macrotag <= squash_cutoff);
     assign owns_commit = (owner_valid && owner_macro == commit_macro) ||
-        (legacy_valid && legacy_macro == commit_macro) ||
         (cpl_write_valid && !owner_valid);
-    assign file_start = (launch && !owner_valid && is_segment_update(request.kind, request.op)) || legacy_valid;
+    assign file_start = launch && !owner_valid && is_segment_update(request.kind, request.op);
     assign file_publish = commit_valid && owns_commit && !killed;
     assign changed = owns_commit && file_changed;
     assign code_changed = owns_commit && file_code_changed;
@@ -260,10 +254,10 @@ module segment_unit
         build_mode = cmd_imm[8:4];
         desc_high = command_q.data[31:0];
         desc_low  = command_q.data[63:32];
-        seg_field_value = legacy_valid ? {16'd0, legacy_cs} : command_q.data[31:0];
+        seg_field_value = command_q.data[31:0];
         read_rec  = file_source_seg;
 
-        file_command_valid = legacy_valid && !killed;
+        file_command_valid = 1'b0;
         file_command = SEG_LEGACY_REAL;
         file_destination = cmd_imm[3:0];
         vm86_build = 1'b0;
@@ -279,9 +273,7 @@ module segment_unit
         query_next_valid = 1'b0;
         query_next_result = 32'd0;
 
-        if (legacy_valid) begin
-            file_destination = LSEG_CS;
-        end else if (phase == EXECUTE && !killed) begin
+        if (phase == EXECUTE && !killed) begin
             case (command_q.op)
                 SEG_WRITE_SELECTOR: begin
                     file_destination = cmd_lseg;
@@ -755,7 +747,6 @@ module segment_unit
         .checkpoint_publish (checkpoint_publish && owns_commit && !killed),
         .command_valid      (file_command_valid),
         .command          (file_command),
-        .use_committed_cs (legacy_valid),
         .source           (file_source),
         .destination      (file_destination),
         .p2_index         (p2_index),
@@ -818,7 +809,7 @@ module segment_unit
                 query_valid_q <= 1'b0;
             end
             if (tag_restart) begin
-                assert (phase == IDLE && !request_valid && !legacy_valid)
+                assert (phase == IDLE && !request_valid)
                 else $fatal(1, "Segment tag restart before command drain");
                 owner_tag <= 0;
             end
@@ -876,16 +867,8 @@ module segment_unit
                 end
                 default: ;
             endcase
-            if (legacy_valid) begin
-                assert (!owner_valid && phase == IDLE)
-                else $fatal(1, "Far segment update conflicts with an AGU owner");
-                owner_valid <= 1;
-                owner_tag <= legacy_tag;
-                owner_macro <= legacy_macro;
-                complete <= 1;
-            end
             if (file_publish) begin
-                assert (prepared || legacy_valid || cpl_write_valid)
+                assert (prepared || cpl_write_valid)
                 else $fatal(1, "Uncompleted segment operation reached publication");
                 owner_valid <= 0;
                 complete <= 0;

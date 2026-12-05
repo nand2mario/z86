@@ -15,9 +15,7 @@
 module nextip
     import z86_pkg::*;
     import z86_fetch_pkg::*;
-#(
-    parameter bit HAS_REDIRECT_LINEAR = 0
-) (
+(
     input  logic          clk,
     input  logic          reset_n,
     input  logic          init_valid,
@@ -222,7 +220,7 @@ module nextip
     // `restart_request.valid` so late `recovery_accept` only drives a 2:1 mux.
     always_comb begin : select_source
         fetch_select_t non_restart_sel;
-        logic [31:0] non_restart_lin, fallback_restart_lin;
+        logic [31:0] non_restart_lin;
         non_restart_sel = lookahead2_request;
         if (target_next_request.valid) non_restart_sel = target_next_request;
         if (revisit_request.valid) non_restart_sel = revisit_request;
@@ -231,13 +229,9 @@ module nextip
         if (demand_request.valid) non_restart_sel = demand_request;
         if (prediction_request.valid) non_restart_sel = prediction_request;
         non_restart_lin = cs_base + fetch_offset_mask(non_restart_sel.pc, code32);
-        fallback_restart_lin = HAS_REDIRECT_LINEAR ? redirect_linear :
-            (cs_base + fetch_offset_mask(restart_request.pc, code32));
         selected = restart_request.valid ? restart_request : non_restart_sel;
-        linear   = restart_request.valid ? fallback_restart_lin : non_restart_lin;
+        linear   = restart_request.valid ? redirect_linear : non_restart_lin;
     end
-    logic unused_redirect_linear;
-    assign unused_redirect_linear = ^redirect_linear;
     // 11: the selected source's physical line and resident half.
     always_comb begin : source_lines
         physical = (LINES >= 3) ? next2_line : head_line;

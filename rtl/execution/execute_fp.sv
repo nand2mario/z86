@@ -91,10 +91,6 @@ module execute_fp
                 end
                 v = {48'd0, merged_sw};
             end
-            FP_OP_FXCH: begin
-                // US5852726 / E267: pointer swap occurred in fRAT at Stage 21; retires in order.
-                v = 64'd0;
-            end
             FP_OP_XORS: begin
                 // E176: FXORS copies source A payload/exp/dtype and XORs sign bits (FABS/FCHS).
                 v = a;
@@ -118,8 +114,8 @@ module execute_fp
                 endcase
             end
             FP_OP_FSW_AND: begin
-                // E173 FNCLEX (u.mask[0]=0: AND) and 363D/0EB6/114E (u.mask[0]=1: OR) on low FSW byte.
-                if (u.mask[0]) begin
+                // E173 FNCLEX (aux.fp.fcc_mask[0]=0: AND) and 363D/0EB6/114E (=1: OR) on low FSW byte.
+                if (u.aux.fp.fcc_mask[0]) begin
                     logic [15:0] or_sw;
                     logic es_n;
                     or_sw = {fsw[15:8], a[7:0] | b[7:0]};
@@ -141,15 +137,15 @@ module execute_fp
             end
             FP_OP_FCC_CLEAR: begin
                 // 120h WUINSERT.FLAGS(a, b, FLAGS_X87_*): copy 86-bit packet a, attach local flags b[5:0],
-                // publish selected FCC bits (u.mask[3:0]) and optional PE (u.mask[5] && b[4]).
+                // publish selected FCC bits (`aux.fp.fcc_mask`) and optional PE (`aux.fp.pub_pe && b[4]`).
                 logic [3:0] fcc_m;
-                fcc_m = (u.mask[3:0] == 4'd0 && !u.mask[5]) ? 4'b1111 : u.mask[3:0];
+                fcc_m = (u.aux.fp.fcc_mask == 4'd0 && !u.aux.fp.pub_pe) ? 4'b1111 : u.aux.fp.fcc_mask;
                 v     = a;
                 v_fp  = a_fp;
                 candidate.local_flags  = '{value: b[5:0], valid: 6'h3f};
                 candidate.flags[14:11] = fcc_m;
                 candidate.flags[10:7]  = b[3:0];
-                if (u.mask[5] && b[4]) begin
+                if (u.aux.fp.pub_pe && b[4]) begin
                     candidate.flags[15] = 1'b1;
                     candidate.flags[5]  = 1'b1;
                 end

@@ -5,7 +5,6 @@
 module execute_integer
     import z86_pkg::*;
 #(
-    parameter bit ENABLE_DEVICE_MMIO = 0,
     parameter bit PORT1_ALU          = 0
 ) (
     input  execution_payload_t payload,
@@ -28,11 +27,6 @@ module execute_integer
     input  logic               tentative_vm,
     input  logic [1:0]         segment_cpl,
     input  logic [15:0]        segments[6],
-    input  logic               a20_enable,
-    input  logic               device_mmio_enable,
-    input  logic [31:0]        device_mmio_base,
-    input  logic [31:0]        device_mmio_mask,
-    input  logic               protect_uma,
     output writeback_t         candidate,
     output logic               supported
 );
@@ -399,40 +393,16 @@ module execute_integer
             U_EA: begin
                 // Generated LEA and 619 ADDR_ADD use the renamed base/index pair
                 // plus captured displacement (DF-signed when u.op == EA_STRIDE).
-                // Port 1 only executes non-faulting EA_OFFSET / EA_STRIDE.
+                // Real memory accesses always route through AGU (Ports 2/3).
                 logic [31:0] ea_disp;
                 ea_disp = (u.op == EA_STRIDE && rrf_flags[10]) ?
                     (32'd0 - u.address.displacement) : u.address.displacement;
                 offset = a32 + (b32 << (u.address.enabled ? u.address.scale : 2'd0)) +
                     (u.address.enabled ? ea_disp : 32'd0);
                 if (!u.address.enabled || !u.address.addr32) offset = {16'd0, offset[15:0]};
-                if (PORT1_ALU) begin
-                    v = {32'd0, offset};
-                end else begin
-                    linear = (u.seg == 4'd1 ? cs_base :
-                        u.seg < 4'd6 ? {12'b0, segments[u.seg[2:0]], 4'b0} : 32'd0) + offset;
-                    v = {32'd0, (u.op inside {EA_OFFSET, EA_STRIDE, EA_REG37_FINAL}) ? offset : a20(linear, a20_enable)};
-                    if (u.op == EA_REG37_FINAL && control_protocol.reg37_phase != REG37_IDLE)
-                        eventcode = 8'd255;
-                    candidate.device = !(u.op inside {EA_OFFSET, EA_STRIDE, EA_REG37_FINAL}) &&
-                        ((ENABLE_DEVICE_MMIO && linear[31:17] == 15'h5) ||
-                        (ENABLE_DEVICE_MMIO && device_mmio_enable &&
-                         (a20(linear, a20_enable) & device_mmio_mask) == (device_mmio_base & device_mmio_mask)));
-                    if (!(u.op inside {EA_OFFSET, EA_STRIDE, EA_REG37_FINAL}) && offset + 32'(u.op) > 32'h10000)
-                        eventcode = u.seg == 2 ? 8'd13 : 8'd14;
-                    // MMIO/VGA/UMA windows are >=64 KiB aligned and span <= 4 bytes,
-                    // so comparing byte 0 against byte (u.op - 1) is exact.
-                    if (!(u.op inside {EA_OFFSET, EA_STRIDE, EA_REG37_FINAL}) && u.op > 5'd1) begin
-                        automatic logic [31:0] last_lin;
-                        last_lin = linear + {27'd0, u.op - 5'd1};
-                        m = a20(last_lin, a20_enable);
-                        if (candidate.device != ((ENABLE_DEVICE_MMIO && last_lin[31:17] == 15'h5) ||
-                                                 (ENABLE_DEVICE_MMIO && device_mmio_enable &&
-                                                  (m & device_mmio_mask) == (device_mmio_base & device_mmio_mask))) ||
-                            (protect_uma && (v[31:18] == 14'h0003) != (m[31:18] == 14'h0003)))
-                            eventcode = 255;
-                    end
-                end
+                v = {32'd0, offset};
+                if (!PORT1_ALU && u.op == EA_REG37_FINAL && control_protocol.reg37_phase != REG37_IDLE)
+                    eventcode = 8'd255;
             end
             U_BR: begin
                 branch_value = branch_target;
@@ -460,7 +430,6 @@ module execute_integer
                     SYSTEM_MS_LOCAL: v = 0; // MS already performed test/decrement.
                     SYSTEM_IRET_BEGIN: v = 0;
                     SYSTEM_ELEMENT_BEGIN, SYSTEM_SEQUENCE_END: v = 0;
-                    SYSTEM_BIND_EVENT: v = {48'd0, a32[15:0]};
                     SYSTEM_SOFT_EVENT: v = {32'd0, a32};
                     SYSTEM_CHECK_IVT: begin
                         v = {32'd0, a32 << 2};
@@ -616,13 +585,6 @@ module execute_integer
                             end
                         end
                     end
-                    SYSTEM_WAIT_CHECK: begin
-                        v = {32'd0, cr0};
-                        if (cr0[1] && cr0[3]) eventcode = 8'd8;
-                    end
-                    SYSTEM_FP_SYNC: begin
-                        if (a32 != cr0) eventcode = 255;
-                    end
                     SYSTEM_STAGE_CR0: v = {32'd0, (cr0 & ~32'd8) | (a32 & 32'd8)};
                     default: eventcode = 255;
                 endcase
@@ -690,11 +652,6 @@ module execute_integer
                     valid: 6'h3f
                 };
             end
-            U_SEG: if (!PORT1_ALU) begin
-                if (u.op inside {[5'd8:5'd13]}) v = {48'b0, segments[u.op-8]};
-                else if (u.op == SEG_SS_SHADOW) v = {32'd0, a32};
-                else supported = 0; // Segment updates belong to the AGU.
-            end
             U_FLAGS: if (!PORT1_ALU) begin
                 candidate.irq_shadow = u.op == FLAGS_STAGE_IRQ && !f[9];
                 v = {32'd0, rrf_flags};
@@ -753,6 +710,11 @@ module execute_integer
                     13: v = {32'd0, rrf_flags | 32'h400};
                     default: v = {32'd0, rrf_flags};
                 endcase
+            end
+            U_SEG: if (!PORT1_ALU && (u.op inside {[5'd8:5'd13]})) begin
+                v = {48'd0, segments[3'(u.op - 5'd8)]};
+            end else begin
+                supported = 0;
             end
             U_BAD: begin
                 if (u.op[4]) begin

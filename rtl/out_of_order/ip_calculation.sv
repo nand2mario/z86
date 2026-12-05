@@ -3,7 +3,9 @@
 // (Shen & Lipasti §7.2.3; US5463745 Figs. 9–10).
 module ip_calculation
     import z86_pkg::*;
-(
+#(
+    parameter bit ENABLE_LEGACY_619 = 1'b0
+) (
     input  logic                clk,
     input  logic                reset_n,
     input  logic                init_valid,
@@ -67,7 +69,8 @@ module ip_calculation
     assign len012_sum = 7'(len01_sum) + 7'(queued1_macro.length);
     assign set_ip0 = accept0 && (payload0.u.kind == U_BR ||
         (payload0.u.kind == U_SYSTEM && payload0.u.op == SYSTEM_SET_NEXT_IP));
-    assign loadmar0 = accept0 && payload0.u.kind == U_SYSTEM && payload0.u.op == SYSTEM_LOADMAR;
+    assign loadmar0 = ENABLE_LEGACY_619 && accept0 &&
+        payload0.u.kind == U_SYSTEM && payload0.u.op == SYSTEM_LOADMAR;
     assign advance_repeat_ip = loadmar0 && target_valid_q && branch_target_q == committed_ip;
     assign fallthrough_ip = committed_ip + 32'(context_macro.length);
     assign use_branch0_ip = !advance_repeat_ip && (context_macro.branch || set_ip0 || target_valid_q);

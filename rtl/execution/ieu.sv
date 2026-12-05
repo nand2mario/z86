@@ -14,8 +14,8 @@
 // training → predictor_*/rsb_restore*.
 module ieu
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
-    parameter bit ENABLE_DEVICE_MMIO = 0,
     parameter bit ENABLE_LEGACY_619  = 0
 ) (
     input  logic                      clk,
@@ -50,13 +50,9 @@ module ieu
     input  logic [31:0]               segment_cs_base,
     input  logic [31:0]               segment_cs_limit,
     input  logic [1:0]                segment_cpl,
-    input  control_protocol_t         control_protocol,
     input  logic [15:0]               segments[6],
+    input  control_protocol_t         control_protocol,
     input  logic                      a20_enable,
-    input  logic                      device_mmio_enable,
-    input  logic [31:0]               device_mmio_base,
-    input  logic [31:0]               device_mmio_mask,
-    input  logic                      protect_uma,
     input  logic                      serial_active,
     input  logic                      single_step,
     input  logic [5:0]                pmc_inc0,
@@ -93,17 +89,11 @@ module ieu
     output uop_tag_t                  redirect_tag,
     output uop_tag_t                  redirect_last_tag,
     output logic [31:0]               redirect_target,
-    output logic                      predictor_train,
-    output logic                      predictor_conditional,
-    output logic [1:0]                predictor_type,
-    output logic                      predictor_taken,
-    output logic                      predictor_mispredict,
-    output logic [31:0]               predictor_pc,
-    output logic [10:0]               predictor_ghr,
-    output logic [31:0]               predictor_target,
+    output predictor_train_t          predictor,
     output logic                      rsb_restore,
     output logic [4:0]                rsb_restore_used,
     output logic [10:0]               ghr_restore_val,
+    output logic                      iret_begin,
 
     // Serialized far-branch selector and event binding, held until retirement.
     input  logic                      retirement_serial_release,
@@ -115,10 +105,7 @@ module ieu
     input  logic [31:0]               hw_cr2_data,
     input  logic                      native_event_seed,
     input  logic [31:0]               native_event_reg37,
-    output logic                      far_branch_valid,
-    output uop_tag_t                  far_branch_tag,
-    output logic [15:0]               far_branch_cs,
-    output logic [31:0]               event_flags,
+    output logic [31:0]               cr2_out,
     output logic [31:0]               cr3_out,
     output logic [31:0]               cr4_out,
     output logic [31:0]               dr0_out,
@@ -166,7 +153,7 @@ module ieu
     // Local datapath state: JEU target/fault, CR read/write, event binding
     // -------------------------------------------------------------------------
     logic [31:0] branch_target, control_read_data;
-    logic [31:0] cr2_unused, cr4_local;
+    logic [31:0] cr4_local;
     logic [31:0] dr_local[4], dr6_local, dr7_local;
     logic [31:0] live_reg37_q;
     logic        tentative_vm_q;
@@ -174,8 +161,7 @@ module ieu
     logic [3:0]  inst_bp_hits;
     logic [7:0] branch_fault;
     logic [31:0] branch_predicted;
-    uop_tag_t event_binding_macro;
-    logic control_read_supported, control_write_supported, event_binding_valid;
+    logic control_read_supported, control_write_supported;
     logic itlb_cmd_armed, sig_cc_uop;
     logic [1:0] effective_cpl;
     logic [4:0] rsb_restore_used_q;
@@ -254,7 +240,7 @@ module ieu
     writeback_t int0_candidate, fp_candidate;
     logic int0_supported, fp_supported;
 
-    execute_integer #(.ENABLE_DEVICE_MMIO(ENABLE_DEVICE_MMIO), .PORT1_ALU(1'b0)) integer_unit (
+    execute_integer #(.PORT1_ALU(1'b0)) integer_unit (
         .cr0,
         .cr4       (cr4_local),
         .control_read_data,
@@ -275,11 +261,6 @@ module ieu
         .tentative_vm           (tentative_vm_q),
         .segment_cpl            (effective_cpl),
         .segments,
-        .a20_enable,
-        .device_mmio_enable,
-        .device_mmio_base,
-        .device_mmio_mask,
-        .protect_uma,
         .candidate (int0_candidate),
         .supported (int0_supported)
     );
@@ -297,7 +278,7 @@ module ieu
         fp_supported : int0_supported;
     generate
         if (!SINGLE_ALU) begin : gen_int1_unit
-            execute_integer #(.ENABLE_DEVICE_MMIO(ENABLE_DEVICE_MMIO), .PORT1_ALU(1'b1)) integer1_unit (
+            execute_integer #(.PORT1_ALU(1'b1)) integer1_unit (
                 .cr0,
                 .cr4       (cr4_local),
                 .control_read_data (32'd0),
@@ -318,11 +299,6 @@ module ieu
                 .tentative_vm           (tentative_vm_q),
                 .segment_cpl            (effective_cpl),
                 .segments,
-                .a20_enable,
-                .device_mmio_enable,
-                .device_mmio_base,
-                .device_mmio_mask,
-                .protect_uma,
                 .candidate (integer1_candidate),
                 .supported (integer1_supported)
             );
@@ -391,7 +367,7 @@ module ieu
         .read_data       (control_read_data),
         .read_supported  (control_read_supported),
         .write_supported (control_write_supported),
-        .cr2             (cr2_unused),
+        .cr2             (cr2_out),
         .cr3             (cr3_out),
         .cr4             (cr4_local),
         .dr0             (dr_local[0]),
@@ -523,9 +499,6 @@ module ieu
             branch_fault = 8'd255;
         if ((execution_payload[BR_PORT].flags_valid & u.required_flags) != u.required_flags)
             branch_fault = 8'd255;
-        if (u.op inside {BR_IRET, BR_INTERRUPT} &&
-            (!event_binding_valid || event_binding_macro != execution_payload[BR_PORT].macrotag))
-            branch_fault = 8'd255;
     end
     assign branch_tag = execution_payload[BR_PORT].tag;
     assign branch_predicted = branch_prediction_q;
@@ -550,9 +523,7 @@ module ieu
     );
     // C7 §7.3.2: allocate/update the BTB when JEU resolves the branch, not at
     // retirement. Ending-byte index matches US5574871 Fig. 7.
-    assign predictor_train = branch_resolved;
-    assign predictor_conditional = branch_conditional_q;
-    assign predictor_type = branch_type_q;
+    wire predictor_taken_w = branch_target != branch_nextip_q;
     // Capture the RSB pointer and post-branch GHR on the resolve cycle. recovery_accept is the
     // following cycle, after a younger branch may have overwritten the slot.
     logic [10:0] ghr_restore_q;
@@ -563,55 +534,29 @@ module ieu
         end else if (branch_resolved) begin
             rsb_restore_used_q <= branch_rsb_used_q;
             ghr_restore_q      <= branch_conditional_q ?
-                {branch_restore_ghr_q[9:0], predictor_taken} : branch_restore_ghr_q;
+                {branch_restore_ghr_q[9:0], predictor_taken_w} : branch_restore_ghr_q;
         end
     end
-    assign rsb_restore = recovery_accept;
+    assign rsb_restore      = recovery_accept;
     assign rsb_restore_used = rsb_restore_used_q;
-    assign ghr_restore_val = ghr_restore_q;
-    assign predictor_taken = branch_target != branch_nextip_q;
-    assign predictor_mispredict = branch_target != branch_predicted;
-    assign predictor_pc = branch_nlip_q;
-    assign predictor_ghr = branch_train_ghr_q;
-    assign predictor_target = branch_conditional_q ? branch_static_target_q : branch_target;
-    // US5463745 Fig. 4: branch targets use ordinary result data. Current
-    // far transfers serialize, so one tagged holder retains their extra CS
-    // selector until retirement; it is not a 32-bit column in every ROB row.
-    always_ff @(posedge clk) begin
-        if (!reset_n || init_valid) begin
-            far_branch_valid <= 0;
-            far_branch_tag <= 0;
-            far_branch_cs <= 0;
-        end else begin
-            if (wb_grants[BR_WB] && execution_payload[BR_PORT].u.kind == U_BR &&
-                execution_payload[BR_PORT].u.op inside {BR_FAR, BR_IRET, BR_INTERRUPT}) begin
-                assert (serial_active && !far_branch_valid)
-                else $fatal(1, "Far branch selector lacks exclusive serial ownership");
-                far_branch_valid <= 1;
-                far_branch_tag <= execution_payload[BR_PORT].tag;
-                far_branch_cs <= execution_payload[BR_PORT].b[15:0];
-            end
-            if (rat_clear || retirement_serial_release) far_branch_valid <= 0;
-        end
-    end
-    // Serialized event returns bind selector + full EFLAGS without widening
-    // every ROB result. The selector remains ordinary dependency-carried data.
-    // Chapter 7 §7.5.1.2: event records are separate from ordinary EU results.
-    always_ff @(posedge clk) begin
-        if (!reset_n || init_valid || rat_clear || retirement_serial_release) begin
-            event_binding_valid <= 0;
-            event_binding_macro <= 0;
-            event_flags <= 0;
-        end else if (wb_grants[WB_INTEGER] && execution_payload[0].u.kind == U_SYSTEM &&
-                     execution_payload[0].u.op == SYSTEM_BIND_EVENT) begin
-            assert (serial_active && !event_binding_valid)
-                else $fatal(1, "Event operands lost exclusive ownership");
-            event_binding_valid <= 1;
-            event_binding_macro <= execution_payload[0].macrotag;
-            // Real-mode IRET leaves VM/VIF/VIP unchanged; bit 1 is fixed.
-            event_flags <= ((execution_payload[0].b[31:0] & 32'h00257fd5) |
-                            (eflags & 32'h001a0000) | 32'd2);
-        end
-    end
+    assign ghr_restore_val  = ghr_restore_q;
+    assign predictor = '{
+        clear:       1'b0,
+        train:       branch_resolved,
+        conditional: branch_conditional_q,
+        train_type:  branch_type_q,
+        taken:       predictor_taken_w,
+        mispredict:  branch_target != branch_predicted,
+        pc:          branch_nlip_q,
+        target:      branch_conditional_q ? branch_static_target_q : branch_target,
+        ghr:         branch_train_ghr_q
+    };
+
+    // 83: Port-0 NMI-unblock pulse on IRET_BEGIN or CREG_1CF=4 writeback.
+    assign iret_begin = wb_grants[WB_INTEGER] && execution_payload[0].u.kind == U_SYSTEM &&
+        (execution_payload[0].u.op == SYSTEM_IRET_BEGIN ||
+         (execution_payload[0].u.op == SYSTEM_WRITE_CREG &&
+          execution_payload[0].b[8:0] == CREG_1CF &&
+          execution_payload[0].a[31:0] == 32'd4));
 
 endmodule

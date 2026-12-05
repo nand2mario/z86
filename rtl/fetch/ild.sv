@@ -11,7 +11,6 @@ module ild
     import z86_pkg::*;
     import z86_fetch_pkg::*;
 #(
-    parameter bit HAS_CS_BASE_P16 = 0,
     parameter bit HAS_PREDECODE = 0
 ) (
     input  logic clk,
@@ -19,7 +18,7 @@ module ild
     input  logic init_valid,
     input  logic redirect_valid,
     input  logic [31:0] cs_base,
-    input  logic [31:0] cs_base_p16_in = 32'd0,
+    input  logic [31:0] cs_base_p16_in,
     input  logic code32,
     input  logic a20_enable,
     input  fetch_state_t state_view,
@@ -82,9 +81,9 @@ module ild
 
     function automatic logic [4:0] count_of(input fetch_line_t [LINES-1:0] lines,
                                            input logic [LINES-1:0] select);
-        count_of = '0;
-        for (int line = 0; line < LINES; line++)
-            if (select[line]) count_of |= lines[line].count;
+        logic unused_lines;
+        unused_lines = lines[0].valid;
+        return (|select) ? 5'd16 : 5'd0;
     endfunction
 
     function automatic logic [31:0] id_of(input fetch_line_t [LINES-1:0] lines,
@@ -92,23 +91,6 @@ module ild
         id_of = '0;
         for (int line = 0; line < LINES; line++)
             if (select[line]) id_of |= lines[line].id;
-    endfunction
-
-    // 13H: 2-LUT-level 32-bit equality avoids 4-stage CARRY8 comparator chains.
-    function automatic logic eq32_no_carry(input logic [31:0] a, input logic [31:0] b);
-        logic [10:0] eq_s;
-        eq_s[0]  = (a[2:0]   == b[2:0]);
-        eq_s[1]  = (a[5:3]   == b[5:3]);
-        eq_s[2]  = (a[8:6]   == b[8:6]);
-        eq_s[3]  = (a[11:9]  == b[11:9]);
-        eq_s[4]  = (a[14:12] == b[14:12]);
-        eq_s[5]  = (a[17:15] == b[17:15]);
-        eq_s[6]  = (a[20:18] == b[20:18]);
-        eq_s[7]  = (a[23:21] == b[23:21]);
-        eq_s[8]  = (a[26:24] == b[26:24]);
-        eq_s[9]  = (a[29:27] == b[29:27]);
-        eq_s[10] = (a[31:30] == b[31:30]);
-        return (&eq_s[5:0]) && (&eq_s[10:6]);
     endfunction
 
     function automatic logic still_holds(input fetch_line_t [LINES-1:0] lines,
@@ -179,7 +161,6 @@ module ild
                     byte_view.lines[line].valid = 1;
                     byte_view.lines[line].data = response_data;
                     byte_view.lines[line].pre = eff_response_pre;
-                    byte_view.lines[line].count = 16;
                     byte_view.target_mark_attempted = 0;
                 end
             end
@@ -191,44 +172,9 @@ module ild
     // Precompute line lookups for both registered PCs (`state_view.mark_pc` and
     // `result_next_pc_q`) in parallel with `still_holds` so `pre_view` skips
     // serial 32-bit `effective_mark_pc -> successor -> line_of -> half_holding`.
-    // 13H: compute raw linear address of the next 16-byte block in a single 28-bit increment
-    // instead of 3 serial 32-bit adders (`cs_base + mask(pc) -> pc + 16 - lin[3:0] -> cs_base + succ`),
-    // handling 16-bit `0xffff -> 0x0000` IP wrap and arbitrary byte-aligned `cs_base` identically.
-    function automatic logic [31:0] fast_succ_raw_lin(
-        input logic [31:0] pc,
-        input logic [31:0] base,
-        input logic [31:0] cur_raw_lin,
-        input logic        is_code32
-    );
-        logic wraps16;
-        logic [27:0] wrap_hi;
-        wraps16 = !is_code32 && (pc[15:4] == 12'hfff) && (pc[3:0] >= cur_raw_lin[3:0]);
-        wrap_hi = (base[3:0] == 4'd0) ? base[31:4] : (base[31:4] + 28'd1);
-        return {wraps16 ? wrap_hi : (cur_raw_lin[31:4] + 28'd1), 4'b0000};
-    endfunction
-
-    // 13H: single-adder parallel successor from `base_p16 = base + 16` so `mark_carry_raw_lin`
-    // and `active_next_raw` never chain a second CARRY8 tree behind `raw_linear_of`.
-    function automatic logic [31:0] fast_succ_from_pc(
-        input logic [31:0] pc,
-        input logic [31:0] base,
-        input logic [31:0] base_p16,
-        input logic        is_code32
-    );
-        logic [3:0] low4;
-        logic wraps16;
-        logic [27:0] wrap_hi;
-        logic [31:0] seq_next;
-        low4     = base[3:0] + pc[3:0];
-        wraps16  = !is_code32 && (pc[15:4] == 12'hfff) && (pc[3:0] >= low4);
-        wrap_hi  = (base[3:0] == 4'd0) ? base[31:4] : base_p16[31:4];
-        seq_next = base_p16 + fetch_offset_mask(pc, is_code32);
-        return {wraps16 ? wrap_hi : seq_next[31:4], 4'b0000};
-    endfunction
-
     logic [31:0] cs_base_p16;
     (* extract_reset = "no" *) logic [31:0] res_raw_lin_q, res_carry_raw_lin_q;
-    assign cs_base_p16 = HAS_CS_BASE_P16 ? cs_base_p16_in : (cs_base + 32'd16);
+    assign cs_base_p16 = cs_base_p16_in;
 
     assign use_result_pc = result_q.valid && !result_q.target &&
         still_holds(state_view.lines, result_q.block_sel, result_q.block_id) &&
@@ -847,294 +793,6 @@ endmodule
 
 // Shen & Lipasti §7.3.1, Fig. 7.6; US5758116 Fig. 3A: ILD precedes
 // semantic translation. Narrow implementation: one boundary from an aligned
-// window. Used by independent IFU candidate ILDs and decoder validation;
-// id_input_buffer steers stored byte marks instead of instantiating ILDs.
-// No classifier or microcode dependency.
-// Grammar is legacy x86 with 16-bit defaults; unknown escape forms stay unknown
-// rather than guessing a boundary. Legality/privilege remain decoder concerns.
-// The prefix run arrives as an input so that a caller decoding many positions
-// of one block can classify each byte once instead of once per position.
-module instruction_length_core
-    import z86_pkg::*;
-(
-    input  logic [119:0]        bytes_in,
-    input  logic [4:0]          available,
-    input  prefixes_t           prefixes,
-    output logic                known,
-    output logic                complete,
-    output logic                overlength,
-    output logic [4:0]          length,
-    output instruction_format_t format
-);
-    logic [7:0] opcode, modrm, sib;
-    logic escaped, modrm_present, sib_present;
-    logic [5:0] position, total;
-    logic [2:0] immediate_bytes, displacement_bytes, operand_bytes;
-
-    function automatic logic [7:0] byte_at(input logic [5:0] offset);
-        return offset < 15 ? 8'(bytes_in >> (offset * 8)) : 8'd0;
-    endfunction
-
-    // 13: decode legacy x86 instruction boundary from aligned candidate bytes.
-    always_comb begin
-        known = prefixes.present;
-        complete = 0;
-        overlength = prefixes.overlength;
-        position = {2'd0, prefixes.opcode_offset};
-        opcode = byte_at(position);
-        position = position + 6'd1;
-        escaped = opcode == 8'h0f;
-        operand_bytes = prefixes.operand32 ? 3'd4 : 3'd2;
-        immediate_bytes = 0;
-        displacement_bytes = 0;
-        modrm_present = 0;
-        sib_present = 0;
-        modrm = 0;
-        sib = 0;
-        format = '0;
-        if (escaped) begin
-            opcode = byte_at(position);
-            known = known && position < {1'b0, available};
-            position = position + 6'd1;
-            // Explicit legacy map. Unlisted/reserved encodings are not sized.
-            if (opcode inside {8'h00, 8'h01, 8'h02, 8'h03,
-                    8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h26,
-                    8'ha3, 8'ha4, 8'ha5, 8'hab, 8'hac, 8'had, 8'haf,
-                    8'hb0, 8'hb1, 8'hb2, 8'hb3, 8'hb4, 8'hb5, 8'hb6, 8'hb7,
-                    8'hba, 8'hbb, 8'hbc, 8'hbd, 8'hbe, 8'hbf, 8'hc0, 8'hc1, 8'hc7} ||
-                    opcode[7:4] inside {4'h4, 4'h9}) begin
-                modrm_present = 1;
-                if (opcode inside {8'ha4, 8'hac, 8'hba}) immediate_bytes = 1;
-            end else if (opcode[7:4] == 4'h8) begin
-                immediate_bytes = operand_bytes;
-            end else if (!(opcode inside {8'h06, 8'h08, 8'h09, 8'h0b, 8'hff,
-                    8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35,
-                    8'ha0, 8'ha1, 8'ha2, 8'ha8, 8'ha9, 8'haa} ||
-                    opcode[7:3] == 5'b11001)) begin
-                known = 0;
-            end
-        end else begin
-            modrm_present = (opcode < 8'h40 && !opcode[2]) ||
-                opcode[7:4] == 4'h8 || opcode[7:3] == 5'b11011 ||
-                opcode inside {8'h62, 8'h63, 8'h69, 8'h6b, 8'hc0, 8'hc1,
-                    8'hc4, 8'hc5, 8'hc6, 8'hc7, 8'hd0, 8'hd1, 8'hd2, 8'hd3,
-                    8'hf6, 8'hf7, 8'hfe, 8'hff};
-            if ((opcode < 8'h40 && opcode[2:0] == 4) ||
-                    opcode[7:4] == 4'h7 || opcode[7:3] == 5'b10110 ||
-                    opcode inside {8'h6a, 8'h6b, 8'h80, 8'h82, 8'h83, 8'ha8,
-                        8'hc0, 8'hc1, 8'hc6, 8'hcd, 8'hd4, 8'hd5,
-                        8'he0, 8'he1, 8'he2, 8'he3, 8'he4, 8'he5, 8'he6, 8'he7, 8'heb})
-                immediate_bytes = 1;
-            if ((opcode < 8'h40 && opcode[2:0] == 5) ||
-                    opcode[7:3] == 5'b10111 ||
-                    opcode inside {8'h68, 8'h69, 8'h81, 8'ha9, 8'hc7, 8'he8, 8'he9})
-                immediate_bytes = operand_bytes;
-            if (opcode inside {8'ha0, 8'ha1, 8'ha2, 8'ha3})
-                immediate_bytes = prefixes.address32 ? 3'd4 : 3'd2;
-            if (opcode inside {8'hc2, 8'hca}) immediate_bytes = 2;
-            if (opcode == 8'hc8) immediate_bytes = 3;
-            if (opcode inside {8'h9a, 8'hea}) immediate_bytes = operand_bytes + 3'd2;
-        end
-        format.opcode_end = position[4:0];
-        if (modrm_present) begin
-            modrm = byte_at(position);
-            known = known && position < {1'b0, available};
-            position = position + 6'd1;
-            sib_present = prefixes.address32 && modrm[7:6] != 3 && modrm[2:0] == 4;
-            if (sib_present) begin
-                sib = byte_at(position);
-                known = known && position < {1'b0, available};
-                position = position + 6'd1;
-            end
-            if (modrm[7:6] == 1) displacement_bytes = 1;
-            if (modrm[7:6] == 2) displacement_bytes = prefixes.address32 ? 3'd4 : 3'd2;
-            if (modrm[7:6] == 0) begin
-                if (!prefixes.address32 && modrm[2:0] == 6) displacement_bytes = 2;
-                if (prefixes.address32 && (sib_present ? sib[2:0] == 5 : modrm[2:0] == 5))
-                    displacement_bytes = 4;
-            end
-            if (!escaped && opcode inside {8'hf6, 8'hf7} && modrm[5:3] <= 1)
-                immediate_bytes = opcode[0] ? operand_bytes : 3'd1;
-        end
-        total = position + {3'd0, displacement_bytes} + {3'd0, immediate_bytes};
-        length = total > 15 ? 5'd15 : total[4:0];
-        overlength = overlength || (known && total > 15) ||
-            (prefixes.present && position > 15) ||
-            (!prefixes.present && available == 15);
-        complete = known && !overlength && total <= {1'b0, available};
-        format.prefixes = prefixes;
-        format.opcode = opcode;
-        format.escaped = escaped;
-        format.has_modrm = modrm_present;
-        format.has_sib = sib_present;
-        format.displacement_bytes = displacement_bytes;
-        format.immediate_offset = 5'(position + {3'd0, displacement_bytes});
-    end
-endmodule
-
-// One position, scanning its own prefix run. Decode validation and the
-// decoder's own length checks use this; the block decoder below shares one
-// prefix pre-decode across its sixteen positions and drives the core directly.
-module instruction_length
-    import z86_pkg::*;
-(
-    input  logic [119:0]        bytes_in,
-    input  logic [4:0]          available,
-    input  logic                dbit,
-    output logic                known,
-    output logic                complete,
-    output logic                overlength,
-    output logic [4:0]          length,
-    output instruction_format_t format
-);
-    prefixes_t prefixes;
-    always_comb begin
-        prefixes = scan_prefixes(bytes_in, available);
-        prefixes.operand32 = dbit ^ prefixes.operand32;
-        prefixes.address32 = dbit ^ prefixes.address32;
-    end
-    instruction_length_core core (
-        .bytes_in,
-        .available,
-        .prefixes,
-        .known,
-        .complete,
-        .overlength,
-        .length,
-        .format
-    );
-endmodule
-
-// One PLA (US5758116 Fig. 4): the length of a *raw* instruction — one that
-// "either has no prefix bytes or has had its prefix bytes stripped off" —
-// beginning at byte 0 of a four-byte window. Four bytes suffice because "the
-// first four bytes of a raw instruction along with DBIT information determine
-// the length of that instruction": the displacement and immediate bytes are
-// sized by the opcode, ModR/M and SIB rather than read. Prefixes never reach
-// here; the carry chain strips them and reports their effect as sticky flags.
-//
-// The published PLA sizes the instruction under DBIT's default operand and
-// address sizes, and when a 66 or 67 prefix turns out to precede a matching
-// length-varying opcode the fast chain aborts and a slow chain re-runs four
-// bytes per clock. z86 emits the length under all four override combinations
-// instead. That keeps the decode independent of the chain, which is what lets
-// several of these run in parallel, and costs a four-way select at the cell
-// rather than a multi-clock fallback. It is an authored divergence.
-//
-// `available` counts the real bytes from this position, which can exceed the
-// four-byte decode window: the window decides the grammar, the count decides
-// whether the instruction's remaining bytes have arrived.
-module raw_length
-    import z86_pkg::*;
-(
-    input  logic [31:0] bytes_in,        // four bytes from the first opcode byte
-    input  logic [4:0]  available,       // real bytes from the first opcode byte
-    input  logic        operand32,
-    input  logic        address32,
-    output logic [4:0]  length,          // raw instruction length, prefixes excluded
-    output logic        known,
-    output logic        complete,
-    output logic [2:0]  opcode_end,
-    output logic        has_modrm,
-    output logic        recognized
-);
-    logic [7:0] first, second, third, fourth, opcode, modrm, sib;
-    logic escaped, modrm_present, sib_present;
-    logic [2:0] base_end, displacement_bytes, immediate_bytes, operand_bytes;
-    logic [2:0] immediate_base;
-    logic operand_immediate, operand_immediate_plus_two, address_immediate;
-    logic [5:0] total;
-    logic [4:0] fixed_end;
-
-    assign first  = bytes_in[7:0];
-    assign second = bytes_in[15:8];
-    assign third  = bytes_in[23:16];
-    assign fourth = bytes_in[31:24];
-    assign escaped = first == 8'h0f;
-    assign opcode = escaped ? second : first;
-    assign base_end = escaped ? 3'd2 : 3'd1;
-    assign modrm = escaped ? third : second;
-    assign sib = escaped ? fourth : third;
-    assign opcode_end = base_end;
-    assign has_modrm = modrm_present;
-    assign operand_bytes = operand32 ? 3'd4 : 3'd2;
-
-    // 13: per-position length PLA for carry-chain ILD block.
-    always_comb begin
-        modrm_present = 0;
-        recognized = 1;
-        immediate_base = 0;
-        operand_immediate = 0;
-        operand_immediate_plus_two = 0;
-        address_immediate = 0;
-        if (escaped) begin
-            if (opcode inside {8'h00, 8'h01, 8'h02, 8'h03,
-                    8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h26,
-                    8'ha3, 8'ha4, 8'ha5, 8'hab, 8'hac, 8'had, 8'haf,
-                    8'hb0, 8'hb1, 8'hb2, 8'hb3, 8'hb4, 8'hb5, 8'hb6, 8'hb7,
-                    8'hba, 8'hbb, 8'hbc, 8'hbd, 8'hbe, 8'hbf, 8'hc0, 8'hc1, 8'hc7} ||
-                    opcode[7:4] inside {4'h4, 4'h9}) begin
-                modrm_present = 1;
-                if (opcode inside {8'ha4, 8'hac, 8'hba}) immediate_base = 1;
-            end else if (opcode[7:4] == 4'h8) begin
-                operand_immediate = 1;
-            end else if (!(opcode inside {8'h06, 8'h08, 8'h09, 8'h0b, 8'hff,
-                    8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35,
-                    8'ha0, 8'ha1, 8'ha2, 8'ha8, 8'ha9, 8'haa} ||
-                    opcode[7:3] == 5'b11001)) begin
-                recognized = 0;
-            end
-        end else begin
-            modrm_present = (opcode < 8'h40 && !opcode[2]) ||
-                opcode[7:4] == 4'h8 || opcode[7:3] == 5'b11011 ||
-                opcode inside {8'h62, 8'h63, 8'h69, 8'h6b, 8'hc0, 8'hc1,
-                    8'hc4, 8'hc5, 8'hc6, 8'hc7, 8'hd0, 8'hd1, 8'hd2, 8'hd3,
-                    8'hf6, 8'hf7, 8'hfe, 8'hff};
-            if ((opcode < 8'h40 && opcode[2:0] == 4) ||
-                    opcode[7:4] == 4'h7 || opcode[7:3] == 5'b10110 ||
-                    opcode inside {8'h6a, 8'h6b, 8'h80, 8'h82, 8'h83, 8'ha8,
-                        8'hc0, 8'hc1, 8'hc6, 8'hcd, 8'hd4, 8'hd5,
-                        8'he0, 8'he1, 8'he2, 8'he3, 8'he4, 8'he5, 8'he6, 8'he7, 8'heb})
-                immediate_base = 1;
-            if ((opcode < 8'h40 && opcode[2:0] == 5) ||
-                    opcode[7:3] == 5'b10111 ||
-                    opcode inside {8'h68, 8'h69, 8'h81, 8'ha9, 8'hc7, 8'he8, 8'he9})
-                operand_immediate = 1;
-            if (opcode inside {8'ha0, 8'ha1, 8'ha2, 8'ha3}) address_immediate = 1;
-            if (opcode inside {8'hc2, 8'hca}) immediate_base = 2;
-            if (opcode == 8'hc8) immediate_base = 3;
-            if (opcode inside {8'h9a, 8'hea}) operand_immediate_plus_two = 1;
-        end
-
-        sib_present = modrm_present && address32 && modrm[7:6] != 3 && modrm[2:0] == 4;
-        displacement_bytes = 0;
-        if (modrm_present) begin
-            if (modrm[7:6] == 1) displacement_bytes = 1;
-            if (modrm[7:6] == 2) displacement_bytes = address32 ? 3'd4 : 3'd2;
-            if (modrm[7:6] == 0) begin
-                if (!address32 && modrm[2:0] == 6) displacement_bytes = 2;
-                if (address32 && (sib_present ? sib[2:0] == 5 : modrm[2:0] == 5))
-                    displacement_bytes = 4;
-            end
-        end
-        immediate_bytes = immediate_base;
-        if (operand_immediate) immediate_bytes = operand_bytes;
-        if (address_immediate) immediate_bytes = address32 ? 3'd4 : 3'd2;
-        if (operand_immediate_plus_two) immediate_bytes = operand_bytes + 3'd2;
-        if (!escaped && opcode inside {8'hf6, 8'hf7} && modrm[5:3] <= 1)
-            immediate_bytes = opcode[0] ? operand_bytes : 3'd1;
-
-        fixed_end = {2'd0, base_end} + 5'(modrm_present) + 5'(sib_present) +
-            {2'd0, displacement_bytes};
-        total = {1'b0, fixed_end} + {3'd0, immediate_bytes};
-        length = total > 6'd15 ? 5'd15 : total[4:0];
-        // Every byte the grammar had to read must be inside the window.
-        known = recognized &&
-            {2'd0, base_end} + 5'(modrm_present) + 5'(sib_present) <= available;
-        complete = known && total <= {1'b0, available};
-    end
-endmodule
-
 // Stage-13H per-position predecoder (US5758116 Figs. 3A, 4): consumes 7-bit
 // fill-time L1I byte predecode (`view_pre`), builds compact 13-bit per-byte
 // raw-instruction descriptors once per window byte, and selects one 13-bit
@@ -1142,6 +800,7 @@ endmodule
 // the 256-entry 1-byte/0F opcode tables and 16x 32-bit 15:1 opcode muxes).
 module ild_predecode
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
     parameter int SCAN_BYTES = 16
 ) (
@@ -1482,61 +1141,4 @@ module ild_chain
         if (diagnostic_unknown) byte_marks[diagnostic_first].unknown = 1'b1;
         if (diagnostic_over) byte_marks[diagnostic_first].overlength = 1'b1;
     end
-endmodule
-
-// Combinational wrapper composing ild_predecode + ild_chain for unit/reference
-// harnesses (tb_ild_block, tb_instruction_buffer, tb_decode_interface).
-module ild_block
-    import z86_pkg::*;
-    import z86_fetch_pkg::*;
-#(
-    parameter int SCAN_BYTES = 16
-)
-(
-    input  logic [255:0]                  view,
-    input  logic [5:0]                    view_count,
-    input  logic [3:0]                    start_offset,
-    input  logic                          start_valid,
-    input  logic                          dbit,
-    input  fetch_ild_carry_t              entry,
-    output instruction_byte_mark_t [15:0] byte_marks,
-    output logic [5:0]                    marked_to,
-    output fetch_ild_carry_t              exit
-);
-    logic [SCAN_BYTES-1:0] byte_is_prefix_lo;
-    logic [4:0]            position_available[SCAN_BYTES];
-    logic [SCAN_BYTES-1:0] position_usable, position_diagnosable, position_over;
-    logic [5:0]            position_opcode_end[SCAN_BYTES];
-    logic [15:0]           position_load[SCAN_BYTES];
-    ild_byte_pre_t [31:0]  view_pre;
-    assign view_pre = {ild_predecode_line(view[255:128]), ild_predecode_line(view[127:0])};
-
-    ild_predecode #(.SCAN_BYTES(SCAN_BYTES)) predecode (
-        .view,
-        .view_pre,
-        .view_count,
-        .dbit,
-        .byte_is_prefix_lo,
-        .position_available,
-        .position_usable,
-        .position_diagnosable,
-        .position_over,
-        .position_opcode_end,
-        .position_load
-    );
-    ild_chain #(.SCAN_BYTES(SCAN_BYTES)) chain (
-        .start_offset,
-        .start_valid,
-        .entry,
-        .byte_is_prefix(byte_is_prefix_lo),
-        .position_available,
-        .position_usable,
-        .position_diagnosable,
-        .position_over,
-        .position_opcode_end,
-        .position_load,
-        .byte_marks,
-        .marked_to,
-        .exit
-    );
 endmodule

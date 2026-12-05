@@ -171,8 +171,7 @@ module writeback
     assign wb_candidates[WB_MEMORY] = status_held_payload;
     assign wb_candidates[WB_IO] = io_candidate;
     writeback_arbitrate #(
-        .LANES             (WB_LANES),
-        .DEDICATED_P6_LANES(1'b1)
+        .LANES(WB_LANES)
     ) writeback_arbitrate (
         .clk,
         .reset_n    (reset_n && !init_valid),

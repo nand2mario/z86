@@ -36,7 +36,10 @@
 // once installed and drained. A read for an evicted line waits for that line's
 // writeback response before issuing. Flush writes back every dirty line across
 // all ways and invalidates the array; it starts when the cache is idle.
-module l2_cache #(
+module l2_cache
+    import z86_pkg::plru4_update;
+    import z86_pkg::plru4_victim;
+#(
     parameter integer SIZE_KIB     = 512,
     parameter integer WAYS         = 4,
     parameter integer MSHRS        = 4,
@@ -65,6 +68,8 @@ module l2_cache #(
     output logic               error,
     output logic [31:0]        hit_count,       // stage-B hits
     output logic [31:0]        miss_count,      // miss-buffer allocations
+    output logic               ev_hit,
+    output logic               ev_miss,
     output logic               read_valid,
     input  logic               read_ready,
     output logic [31:0]        read_address,
@@ -108,24 +113,10 @@ module l2_cache #(
     endfunction
     // Tree-PLRU (4-way) / exact 1-bit LRU (2-way).
     function automatic logic [2:0] plru_update(input logic [2:0] p, input way_t w);
-        logic [2:0] nxt;
-        nxt = p;
-        if (WAYS == 4) begin
-            case (w)
-                way_t'(0): begin nxt[0] = 1'b1; nxt[1] = 1'b1; end
-                way_t'(1): begin nxt[0] = 1'b1; nxt[1] = 1'b0; end
-                way_t'(2): begin nxt[0] = 1'b0; nxt[2] = 1'b1; end
-                default:   begin nxt[0] = 1'b0; nxt[2] = 1'b0; end
-            endcase
-        end else if (WAYS == 2) begin
-            nxt[0] = ~w[0];
-        end
-        return nxt;
+        return (WAYS == 1) ? p : plru4_update(p, 2'(w), WAYS == 2);
     endfunction
     function automatic way_t plru_victim(input logic [2:0] p);
-        if (WAYS == 4)      return p[0] ? way_t'({1'b1, p[2]}) : way_t'({1'b0, p[1]});
-        else if (WAYS == 2) return way_t'(p[0]);
-        else                return way_t'(0);
+        return (WAYS == 1) ? way_t'(0) : way_t'(plru4_victim(p, WAYS == 2));
     endfunction
 
     // Arrays: per-way tag {dirty, valid, tag} and 16-byte data words, plus
@@ -518,6 +509,7 @@ module l2_cache #(
             plru_fw_valid <= 0; plru_fw_set <= 0; plru_fw <= 0;
             response_valid <= 0; response_data <= 0; response_tag <= 0; error <= 0;
             hit_count <= 0; miss_count <= 0;
+            ev_hit <= 1'b0; ev_miss <= 1'b0;
             pf_tbl_valid_q <= '0;
             pf_tbl_repl_q  <= 3'd0;
             pf_req_valid_q <= 1'b0;
@@ -561,6 +553,8 @@ module l2_cache #(
                 retry_count <= retry_count - 1'b1;
             end
             // B: answer, patch, join or allocate.
+            ev_hit  <= b_read_hit || b_write_hit;
+            ev_miss <= b_allocate && !b_req.prefetch;
             if (b_read_hit || b_write_hit) hit_count <= hit_count + 1'b1;
             if (b_allocate && !b_req.prefetch) miss_count <= miss_count + 1'b1;
             if (a_from_pf || flush) pf_req_valid_q <= 1'b0;

@@ -24,63 +24,19 @@ module pmh
     input  logic        cr4_pge,
     input  logic        a20_enable,
 
-    // Client 0: DTLB port 0 (load / check / primary split page).
-    input  logic        d0_req_valid,
-    input  logic [31:0] d0_req_linear,
-    input  logic        d0_req_write,
-    input  logic        d0_req_dirty,
-    input  logic        d0_req_user,
-    input  logic        d0_req_nonspec,
-    input  logic        d0_req_abort,
-    output logic        d0_resp_valid,
-    output logic        d0_resp_fault,
-    output logic [31:0] d0_resp_paddr,
-    output logic [15:0] d0_resp_pf_error,
-    output logic        d0_resp_pcd,
-    output logic        d0_resp_pwt,
-    output logic        d0_spec_defer,
-
-    // Client 1: DTLB port 1 (STA / secondary split page).
-    input  logic        d1_req_valid,
-    input  logic [31:0] d1_req_linear,
-    input  logic        d1_req_write,
-    input  logic        d1_req_dirty,
-    input  logic        d1_req_user,
-    input  logic        d1_req_nonspec,
-    input  logic        d1_req_abort,
-    output logic        d1_resp_valid,
-    output logic        d1_resp_fault,
-    output logic [31:0] d1_resp_paddr,
-    output logic [15:0] d1_resp_pf_error,
-    output logic        d1_resp_pcd,
-    output logic        d1_resp_pwt,
-    output logic        d1_spec_defer,
-
-    // Client 2: ITLB (instruction fetch).
-    input  logic        i_req_valid,
-    input  logic [31:0] i_req_linear,
-    input  logic        i_req_user,
-    input  logic        i_req_nonspec,
-    input  logic        i_req_abort,
-    output logic        i_resp_valid,
-    output logic        i_resp_fault,
-    output logic [31:0] i_resp_paddr,
-    output logic [15:0] i_resp_pf_error,
-    output logic        i_resp_pcd,
-    output logic        i_resp_pwt,
+    // Client 0/1/2 PMH miss request & response channels (DTLB0, DTLB1, ITLB).
+    input  pmh_req_t    d0_req,
+    output pmh_resp_t   d0_resp,
+    input  pmh_req_t    d1_req,
+    output pmh_resp_t   d1_resp,
+    input  pmh_req_t    i_req,
+    output pmh_resp_t   i_resp,
+    // Pipe-idle hint for cold ITLB A-bit updates (2-cycle debounce inside PMH).
+    input  logic        i_req_pipe_idle = 1'b0,
 
     // Refill buses to DTLB and ITLB.
-    output logic        dtlb_fill_valid,
-    output logic        itlb_fill_valid,
-    output logic [31:0] fill_linear,
-    output logic [19:0] fill_pfn,
-    output logic        fill_large,
-    output logic        fill_u,
-    output logic        fill_w,
-    output logic        fill_d,
-    output logic        fill_g,
-    output logic        fill_pcd,
-    output logic        fill_pwt,
+    output tlb_fill_t   dtlb_fill,
+    output tlb_fill_t   itlb_fill,
 
     // Coherent 32-bit DCU access port (subordinate only to senior stores).
     output logic        mem_valid,
@@ -165,22 +121,27 @@ module pmh
     logic        mem_held_q;
 
     logic        active_nonspec, active_abort;
-    logic        d0_elig, d1_elig, i_elig;
-    logic [31:0] resolved_paddr;
+    logic        d0_elig, d1_elig, i_elig, d0_spec_defer, d1_spec_defer;
+    logic [1:0]  ifu_nonspec_cnt_q;
+    wire         i_nonspec_eff = i_req.nonspec || (ifu_nonspec_cnt_q == 2'd2);
+
+    // 12/93: grant cold ITLB A-bit write permission only after 2 idle pipeline cycles.
+    always_ff @(posedge clk) begin : itlb_nonspec_debounce
+        if (!reset_n || !i_req.valid || !i_req_pipe_idle)
+            ifu_nonspec_cnt_q <= 2'd0;
+        else if (ifu_nonspec_cnt_q != 2'd2)
+            ifu_nonspec_cnt_q <= ifu_nonspec_cnt_q + 2'd1;
+    end
 
     assign busy = (state_q != PMH_IDLE);
-    assign d0_spec_defer = spec_defer_q[0] && (d0_req_linear[31:12] == spec_defer_vpn_q[0]);
-    assign d1_spec_defer = spec_defer_q[1] && (d1_req_linear[31:12] == spec_defer_vpn_q[1]);
-    assign d0_elig = d0_req_valid && !d0_req_abort &&
-        !(d0_spec_defer && !(d0_req_nonspec && stores_drained));
-    assign d1_elig = d1_req_valid && !d1_req_abort &&
-        !(d1_spec_defer && !(d1_req_nonspec && stores_drained));
-    assign i_elig  = i_req_valid && !i_req_abort &&
-        !(spec_defer_q[2] && (i_req_linear[31:12] == spec_defer_vpn_q[2]) && !(i_req_nonspec && stores_drained));
-    assign resolved_paddr = a20(
-        large_q ? {pfn_q[19:10], linear_q[21:0]} : {pfn_q, linear_q[11:0]},
-        a20_enable
-    );
+    assign d0_spec_defer = spec_defer_q[0] && (d0_req.linear[31:12] == spec_defer_vpn_q[0]);
+    assign d1_spec_defer = spec_defer_q[1] && (d1_req.linear[31:12] == spec_defer_vpn_q[1]);
+    assign d0_elig = d0_req.valid && !d0_req.cancel &&
+        !(d0_spec_defer && !(d0_req.nonspec && stores_drained));
+    assign d1_elig = d1_req.valid && !d1_req.cancel &&
+        !(d1_spec_defer && !(d1_req.nonspec && stores_drained));
+    assign i_elig  = i_req.valid && !i_req.cancel &&
+        !(spec_defer_q[2] && (i_req.linear[31:12] == spec_defer_vpn_q[2]) && !(i_nonspec_eff && stores_drained));
 
     // Non-pipelined PMH L2 TLB BRAM read/write port steering (pure FF `linear_q` read address).
     always_comb begin : l2tlb_port_ctrl
@@ -212,16 +173,16 @@ module pmh
     always_comb begin
         case (client_q)
             CLIENT_D0: begin
-                active_nonspec = d0_req_nonspec;
-                active_abort   = d0_req_abort;
+                active_nonspec = d0_req.nonspec;
+                active_abort   = d0_req.cancel;
             end
             CLIENT_D1: begin
-                active_nonspec = d1_req_nonspec;
-                active_abort   = d1_req_abort;
+                active_nonspec = d1_req.nonspec;
+                active_abort   = d1_req.cancel;
             end
             default: begin
-                active_nonspec = i_req_nonspec;
-                active_abort   = i_req_abort;
+                active_nonspec = i_nonspec_eff;
+                active_abort   = i_req.cancel;
             end
         endcase
     end
@@ -272,41 +233,42 @@ module pmh
         // In-flight aborts already set `aborted_q`; each client qualifies its own response
         // locally (`p0_xlate_active` / `p1_xlate_active` / `state_q.held && !redirect_valid`),
         // and page/attribute tag matching prevents stale fault aliasing across back-to-back ops.
-        dtlb_fill_valid = (state_q == PMH_FILL) && !aborted_q && !tlb_invalidate && (client_q != CLIENT_I);
-        itlb_fill_valid = (state_q == PMH_FILL) && !aborted_q && !tlb_invalidate && (client_q == CLIENT_I);
-        fill_linear     = linear_q;
-        fill_pfn        = pfn_q;
-        fill_large      = large_q;
-        fill_u          = u_q;
-        fill_w          = w_q;
-        fill_d          = d_q;
-        fill_g          = g_q;
-        fill_pcd        = pcd_q;
-        fill_pwt        = pwt_q;
+        dtlb_fill = '{
+            valid:      (state_q == PMH_FILL) && !aborted_q && !tlb_invalidate && (client_q != CLIENT_I),
+            linear:     linear_q,
+            pfn:        pfn_q,
+            large_page: large_q,
+            u:          u_q,
+            w:          w_q,
+            d:          d_q,
+            g:          g_q,
+            pcd:        pcd_q,
+            pwt:        pwt_q
+        };
+        itlb_fill       = dtlb_fill;
+        itlb_fill.valid = (state_q == PMH_FILL) && !aborted_q && !tlb_invalidate && (client_q == CLIENT_I);
 
-        d0_resp_valid    = (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_D0) &&
-            (linear_q[31:12] == d0_req_linear[31:12]) && (write_q == d0_req_write) && (user_q == d0_req_user);
-        d0_resp_fault    = (state_q == PMH_FAULT);
-        d0_resp_paddr    = resolved_paddr;
-        d0_resp_pf_error = (state_q == PMH_FAULT) ? pf_err_q : 16'd0;
-        d0_resp_pcd      = pcd_q;
-        d0_resp_pwt      = pwt_q;
-
-        d1_resp_valid    = (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_D1) &&
-            (linear_q[31:12] == d1_req_linear[31:12]) && (write_q == d1_req_write) && (user_q == d1_req_user);
-        d1_resp_fault    = (state_q == PMH_FAULT);
-        d1_resp_paddr    = resolved_paddr;
-        d1_resp_pf_error = (state_q == PMH_FAULT) ? pf_err_q : 16'd0;
-        d1_resp_pcd      = pcd_q;
-        d1_resp_pwt      = pwt_q;
-
-        i_resp_valid     = (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_I) &&
-            (linear_q[31:12] == i_req_linear[31:12]) && (user_q == i_req_user);
-        i_resp_fault     = (state_q == PMH_FAULT);
-        i_resp_paddr     = resolved_paddr;
-        i_resp_pf_error  = (state_q == PMH_FAULT) ? pf_err_q : 16'd0;
-        i_resp_pcd       = pcd_q;
-        i_resp_pwt       = pwt_q;
+        d0_resp = '{
+            valid:      (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_D0) &&
+                        (linear_q[31:12] == d0_req.linear[31:12]) && (write_q == d0_req.write) && (user_q == d0_req.user),
+            fault:      (state_q == PMH_FAULT),
+            pf_error:   (state_q == PMH_FAULT) ? pf_err_q : 16'd0,
+            spec_defer: d0_spec_defer
+        };
+        d1_resp = '{
+            valid:      (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_D1) &&
+                        (linear_q[31:12] == d1_req.linear[31:12]) && (write_q == d1_req.write) && (user_q == d1_req.user),
+            fault:      (state_q == PMH_FAULT),
+            pf_error:   (state_q == PMH_FAULT) ? pf_err_q : 16'd0,
+            spec_defer: d1_spec_defer
+        };
+        i_resp = '{
+            valid:      (state_q inside {PMH_FILL, PMH_FAULT}) && !aborted_q && (client_q == CLIENT_I) &&
+                        (linear_q[31:12] == i_req.linear[31:12]) && (user_q == i_req.user),
+            fault:      (state_q == PMH_FAULT),
+            pf_error:   (state_q == PMH_FAULT) ? pf_err_q : 16'd0,
+            spec_defer: 1'b0
+        };
     end
 
     // Non-pipelined PMH state machine: two-level 4 KiB / single-level 4 MiB PSE walk,
@@ -369,11 +331,11 @@ module pmh
             end else begin
                 if (state_q == PMH_FILL && l2_from_walk_q && !large_q && !aborted_q && !l2_scrub_q)
                     l2_any_written_q <= 1'b1;
-                if (d0_req_abort || !d0_req_valid || (d0_req_linear[31:12] != spec_defer_vpn_q[0]) || (d0_req_nonspec && stores_drained))
+                if (d0_req.cancel || !d0_req.valid || (d0_req.linear[31:12] != spec_defer_vpn_q[0]) || (d0_req.nonspec && stores_drained))
                     spec_defer_q[0] <= 1'b0;
-                if (d1_req_abort || !d1_req_valid || (d1_req_linear[31:12] != spec_defer_vpn_q[1]) || (d1_req_nonspec && stores_drained))
+                if (d1_req.cancel || !d1_req.valid || (d1_req.linear[31:12] != spec_defer_vpn_q[1]) || (d1_req.nonspec && stores_drained))
                     spec_defer_q[1] <= 1'b0;
-                if (i_req_abort || !i_req_valid || (i_req_linear[31:12] != spec_defer_vpn_q[2]) || (i_req_nonspec && stores_drained))
+                if (i_req.cancel || !i_req.valid || (i_req.linear[31:12] != spec_defer_vpn_q[2]) || (i_nonspec_eff && stores_drained))
                     spec_defer_q[2] <= 1'b0;
             end
             if (state_q != PMH_IDLE && (active_abort || tlb_invalidate))
@@ -386,31 +348,31 @@ module pmh
                     if (!tlb_invalidate) begin
                         // Prioritize non-speculative clients over speculative prefetches/walks so an
                         // older ROB instruction never waits behind a younger walk.
-                        if (d0_elig && (d0_req_nonspec || !(d1_elig && d1_req_nonspec) && !(i_elig && i_req_nonspec))) begin
+                        if (d0_elig && (d0_req.nonspec || !(d1_elig && d1_req.nonspec) && !(i_elig && i_nonspec_eff))) begin
                             client_q   <= CLIENT_D0;
-                            linear_q   <= d0_req_linear;
-                            write_q    <= d0_req_write;
-                            dirty_q    <= d0_req_write && d0_req_dirty;
-                            user_q     <= d0_req_user;
-                            pde_addr_q <= a20({cr3[31:12], d0_req_linear[31:22], 2'b00}, a20_enable);
+                            linear_q   <= d0_req.linear;
+                            write_q    <= d0_req.write;
+                            dirty_q    <= d0_req.write && d0_req.dirty;
+                            user_q     <= d0_req.user;
+                            pde_addr_q <= a20({cr3[31:12], d0_req.linear[31:22], 2'b00}, a20_enable);
                             pde_pcd_q  <= cr3[4];
                             state_q    <= (!l2_scrub_q && l2_any_written_q) ? PMH_L2_READ : PMH_READ_PDE;
-                        end else if (d1_elig && (d1_req_nonspec || !(i_elig && i_req_nonspec))) begin
+                        end else if (d1_elig && (d1_req.nonspec || !(i_elig && i_nonspec_eff))) begin
                             client_q   <= CLIENT_D1;
-                            linear_q   <= d1_req_linear;
-                            write_q    <= d1_req_write;
-                            dirty_q    <= d1_req_write && d1_req_dirty;
-                            user_q     <= d1_req_user;
-                            pde_addr_q <= a20({cr3[31:12], d1_req_linear[31:22], 2'b00}, a20_enable);
+                            linear_q   <= d1_req.linear;
+                            write_q    <= d1_req.write;
+                            dirty_q    <= d1_req.write && d1_req.dirty;
+                            user_q     <= d1_req.user;
+                            pde_addr_q <= a20({cr3[31:12], d1_req.linear[31:22], 2'b00}, a20_enable);
                             pde_pcd_q  <= cr3[4];
                             state_q    <= (!l2_scrub_q && l2_any_written_q) ? PMH_L2_READ : PMH_READ_PDE;
                         end else if (i_elig) begin
                             client_q   <= CLIENT_I;
-                            linear_q   <= i_req_linear;
+                            linear_q   <= i_req.linear;
                             write_q    <= 1'b0;
                             dirty_q    <= 1'b0;
-                            user_q     <= i_req_user;
-                            pde_addr_q <= a20({cr3[31:12], i_req_linear[31:22], 2'b00}, a20_enable);
+                            user_q     <= i_req.user;
+                            pde_addr_q <= a20({cr3[31:12], i_req.linear[31:22], 2'b00}, a20_enable);
                             pde_pcd_q  <= cr3[4];
                             state_q    <= (!l2_scrub_q && l2_any_written_q) ? PMH_L2_READ : PMH_READ_PDE;
                         end

@@ -45,7 +45,6 @@ module store_queue
     input  logic        address_alloc,
     input  logic [31:0] address_value,
     input  logic [28:0] address_next_qword,
-    input  logic        address_has_next_qword,
     input  logic [63:0] data_value,
     input  logic        address_device,
     input  logic        commit_valid,
@@ -159,8 +158,6 @@ module store_queue
     // before rotating by `commit_cursor`, use direct `<=` vs `<` (ROB tags never reach 16'hffff),
     // compute the leading-ones prefix in parallel, and gate with `commit_valid` at the end so
     // `committing` and `commit_rows` never traverse a serial 12-row increment chain.
-    (* keep = "true" *) logic [28:0] addr_next_qword;
-    assign addr_next_qword = address_value[31:3] + 29'd1;
     logic [STORES-1:0] row_commit_elig, elig_rot, prefix_raw;
     // Stage 93: evaluate per-row eligibility, rotate by commit_cursor, and compute
     // a balanced 2-level quad-tree leading-ones prefix before gating with late commit_valid
@@ -273,7 +270,7 @@ module store_queue
             {issue_entry.address[31:3], prog_q_off[2:0]}, a20_enable);
         fragment_tag = issue_entry.tag;
         fragment_device = issue_entry.device;
-        fragment_discard = protect_uma && linear[31:18] == 14'h0003;
+        fragment_discard = protect_uma && is_uma_rom(linear);
         qword_mode = (DATA_BYTES == 8) && !issue_entry.device && !fragment_discard &&
             l2_cacheable(linear, CACHEABLE_LIMIT);
         issue_single_frag = (issue_entry.progress == 4'd0) &&
@@ -560,7 +557,7 @@ module store_queue
     // (eliminating 12 per-row STLF rotators + 1 head fragment rotator); entries with
     // `dr && !ar` (including paired scalar IO OUT) stay raw until STA arrives.
     logic [28:0] sta_next_qword;
-    assign sta_next_qword = address_has_next_qword ? address_next_qword : addr_next_qword;
+    assign sta_next_qword = address_next_qword;
     function automatic logic [63:0] rotl_bytes8(input logic [63:0] val, input logic [2:0] amt);
         logic [63:0] out;
         for (int bank = 0; bank < 8; bank++) begin

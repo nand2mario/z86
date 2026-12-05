@@ -8,6 +8,7 @@
 // IFU until this window drains.
 module id_input_buffer
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
     parameter int DECODE_WIDTH = z86_pkg::DECODE_WIDTH,
     parameter bit GSHARE_EN    = z86_pkg::GSHARE_EN,
@@ -108,8 +109,6 @@ module id_input_buffer
     logic [15:0] input_last, last_complete, f_in_range;
     logic [4:0]  f_next_start[16];
     (* extract_reset = "no" *) logic [4:0] next_start_q[16];
-    logic [4:0]  f_next2_start[16];
-    (* extract_reset = "no" *) logic [4:0] next2_start_q[16];
     logic [3:0]  f_byte_len[16];
     (* extract_reset = "no" *) logic [3:0] byte_len_q[16];
     logic [15:0] f_byte_len_ok;
@@ -118,8 +117,6 @@ module id_input_buffer
     (* extract_reset = "no" *) logic [3:0] byte_opc_abs_q[16];
     logic [3:0]  f_byte_opc_off[16];
     (* extract_reset = "no" *) logic [3:0] byte_opc_off_q[16];
-    logic [31:0] f_byte_opc_bytes[16];
-    (* extract_reset = "no" *) logic [31:0] byte_opc_bytes_q[16];
     (* extract_reset = "no" *) logic [127:0] window_bytes_q;
     assign window_q.bytes = window_bytes_q;
     logic [15:0] f_byte_opc_valid;
@@ -137,7 +134,7 @@ module id_input_buffer
     // once. All three lanes select from this common bank; these are z86's compact
     // semantic fields rather than the patent's unspecified 13-bit encoding.
     for (genvar byte_index = 0; byte_index < 16; byte_index++) begin : decode_prefix_byte
-        assign prefix_vectors[byte_index] = z86_pkg::decode_prefix_byte(window_q.bytes[byte_index * 8 +: 8]);
+        assign prefix_vectors[byte_index] = z86_fetch_pkg::decode_prefix_byte(window_q.bytes[byte_index * 8 +: 8]);
     end
 
     // 14L: find the last complete instruction independently of ID acceptance
@@ -184,41 +181,30 @@ module id_input_buffer
             f_opcodes[j] = f_in_range[j] && fetch_window.marks[j].opcode;
         end
         for (int i = 0; i < 16; i++) begin
-            logic [15:0] m1, lsb1, m2, lsb2, m_last, lsb_last, m_opc, lsb_opc;
-            logic [4:0]  ns1_pos, ns2_pos, raw_len;
+            logic [15:0] m1, lsb1, m_last, lsb_last, m_opc, lsb_opc;
+            logic [4:0]  ns1_pos, raw_len;
             logic [3:0]  last_pos, opc_pos;
-            logic [31:0] slice_i0, slice_i1;
             m1       = (i == 15) ? 16'd0 : (f_starts & (~16'd0 << (i + 1)));
             lsb1     = m1 & (~m1 + 16'd1);
-            m2       = m1 & ~lsb1;
-            lsb2     = m2 & (~m2 + 16'd1);
             m_last   = input_last & (~16'd0 << i);
             lsb_last = m_last & (~m_last + 16'd1);
             m_opc    = f_opcodes & (~16'd0 << i);
             lsb_opc  = m_opc & (~m_opc + 16'd1);
             ns1_pos  = (|m1) ? 5'd0 : 5'd16;
-            ns2_pos  = (|m2) ? 5'd0 : 5'd16;
             last_pos = 4'd0;
             opc_pos  = 4'd0;
             for (int j = 0; j < 16; j++) begin
                 if (lsb1[j])     ns1_pos  |= 5'(j);
-                if (lsb2[j])     ns2_pos  |= 5'(j);
                 if (lsb_last[j]) last_pos |= 4'(j);
                 if (lsb_opc[j])  opc_pos  |= 4'(j);
             end
-            for (int k = 0; k < 4; k++) begin
-                slice_i0[k*8 +: 8] = fetch_window.bytes[((i + k) & 15) * 8 +: 8];
-                slice_i1[k*8 +: 8] = fetch_window.bytes[((i + 1 + k) & 15) * 8 +: 8];
-            end
             raw_len              = ({1'b0, last_pos} - 5'(i)) + 5'd1;
             f_next_start[i]      = (DECODE_WIDTH >= 2) ? ns1_pos : 5'd16;
-            f_next2_start[i]     = (DECODE_WIDTH >= 3) ? ns2_pos : 5'd16;
             f_byte_len[i]        = raw_len[3:0];
             f_byte_len_ok[i]     = f_in_cnt[i] && fetch_window.marks[i].start && (|m_last) && (raw_len <= 5'd15);
             f_byte_opc_valid[i]  = |m_opc;
             f_byte_opc_abs[i]    = opc_pos;
             f_byte_opc_off[i]    = (|m_opc) ? 4'({1'b0, opc_pos} - 5'(i)) : 4'd0;
-            f_byte_opc_bytes[i]  = fetch_window.marks[i].opcode ? slice_i0 : slice_i1;
             f_byte_escaped[i]    = FAST_MODRM_HINTS && (fetch_window.marks[i].opcode ? raw_pos_esc[i]   : raw_pos_esc[(i + 1) & 15]);
             f_byte_has_modrm[i]  = FAST_MODRM_HINTS && (fetch_window.marks[i].opcode ? raw_pos_modrm[i] : raw_pos_modrm[(i + 1) & 15]);
             f_byte_single_pfx[i] = (i < 15) && f_in_range[i] && !fetch_window.marks[i].opcode &&
@@ -226,12 +212,15 @@ module id_input_buffer
         end
     end
 
+    // 15: compute D2 start directly from registered `next_start_q[offsets[1]]` (cuts Stage-14L
+    // serial LSB-isolation chain on Path #5), and slice 4 opcode/ModRM/SIB bytes directly from
+    // `window_bytes_q` via registered `byte_opc_abs_q` (saves 512 FFs vs `byte_opc_bytes_q`).
     assign offsets[0] = {1'b0, cursor_q};
-    assign offsets[1] = (DECODE_WIDTH >= 2) ? next_start_q[cursor_q]  : 5'd16;
-    assign offsets[2] = (DECODE_WIDTH >= 3) ? next2_start_q[cursor_q] : 5'd16;
-    assign primary_opc_bytes    = byte_opc_bytes_q[cursor_q];
-    assign secondary1_opc_bytes = (DECODE_WIDTH >= 2) ? byte_opc_bytes_q[offsets[1][3:0]] : 32'd0;
-    assign secondary2_opc_bytes = (DECODE_WIDTH >= 3) ? byte_opc_bytes_q[offsets[2][3:0]] : 32'd0;
+    assign offsets[1] = (DECODE_WIDTH >= 2) ? next_start_q[cursor_q] : 5'd16;
+    assign offsets[2] = (DECODE_WIDTH >= 3 && !offsets[1][4]) ? next_start_q[offsets[1][3:0]] : 5'd16;
+    assign primary_opc_bytes    = 32'(window_bytes_q >> (byte_opc_abs_q[cursor_q] * 8));
+    assign secondary1_opc_bytes = (DECODE_WIDTH >= 2) ? 32'(window_bytes_q >> (byte_opc_abs_q[offsets[1][3:0]] * 8)) : 32'd0;
+    assign secondary2_opc_bytes = (DECODE_WIDTH >= 3) ? 32'(window_bytes_q >> (byte_opc_abs_q[offsets[2][3:0]] * 8)) : 32'd0;
     for (genvar lane = 0; lane < 3; lane++) begin : steer_fast
         if (lane < DECODE_WIDTH) begin : gen_lane
             always_comb begin : build_view
@@ -271,7 +260,7 @@ module id_input_buffer
             assign views[lane] = '0;
         end
     end
-`ifndef SYNTHESIS
+`ifdef Z86_CHECK_STEER
     // Simulation-only equivalence proof: precomputed Stage-14L steering matches instruction_steer bit-for-bit.
     instruction_view_t ref_views[3];
     for (genvar lane = 0; lane < DECODE_WIDTH; lane++) begin : ref_steer_chk
@@ -1281,11 +1270,9 @@ module id_input_buffer
         if (!reset_n) begin
             for (int b = 0; b < 16; b++) begin
                 next_start_q[b]   <= 5'd16;
-                next2_start_q[b]  <= 5'd16;
                 byte_len_q[b]     <= 4'd0;
-                byte_opc_abs_q[b]   <= 4'd0;
-                byte_opc_off_q[b]   <= 4'd0;
-                byte_opc_bytes_q[b] <= 32'd0;
+                byte_opc_abs_q[b] <= 4'd0;
+                byte_opc_off_q[b] <= 4'd0;
             end
             byte_len_ok_q     <= 16'd0;
             byte_opc_valid_q  <= 16'd0;
@@ -1297,11 +1284,9 @@ module id_input_buffer
         if (load_window_ce) begin
             for (int b = 0; b < 16; b++) begin
                 next_start_q[b]     <= f_next_start[b];
-                next2_start_q[b]    <= f_next2_start[b];
                 byte_len_q[b]       <= f_byte_len[b];
                 byte_opc_abs_q[b]   <= f_byte_opc_abs[b];
                 byte_opc_off_q[b]   <= f_byte_opc_off[b];
-                byte_opc_bytes_q[b] <= f_byte_opc_bytes[b];
             end
             byte_len_ok_q     <= f_byte_len_ok;
             byte_opc_valid_q  <= f_byte_opc_valid;

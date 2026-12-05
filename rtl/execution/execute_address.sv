@@ -102,6 +102,8 @@ module execute_address
         logic [31:0] lim_adj, lim_adj_7;
         logic [7:0] pre_fault, post_fault;
         logic [15:0] pre_fault_err, lim_fault_err;
+        paddr_cfg_t  paddr_cfg;
+        paddr_attr_t phys_attr, follow_attr;
 
         lseg = decode_uop_lseg(input_payload.u.seg);
         idtr_pre_sum = 12'd0;
@@ -213,6 +215,7 @@ module execute_address
             if (input_payload.u.op inside {LD_SX16, LD_ZX16}) next_payload.size = 1;
         end
         next_payload.op = input_payload.u.op;
+        next_payload.sb_idx = input_payload.u.sb_idx;
         next_payload.tag = input_payload.tag;
         next_payload.macrotag = input_payload.macrotag;
         next_payload.address = (eff_kind == U_EA && input_payload.u.op inside {EA_OFFSET, EA_STRIDE}) ?
@@ -246,6 +249,17 @@ module execute_address
         lim_adj    = segment_limit - {28'd0, ext_m1};
         lim_lt_7   = segment_limit < 32'd7;
         lim_adj_7  = segment_limit - 32'd7;
+        paddr_cfg = '{
+            protect_uma:        protect_uma,
+            enable_device_mmio: ENABLE_DEVICE_MMIO,
+            device_mmio_enable: device_mmio_enable,
+            device_mmio_base:   device_mmio_base,
+            device_mmio_mask:   device_mmio_mask,
+            cacheable_limit:    CACHEABLE_LIMIT,
+            low_1mb_uc_mask:    16'd0
+        };
+        phys_attr = classify_paddr(physical, 1'b0, paddr_cfg);
+        follow_attr = '0;
         following = 0;
         following_device = 0;
 
@@ -255,9 +269,7 @@ module execute_address
             next_payload.fault = FAULT_NONE;
         end else if (is_idt_sel_load) begin
             next_payload.address = paging_enable ? linear : physical;
-            next_payload.device = !paging_enable && ((ENABLE_DEVICE_MMIO && linear[31:17] == 15'h5) ||
-                (ENABLE_DEVICE_MMIO && device_mmio_enable &&
-                 (physical & device_mmio_mask) == (device_mmio_base & device_mmio_mask)));
+            next_payload.device  = !paging_enable && phys_attr.mmio_strict;
             if (!pe_mode || input_payload.a[2:0] != 3'b000 || input_payload.a[31:11] != 21'd0) begin
                 next_payload.fault = FAULT_UNSUPPORTED;
             end else if (lim_lt_7 || (offset > lim_adj_7)) begin
@@ -286,9 +298,7 @@ module execute_address
             is_ldtr = (lseg == LSEG_LDTR);
             table_ok = (!is_ldtr || ldtr_usable) && !lim_lt_7 && (offset <= lim_adj_7);
             next_payload.address = paging_enable ? linear : physical;
-            next_payload.device = !paging_enable && ((ENABLE_DEVICE_MMIO && linear[31:17] == 15'h5) ||
-                (ENABLE_DEVICE_MMIO && device_mmio_enable &&
-                 (physical & device_mmio_mask) == (device_mmio_base & device_mmio_mask)));
+            next_payload.device  = !paging_enable && phys_attr.mmio_strict;
             if (input_payload.u.op == MEM_ATOMIC || input_payload.u.address.displacement == 32'd3) begin
                 if (is_null || (ti_ldt != is_ldtr) || !table_ok) begin
                     next_payload.fault = table_fault_vec;
@@ -349,9 +359,7 @@ module execute_address
                            (checked_extent == 4'd8 && linear[2:0] != 3'b000);
 
             next_payload.address = (paging_enable || is_lea_op || is_cs_check || is_set_fp_dp) ? linear : physical;
-            next_payload.device = !paging_enable && !is_set_fp_dp && ((ENABLE_DEVICE_MMIO && linear[31:17] == 15'h5) ||
-                (ENABLE_DEVICE_MMIO && device_mmio_enable &&
-                 (physical & device_mmio_mask) == (device_mmio_base & device_mmio_mask)));
+            next_payload.device  = !paging_enable && !is_set_fp_dp && phys_attr.mmio_strict;
 
             if (!(is_lea_op && lseg == LSEG_1) && !is_set_fp_dp) begin
                 // Evaluate pre-limit faults, segment-limit check, and post-limit faults
@@ -410,9 +418,8 @@ module execute_address
                                 automatic logic [31:0] last_linear;
                                 last_linear = linear + {28'd0, ext_m1};
                                 following = a20(last_linear, a20_enable);
-                                following_device = (last_linear[31:17] == 15'h5) ||
-                                    (device_mmio_enable &&
-                                     (following & device_mmio_mask) == (device_mmio_base & device_mmio_mask));
+                                follow_attr = classify_paddr(following, 1'b0, paddr_cfg);
+                                following_device = follow_attr.mmio_strict;
                                 dev_cross = (next_payload.device != following_device);
                             end
                             if (post_fault == FAULT_NONE && (dev_cross || uma_cross))
@@ -420,8 +427,8 @@ module execute_address
                         end
                         if (post_fault == FAULT_NONE && eff_kind == U_CHECK_ADDR &&
                             input_payload.u.op == CHECK_WB_PROBE &&
-                            (!WB_CACHEABLE || !l2_cacheable(physical, CACHEABLE_LIMIT) ||
-                             next_payload.device || (protect_uma && physical[31:18] == 14'h0003)))
+                            (!WB_CACHEABLE || !phys_attr.wb_cacheable ||
+                             next_payload.device || (protect_uma && phys_attr.uma_rom)))
                             post_fault = FAULT_ASSIST;
                         else if (post_fault == FAULT_NONE &&
                             ((eff_kind == U_CHECK_ADDR && input_payload.u.op != CHECK_CS_OFFSET) ||
@@ -535,7 +542,7 @@ module execute_address
                 wp_is_write_q <= wp_is_write_d;
                 wp_io_en_q    <= input_valid && wp_io_en_d;
                 fp_dp_is_sta_q <= input_valid && (input_payload.u.kind == U_STA);
-                fp_dp_sub8_q   <= (input_payload.u.kind == U_STA && input_payload.u.mask[3]);
+                fp_dp_sub8_q   <= (input_payload.u.kind == U_STA && input_payload.u.aux.sta.fp_dp_sub8);
                 if (input_valid &&
                     ((input_payload.u.high8 && (input_payload.u.kind inside {U_LD, U_STA})) ||
                      (input_payload.u.kind == U_CHECK_ADDR && input_payload.u.op == CHECK_SET_FP_DP)) &&
@@ -563,7 +570,7 @@ module execute_address
             automatic logic [31:0] ref_last_phys;
             automatic logic        ref_uma_cross, fast_cross64k, fast_uma_cross;
             ref_last_phys  = a20(linear + {28'd0, checked_extent - 4'd1}, a20_enable);
-            ref_uma_cross  = protect_uma && ((physical[31:18] == 14'h0003) != (ref_last_phys[31:18] == 14'h0003));
+            ref_uma_cross  = protect_uma && (is_uma_rom(physical) != is_uma_rom(ref_last_phys));
             fast_cross64k  = (linear[15:3] == 13'h1fff) &&
                              (({2'b00, linear[2:0]} + {1'b0, checked_extent - 4'd1}) >= 5'd8);
             fast_uma_cross = protect_uma && fast_cross64k &&

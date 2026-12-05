@@ -246,7 +246,13 @@ package z86_uop_predecode_pkg;
                     exp.op = 5'd8 + (5'(eff_lseg) - 5'd8);
                     disp_val = 32'd0;
                 end
-                exp.mask            = pre.mask;
+                if (uop_mask_is_eflags(exp.kind)) begin
+                    exp.mask    = pre.mask;
+                    exp.aux.raw = 6'd0;
+                end else begin
+                    exp.mask    = 6'd0;
+                    exp.aux.raw = pre.mask;
+                end
                 exp.required_flags  = pre.oa_cond ? z86_condition_flags(aliases.condition) : pre.required_flags;
                 exp.flags_local     = pre.flags_local;
                 exp.flags_read      = pre.flags_read;

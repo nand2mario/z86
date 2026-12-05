@@ -16,8 +16,7 @@ module pointer_logic
     import z86_pkg::*;
     import z86_fetch_pkg::*;
 #(
-    parameter bit HAS_SPLIT_RESTART = 0,
-    parameter bit HAS_CS_BASE_P16 = 0
+    parameter bit HAS_SPLIT_RESTART = 0
 ) (
     input  logic        clk,
     input  logic        reset_n,
@@ -87,18 +86,17 @@ module pointer_logic
     logic [5:0]  step2;
     logic        wraps16_1, wraps16_2;
     logic [27:0] wrap_hi, wrap_hi_p1;
-    logic [31:0] eff_cs_base_p16, head_linear_p16;
-    assign eff_cs_base_p16 = HAS_CS_BASE_P16 ? cs_base_p16 : (cs_base + 32'd16);
+    logic [31:0] head_linear_p16;
     assign h_lo4           = cs_base[3:0] + next_pc_q[3:0];
     assign step1           = 5'd16 - {1'b0, h_lo4};
     assign step2           = 6'd32 - {2'b0, h_lo4};
     assign head_linear     = cs_base + fetch_offset_mask(next_pc_q, code32);
-    assign head_linear_p16 = eff_cs_base_p16 + fetch_offset_mask(next_pc_q, code32);
+    assign head_linear_p16 = cs_base_p16 + fetch_offset_mask(next_pc_q, code32);
     assign head_line       = a20(head_linear, a20_enable) & 32'hffff_fff0;
     assign next_block_pc   = fetch_offset_mask(next_pc_q + {27'd0, step1}, code32);
     assign wraps16_1       = !code32 && (next_pc_q[15:4] == 12'hfff) && (next_pc_q[3:0] >= head_linear[3:0]);
-    assign wrap_hi         = (cs_base[3:0] == 4'd0) ? cs_base[31:4] : eff_cs_base_p16[31:4];
-    assign next_linear     = {wraps16_1 ? wrap_hi : head_linear_p16[31:4], 4'b0000};
+    assign wrap_hi         = (cs_base[3:0] == 4'd0) ? cs_base[31:4] : cs_base_p16[31:4];
+    assign next_linear     = fast_succ_linear(next_pc_q, cs_base, cs_base_p16, head_linear, head_linear_p16, code32);
     assign next_line       = a20(next_linear, a20_enable) & 32'hffff_fff0;
     assign next2_block_pc  = (FETCH_HALVES >= 3) ? fetch_offset_mask(next_pc_q + {26'd0, step2}, code32) : 32'd0;
     assign wraps16_2       = !code32 && (next_block_pc[15:4] == 12'hfff) && (next_block_pc[3:0] >= next_linear[3:0]);

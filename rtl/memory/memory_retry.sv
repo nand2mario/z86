@@ -10,10 +10,8 @@ module memory_retry
     import z86_pkg::*;
     import z86_memory_pkg::*;
 #(
-    parameter int LOADS             = NL,
-    parameter int INDEX_BITS        = $clog2(LOADS),
-    parameter bit USE_DATA_OVERRIDE = 1'b0,
-    parameter bit OMIT_DATA         = 1'b0
+    parameter int LOADS      = NL,
+    parameter int INDEX_BITS = $clog2(LOADS)
 ) (
     input  logic                  clk,
     input  logic                  reset_n,
@@ -21,23 +19,17 @@ module memory_retry
     input  logic [LOADS-1:0]      eligible,
     input  logic [INDEX_BITS-1:0] head,
     input  load_dispatch_t        candidates[LOADS],
-    output logic [INDEX_BITS-1:0] next_index_out,
-    input  logic [63:0]           next_data_override = 64'd0,
     output logic                  valid,
     output logic [INDEX_BITS-1:0] index,
     output load_dispatch_t        payload,
-    input  logic                  consume,
-    input  logic                  forward_valid,
-    input  logic [63:0]           forward_data,
-    input  logic [7:0]            forward_have
+    input  logic                  consume
 );
     logic [LOADS-1:0] available;
     logic next_valid;
     logic [INDEX_BITS-1:0] next_index;
     load_dispatch_t next_payload;
     (* max_fanout = 32 *) load_dispatch_t payload_q;
-    assign payload        = payload_q;
-    assign next_index_out = next_index;
+    assign payload = payload_q;
 
     function automatic logic [INDEX_BITS-1:0] lb_add_wrap(
         input logic [INDEX_BITS-1:0] base_idx,
@@ -64,16 +56,8 @@ module memory_retry
             if (available[row]) next_index = row;
         end
     end
-    // 40: mux selected retry candidate metadata and optional external LUTRAM data.
-    always_comb begin : select_next_payload
-        next_payload = candidates[next_index];
-        if (OMIT_DATA) begin
-            next_payload.data = 64'd0;
-            next_payload.have = 8'd0;
-        end else if (USE_DATA_OVERRIDE) begin
-            next_payload.data = next_data_override;
-        end
-    end
+    // 40: mux selected retry candidate metadata.
+    assign next_payload = candidates[next_index];
 
 `ifndef SYNTHESIS
     // 40 simulation check: the positional winner is the minimum tag among the
@@ -84,20 +68,12 @@ module memory_retry
                 assert (candidates[other].tag > next_payload.tag)
                     else $fatal(1, "LB position order disagrees with load tag order");
 `endif
-    // 40 -> 41: hold the selected payload; a forwarding update refines it.
+    // 40 -> 41: hold the selected payload until consumed or cleared.
     always_ff @(posedge clk) begin
         if (!reset_n || clear) begin
             valid <= 0;
             index <= '0;
             payload_q <= '0;
-        end else if (forward_valid) begin
-            if (!OMIT_DATA) begin
-                payload_q.data <= forward_data;
-                payload_q.have <= forward_have;
-            end
-            payload_q.forward_checked <= 1;
-            assert (valid && !consume && !payload_q.forward_checked)
-                else $fatal(1, "Forwarding update lacks an unchecked dispatch owner");
         end else if (!valid || consume) begin
             valid <= next_valid;
             if (next_valid) begin

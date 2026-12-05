@@ -72,6 +72,7 @@ module bbl
     output logic         idle,
     output logic [8:0]   debug_state,
     output logic [31:0]  cache_hits, cache_misses, cache_fill_beats,
+    output logic         ev_l2_hit, ev_l2_miss,
     output logic [31:0]  read_beat_count, response_error_count,
     output logic [0:0]   m_axi_awid,
     output logic [39:0]  m_axi_awaddr,
@@ -248,6 +249,7 @@ module bbl
         // `l2_ready -> snoop_valid -> L1D -> MOB` (37 levels).
         .flush(flush_inflight), .flush_done(l2_flush_done), .idle(l2_idle), .error(l2_error),
         .hit_count(l2_hit_count), .miss_count(l2_miss_count),
+        .ev_hit(ev_l2_hit), .ev_miss(ev_l2_miss),
         .read_valid, .read_ready, .read_address, .read_owner,
         .beat_valid, .beat_owner, .beat_index, .beat_data, .beat_error,
         .writeback_valid, .writeback_ready, .writeback_address, .writeback_line,

@@ -14,7 +14,10 @@
 // snapshot) follow retire_commit's edge qualifiers in the original order.
 module event_detection
     import z86_pkg::*;
-(
+#(
+    parameter int NR           = z86_pkg::NR,
+    parameter int RENAME_LANES = z86_pkg::RENAME_LANES
+) (
     input  logic                clk,
     input  logic                reset_n,
     input  logic                init_valid,
@@ -69,7 +72,7 @@ module event_detection
     input  logic                retire_publish,
     input  logic                context_start,
 
-    // Debug-shadow, BTF, execute-BP and data/IO watchpoint state.
+    // Debug-shadow, BTF, execute-BP, watchpoint, and STA-fault tracking.
     input  logic                debug_shadow,
     input  logic                debug_shadow_requested,
     input  logic                debug_shadow_result,
@@ -79,11 +82,39 @@ module event_detection
     input  logic                rep_in_progress,
     input  logic                sig_e7_retired,
     input  logic                post_commit_active,
-    input  logic [3:0]          fetch_inst_bp_hits,
-    input  logic [3:0]          enabled_wp_mask,
-    input  logic [3:0]          retire_wp_hits0,
-    input  logic [3:0]          retire_wp_hits1,
-    input  logic [3:0]          retire_wp_hits2,
+    input  logic                post_e7_edge,
+    input  logic                task_commit_edge,
+    input  logic [31:0]         dr0,
+    input  logic [31:0]         dr1,
+    input  logic [31:0]         dr2,
+    input  logic [31:0]         dr3,
+    input  logic [31:0]         dr7,
+    input  logic [31:0]         cs_base,
+    input  logic [31:0]         init_ip,
+    input  logic [31:0]         committed_ip,
+    input  logic [31:0]         retirement_redirect_pc,
+    input  logic [31:0]         fault_checkpoint_ip,
+    input  logic                rob_restart,
+    input  logic [5:0]          rob_tail,
+    input  logic [5:0]          rob_bias,
+    input  logic [RENAME_LANES-1:0] rs_insert_valid,
+    input  logic                recovery_active,
+    input  uop_tag_t            recovery_cutoff,
+    input  logic                memory_wp_we,
+    input  uop_tag_t            memory_wp_tag,
+    input  logic [3:0]          memory_wp_hits,
+    input  logic                sta_wp_we,
+    input  uop_tag_t            sta_wp_tag,
+    input  logic [3:0]          sta_wp_hits,
+    input  logic                sta_err_we,
+    input  uop_tag_t            sta_err_tag,
+    input  logic [15:0]         sta_err_code,
+    input  logic [31:0]         sta_err_cr2,
+    input  logic [5:0]          retire_wp_slot0,
+    input  logic [5:0]          retire_wp_slot1,
+    input  logic [5:0]          retire_wp_slot2,
+    input  logic [3:0]          queued_fault_offset,
+    input  rob_entry_t          fault_commit_entry,
 
     // Decisions for this edge.
     output logic                retirement_enabled,
@@ -109,9 +140,16 @@ module event_detection
     output logic [7:0]          fault_vector,
     output logic                debug_trap,
     output logic [15:0]         debug_trap_conditions,
+    output logic [15:0]         captured_fault_error,
+    output logic                hw_db_we,
+    output logic [15:0]         hw_db_conditions,
+    output logic                hw_cr2_we,
+    output logic [31:0]         hw_cr2_data,
     output logic                tf_active,
     output logic                fe_sync_pending
 );
+    localparam int ROB_IDX_BITS = $clog2(NR);
+
     logic fault_ready_local, inst_bp_ready;
     logic instruction_tf, instruction_btf, instruction_tf_loaded;
     logic repeat_flags_saved, repeat_comparing, macro_flags_loaded;
@@ -119,6 +157,179 @@ module event_detection
     logic fe_sync_now, fe_sync_seen_q;
     logic branch_taken_seen_q, branch_taken_now;
     logic [3:0] macro_wp_hits_q, delayed_wp_hits_q, step_wp_hits;
+
+    logic [31:0] dr_arr[4];
+    logic [3:0]  enabled_wp_mask, fetch_inst_bp_hits_q;
+    logic [31:0] next_bp_offset[4];
+    logic [3:0]  next_bp_enabled, bp_hit_cur, bp_hit_next, bp_hit_fchk, bp_hit_init;
+    logic [3:0]  wp_hits_q[NR];
+    logic        sta_fault_valid_q;
+    uop_tag_t    sta_fault_tag_q;
+    logic [15:0] sta_fault_error_q, active_fault_error, captured_fault_error_q;
+    logic [31:0] sta_fault_cr2_q, active_fault_cr2;
+    logic [3:0]  retire_wp_hits0, retire_wp_hits1, retire_wp_hits2;
+
+    assign dr_arr[0] = dr0;
+    assign dr_arr[1] = dr1;
+    assign dr_arr[2] = dr2;
+    assign dr_arr[3] = dr3;
+    assign enabled_wp_mask = {|dr7[7:6], |dr7[5:4], |dr7[3:2], |dr7[1:0]};
+
+    // 93: precompute CS-relative breakpoint offsets (`DRx - cs_base`) and register
+    // `fetch_inst_bp_hits_q` from parallel comparisons against `committed_ip`,
+    // `retirement_redirect_pc`, and `fault_checkpoint_ip` so Stage-93 `inst_bp_fault ->
+    // retirement_redirect -> stream_clear` starts with 0 CARRY8 levels (Cone 10).
+    always_comb begin : precompute_next_inst_bp
+        for (int idx = 0; idx < 4; idx++) begin
+            next_bp_offset[idx]  = dr_arr[idx] - cs_base;
+            next_bp_enabled[idx] = (dr7[2*idx +: 2] != 2'b00) && (dr7[16 + 4*idx +: 4] == 4'b0000);
+            bp_hit_cur[idx]      = next_bp_enabled[idx] && (committed_ip == next_bp_offset[idx]);
+            bp_hit_next[idx]     = next_bp_enabled[idx] && (retirement_redirect_pc == next_bp_offset[idx]);
+            bp_hit_fchk[idx]     = next_bp_enabled[idx] && (fault_checkpoint_ip == next_bp_offset[idx]);
+            bp_hit_init[idx]     = next_bp_enabled[idx] && (init_ip == next_bp_offset[idx]);
+        end
+    end
+    always_ff @(posedge clk) begin : latch_inst_bp_hits
+        if (!reset_n) begin
+            fetch_inst_bp_hits_q <= 4'd0;
+        end else if (init_valid) begin
+            fetch_inst_bp_hits_q <= bp_hit_init;
+        end else if (retire_publish) begin
+            fetch_inst_bp_hits_q <= bp_hit_next;
+        end else if (fault_event && (post_commit_active || post_e7_edge || task_commit_edge)) begin
+            fetch_inst_bp_hits_q <= bp_hit_fchk;
+        end else begin
+            fetch_inst_bp_hits_q <= bp_hit_cur;
+        end
+    end
+`ifndef SYNTHESIS
+    // Simulation check: registered `fetch_inst_bp_hits_q` agrees with combinational `cs_base + committed_ip == DRx`.
+    always_ff @(posedge clk) if (reset_n && !init_valid && inst_bp_fault) begin
+        for (int idx = 0; idx < 4; idx++) begin
+            logic ref_hit;
+            ref_hit = (dr7[2*idx +: 2] != 2'b00) && (dr7[16 + 4*idx +: 4] == 4'b0000) &&
+                ((cs_base + committed_ip) == dr_arr[idx]);
+            assert (fetch_inst_bp_hits_q[idx] == ref_hit)
+                else $fatal(1, "Registered CS-relative instruction breakpoint diverged from linear CS:EIP");
+        end
+    end
+`endif
+
+    // 41 -> 42: 1-cycle pipeline registers on AGU/MOB watchpoint & STA-fault sidebands
+    // (consumed only at Stage-93 retirement, >= 3 cycles after Stage 41; severs
+    // `agu/address_generation -> rob/wp_hits_q` families).
+    logic                      mem_wp_we_q, sta_wp_we_q, sta_err_we_q;
+    (* extract_reset = "no" *) uop_tag_t    mem_wp_tag_q, sta_wp_tag_q, sta_err_tag_q;
+    (* extract_reset = "no" *) logic [3:0]  mem_wp_hits_q, sta_wp_hits_q;
+    (* extract_reset = "no" *) logic [15:0] sta_err_code_q;
+    (* extract_reset = "no" *) logic [31:0] sta_err_cr2_q;
+
+    // 21 install, 42 AGU watchpoint/STA-fault capture, 93 clear: per-ROB-slot watchpoint hits and oldest STA fault info.
+    always_ff @(posedge clk) begin : track_wp_and_sta_fault
+        if (!reset_n || init_valid || clear || rob_restart) begin
+            wp_hits_q         <= '{default: '0};
+            sta_fault_valid_q <= 1'b0;
+            sta_fault_tag_q   <= '0;
+            sta_fault_error_q <= 16'd0;
+            sta_fault_cr2_q   <= 32'd0;
+            mem_wp_we_q       <= 1'b0;
+            sta_wp_we_q       <= 1'b0;
+            sta_err_we_q      <= 1'b0;
+        end else begin
+            logic sta_fault_live, mem_wp_live, sta_wp_live, sta_err_live;
+            sta_fault_live = sta_fault_valid_q && (!recovery_active || sta_fault_tag_q <= recovery_cutoff);
+            mem_wp_live    = mem_wp_we_q  && (!recovery_active || mem_wp_tag_q  <= recovery_cutoff);
+            sta_wp_live    = sta_wp_we_q  && (!recovery_active || sta_wp_tag_q  <= recovery_cutoff);
+            sta_err_live   = sta_err_we_q && (!recovery_active || sta_err_tag_q <= recovery_cutoff);
+
+            mem_wp_we_q  <= memory_wp_we && (memory_wp_hits != 4'd0);
+            sta_wp_we_q  <= sta_wp_we    && (sta_wp_hits    != 4'd0);
+            sta_err_we_q <= sta_err_we;
+            if (memory_wp_we) begin
+                mem_wp_tag_q  <= memory_wp_tag;
+                mem_wp_hits_q <= memory_wp_hits;
+            end
+            if (sta_wp_we) begin
+                sta_wp_tag_q  <= sta_wp_tag;
+                sta_wp_hits_q <= sta_wp_hits;
+            end
+            if (sta_err_we) begin
+                sta_err_tag_q  <= sta_err_tag;
+                sta_err_code_q <= sta_err_code;
+                sta_err_cr2_q  <= sta_err_cr2;
+            end
+
+            for (int lane = 0; lane < RENAME_LANES; lane++) begin
+                if (rs_insert_valid[lane]) begin
+                    wp_hits_q[ROB_IDX_BITS'(rob_add_wrap(rob_tail, 6'(lane)))] <= 4'd0;
+                end
+            end
+            if (mem_wp_live) begin
+                wp_hits_q[ROB_IDX_BITS'(rob_slot(mem_wp_tag_q, rob_bias))] <=
+                    wp_hits_q[ROB_IDX_BITS'(rob_slot(mem_wp_tag_q, rob_bias))] | mem_wp_hits_q;
+            end
+            if (sta_wp_live) begin
+                wp_hits_q[ROB_IDX_BITS'(rob_slot(sta_wp_tag_q, rob_bias))] <=
+                    wp_hits_q[ROB_IDX_BITS'(rob_slot(sta_wp_tag_q, rob_bias))] | sta_wp_hits_q;
+            end
+            if (sta_err_live && (!sta_fault_live || sta_err_tag_q < sta_fault_tag_q)) begin
+                sta_fault_valid_q <= 1'b1;
+                sta_fault_tag_q   <= sta_err_tag_q;
+                sta_fault_error_q <= sta_err_code_q;
+                sta_fault_cr2_q   <= sta_err_cr2_q;
+            end else if (sta_fault_valid_q && !sta_fault_live) begin
+                sta_fault_valid_q <= 1'b0;
+            end
+        end
+    end
+
+    assign retire_wp_hits0 = wp_hits_q[retire_wp_slot0[ROB_IDX_BITS-1:0]];
+    assign retire_wp_hits1 = wp_hits_q[retire_wp_slot1[ROB_IDX_BITS-1:0]];
+    assign retire_wp_hits2 = wp_hits_q[retire_wp_slot2[ROB_IDX_BITS-1:0]];
+
+    // 93: select 16-bit architectural error code and 32-bit CR2 for faulting ROB entry.
+    always_comb begin : select_fault_error
+        uop_tag_t fault_tag;
+        fault_tag = queued_tag + uop_tag_t'(queued_fault_offset);
+        active_fault_error = 16'd0;
+        active_fault_cr2   = 32'd0;
+        if (inst_bp_fault) begin
+            active_fault_error = 16'd0;
+        end else if (sta_fault_valid_q && sta_fault_tag_q == fault_tag &&
+                     fault_commit_entry.u.kind == U_STA) begin
+            active_fault_error = sta_fault_error_q;
+            active_fault_cr2   = sta_fault_cr2_q;
+        end else if ((fault_commit_entry.u.kind inside {U_SEG, U_LD, U_EA}) ||
+                     (fault_commit_entry.u.kind == U_CHECK_ADDR && fault_commit_entry.u.op != 5'd1) ||
+                     (fault_commit_entry.u.kind == U_SYSTEM && fault_commit_entry.u.op == SYSTEM_SIGEVENT) ||
+                     (fault_commit_entry.u.kind == U_BAD && fault_commit_entry.u.op[4])) begin
+            active_fault_error = fault_commit_entry.data[15:0];
+            active_fault_cr2   = fault_commit_entry.data[63:32];
+        end
+    end
+    // 93: latch fault error code on fault_event; #DF escalation forces error code 0.
+    always_ff @(posedge clk) begin : latch_fault_error
+        if (!reset_n || init_valid)
+            captured_fault_error_q <= 16'd0;
+        else if (fault_event)
+            captured_fault_error_q <= active_fault_error;
+    end
+`ifndef SYNTHESIS
+    // Simulation check: a faulting U_STA must always have its matching error/CR2 retained in sta_fault_*_q.
+    always_ff @(posedge clk) if (reset_n && !init_valid && fault_event && !inst_bp_fault &&
+                                 fault_commit_entry.u.kind == U_STA) begin
+        uop_tag_t expected_sta_tag;
+        expected_sta_tag = queued_tag + uop_tag_t'(queued_fault_offset);
+        assert (sta_fault_valid_q && sta_fault_tag_q == expected_sta_tag)
+            else $fatal(1, "ROB U_STA fault missing matching sta_fault tag (valid=%0d latched=%0d expected=%0d fault=%0d)",
+                        sta_fault_valid_q, sta_fault_tag_q, expected_sta_tag, queued_fault);
+    end
+`endif
+    assign captured_fault_error = captured_fault_error_q;
+    assign hw_db_we             = (inst_bp_fault && fault_request) || taking_debug;
+    assign hw_db_conditions     = inst_bp_fault ? {12'd0, fetch_inst_bp_hits_q} : debug_trap_conditions;
+    assign hw_cr2_we            = fault_event && !inst_bp_fault && (queued_fault == FAULT_PF);
+    assign hw_cr2_data          = active_fault_cr2;
 
     assign fe_sync_now = payload0.u.kind == U_SYSTEM &&
         payload0.u.op inside {SYSTEM_FE_SYNC, SYSTEM_SET_NEXT_IP};
@@ -138,7 +349,7 @@ module event_detection
     assign retirement_enabled = !init_valid && !faulted && !event_hold;
     assign inst_bp_ready = !halted && commit_left == 0 && !rep_in_progress &&
         !architectural_flags[16] && !debug_shadow && !event_running &&
-        fetch_inst_bp_hits != 4'd0 &&
+        fetch_inst_bp_hits_q != 4'd0 &&
         queued_valid && oldest_tag != 0 && queued_macro.valid &&
         queued_tag == oldest_tag &&
         (queued_macro.streaming ? queued_count >= 5'd1 :

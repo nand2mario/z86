@@ -5,6 +5,7 @@
 // 1-entry read-during-write bypass). SYNC_READ=0 retains combinational LUTRAM reads for fixtures.
 module btb_cache
     import z86_pkg::*;
+    import z86_fetch_pkg::*;
 #(
     parameter int SET_BITS  = 4,
     parameter bit SYNC_READ = 0,

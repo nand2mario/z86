@@ -132,7 +132,6 @@ module retire_commit
     output logic [RETIRE_LANES-1:0] rrf_flags_write,
     output logic [31:0]             rrf_flags_mask[RETIRE_LANES],
     output logic [31:0]             rrf_flags_data[RETIRE_LANES],
-    input  logic [31:0]         event_flags,
     input  logic [31:0]         current_ecx,
     input  logic                tmp2_zf,
 
@@ -210,19 +209,16 @@ module retire_commit
     endfunction
 
     function automatic logic [31:0] flags_mask_of(input retire_t u, input retirement_payload_t p);
-        if (u.kind == U_BR && u.op == BR_IRET && u.lane.size == 1) return 32'hffff;
         if (u.kind == U_FLAGS && u.op inside {FLAGS_STAGE, FLAGS_STAGE_IRQ, FLAGS_MOV_SYS, FLAGS_OR_SYS, FLAGS_AND_SYS,
                                               FLAGS_BTS_SYS, FLAGS_BTR_SYS, FLAGS_CMOV_SYS})
             return p.data[31:0];
         if (u.kind == U_FLAGS && u.op inside {5'd1, 5'd5, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd13})
             return 32'h0000_ffff;
-        if ((u.kind == U_FLAGS && u.op != 0) ||
-            (u.kind == U_BR && u.op inside {BR_IRET, BR_INTERRUPT})) return 32'hffffffff;
-        return uop_mask_is_eflags(u.kind) ? unpack_flags(u.mask & p.flag_mask) : 32'd0;
+        if (u.kind == U_FLAGS && u.op != 0) return 32'hffffffff;
+        return unpack_flags(u.mask & p.flag_mask);
     endfunction
 
     function automatic logic [31:0] flags_data_of(input retire_t u, input retirement_payload_t p);
-        if (u.kind == U_BR && u.op inside {BR_IRET, BR_INTERRUPT}) return event_flags;
         if (u.kind == U_FLAGS && u.op inside {FLAGS_STAGE, FLAGS_STAGE_IRQ, FLAGS_MOV_SYS, FLAGS_OR_SYS, FLAGS_AND_SYS,
                                               FLAGS_BTS_SYS, FLAGS_BTR_SYS, FLAGS_CMOV_SYS}) return p.flags;
         if (u.kind == U_FLAGS && u.op != 0) return p.data[31:0];
@@ -236,9 +232,9 @@ module retire_commit
     assign exclusive0 = exclusive_retire(u0);
     assign exclusive1 = exclusive_retire(u1);
     assign exclusive2 = exclusive_retire(u2);
-    assign near_branch0 = u0.kind == U_BR && !(u0.op inside {BR_FAR, BR_IRET, BR_INTERRUPT, BR_ABSOLUTE});
-    assign near_branch1 = u1.kind == U_BR && !(u1.op inside {BR_FAR, BR_IRET, BR_INTERRUPT, BR_ABSOLUTE});
-    assign near_branch2 = u2.kind == U_BR && !(u2.op inside {BR_FAR, BR_IRET, BR_INTERRUPT, BR_ABSOLUTE});
+    assign near_branch0 = u0.kind == U_BR && u0.op != BR_ABSOLUTE;
+    assign near_branch1 = u1.kind == U_BR && u1.op != BR_ABSOLUTE;
+    assign near_branch2 = u2.kind == U_BR && u2.op != BR_ABSOLUTE;
 
     // -------------------------------------------------------------------------
     // Stage 93 — JEU recovery windows
@@ -474,8 +470,8 @@ module retire_commit
             accepted = lane == 0 ? accept0 : lane == 1 ? accept1 : accept2;
             rat_retire[lane] = accepted;
             rat_retire_tag[lane] = p.tag;
-            rat_retire_flags[lane] = accepted && uop_mask_is_eflags(p.u.kind) && p.u.mask != 0;
-            rat_retire_flags_raw[lane] = uop_mask_is_eflags(p.u.kind) && p.u.mask != 0;
+            rat_retire_flags[lane] = accepted && p.u.mask != 0;
+            rat_retire_flags_raw[lane] = p.u.mask != 0;
             rrf_write[lane] = accepted && p.u.dest != 6'(NONE);
             rrf_destination[lane] = p.u.dest;
             rrf_write_data[lane] = p.data;
@@ -483,9 +479,8 @@ module retire_commit
             rrf_write_lane[lane] = p.u.lane;
             rrf_write_local_flags[lane] = p.local_flags;
             rrf_write_count_packet[lane] = p.count_packet;
-            rrf_flags_write[lane] = accepted && ((uop_mask_is_eflags(p.u.kind) && p.u.mask != 0) ||
-                (p.u.kind == U_FLAGS && p.u.op != 0) ||
-                (p.u.kind == U_BR && p.u.op inside {BR_IRET, BR_INTERRUPT}));
+            rrf_flags_write[lane] = accepted && (p.u.mask != 0 ||
+                (p.u.kind == U_FLAGS && p.u.op != 0));
             rrf_flags_mask[lane] = flags_mask_of(p.u, p);
             rrf_flags_data[lane] = flags_data_of(p.u, p);
         end

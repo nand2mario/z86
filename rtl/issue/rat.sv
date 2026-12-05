@@ -15,11 +15,11 @@
 // ALLOC (allocator.sv), which assigns PDsts; z86 has no separate block for it.
 module rat
     import z86_pkg::*;
+    import z86_uop_pkg::*;
 #(
     parameter int LANES = 1,
     parameter int RETIRE_LANES = 1,
     parameter bit ENABLE_PARTIAL_MERGE = 1'b0,
-    parameter bit PREFIX_RETIRE = 1'b0,
     parameter bit USE_PREDEC = 1'b0
 ) (
     input  logic                    clk,
@@ -164,8 +164,8 @@ module rat
             emitting_uop[lane].dest < 8'(NLOG_INT);
         assign destination[lane] = emitting_uop[lane].dest[4:0];
         assign destination_lane[lane] = written_lane(emitting_uop[lane]);
-        assign cf_write[lane] = uop_mask_is_eflags(emitting_uop[lane].kind) && emitting_uop[lane].mask[0];
-        assign oszap_write[lane] = uop_mask_is_eflags(emitting_uop[lane].kind) && (|emitting_uop[lane].mask[5:1]);
+        assign cf_write[lane] = emitting_uop[lane].mask[0];
+        assign oszap_write[lane] = |emitting_uop[lane].mask[5:1];
         assign flags_write_mask[lane] = lane_int_dec[lane].guaranteed_fmask;
         assign flags_read_mask[lane] = emitting_uop[lane].flags_read ? emitting_uop[lane].required_flags : 6'd0;
         assign source_a_valid[lane] = !emitting_uop[lane].a.imm &&
@@ -533,7 +533,10 @@ module rat
         for (int lane = 0; lane < LANES; lane++) begin
             mapping_t a_sel, b_sel;
             logic a_sel_int, b_sel_int, a_want_high, b_want_high;
-            logic al_in, ah_in, bl_in, bh_in, cf_in, os_in;
+            logic cf_in, os_in;
+`ifndef SYNTHESIS
+            logic al_in, ah_in, bl_in, bh_in;
+`endif
             logic need_cf, need_oszap;
             logic [4:0] b_sel5;
             uop_tag_t cf_tag, os_tag;
@@ -587,6 +590,7 @@ module rat
             source_b_high8[lane] = redirect_b[lane] ? 1'b0 :
                 (source_b_lane[lane].high8 && (!b_sel.in_rob || b_sel.size != 2'd0));
 
+`ifndef SYNTHESIS
             al_in = ov_a_low[lane]  || (source_a[lane] < 5'd8 && low_released[source_a[lane]].in_rob);
             ah_in = ov_a_high[lane] || (source_a[lane] < 5'd4 && high_released[source_a[lane][1:0]].in_rob);
             bl_in = ov_b_low[lane]  || (source_b[lane] < 5'd8 && low_released[source_b[lane]].in_rob);
@@ -611,6 +615,10 @@ module rat
             end else begin
                 source_b_stall[lane] = 1'b0;
             end
+`else
+            source_a_stall[lane] = 1'b0;
+            source_b_stall[lane] = 1'b0;
+`endif
 
             cf_in      = ov_cf[lane]    || cf_released.in_rob;
             os_in      = ov_oszap[lane] || oszap_released.in_rob;
@@ -638,10 +646,14 @@ module rat
     // it wants. C7 §7.3.4.1's two banks remove the false AL/AH dependence;
     // what remains is the real partial-width case, where a wider read follows
     // a narrower write and must wait for retirement.
+`ifndef SYNTHESIS
     for (genvar lane = 0; lane < LANES; lane++) begin : stalls
         assign partial_register_stall[lane] = (source_a_valid[lane] && source_a_stall[lane]) ||
             (source_b_valid[lane] && source_b_stall[lane]) || flags_stall[lane];
     end
+`else
+    assign partial_register_stall = lane_valid & ~ready_mask;
+`endif
 
     function automatic logic [LANES-1:0] eval_ready_mask_for_rv(input logic [RETIRE_LANES-1:0] rv_mask);
         logic [7:0] low8_in_rob;
@@ -701,43 +713,30 @@ module rat
         return res;
     endfunction
 
-    if (PREFIX_RETIRE) begin : prefix_ret_ready
-        // 21L: in-order ROB retirement only ever produces prefix masks
-        // (`000, 001, 011, 111`), cutting the precomputed slice count in half
-        // (4 slices + 1 LUT6 final mux instead of 8 slices + MUXF7).
-        (* keep = "true" *) logic [LANES-1:0] ready_mask_by_cnt[RETIRE_LANES + 1];
-        always_comb begin : precompute_prefix_ready_masks
-            for (int c = 0; c <= RETIRE_LANES; c++) begin
-                logic [RETIRE_LANES-1:0] pmask;
-                pmask = '0;
-                for (int b = 0; b < RETIRE_LANES; b++)
-                    if (b < c) pmask[b] = 1'b1;
-                ready_mask_by_cnt[c] = eval_ready_mask_for_rv(pmask);
-            end
-            ready_mask = ready_mask_by_cnt[0];
-            for (int c = 1; c <= RETIRE_LANES; c++)
-                if (retire_valid[c-1]) ready_mask = ready_mask_by_cnt[c];
+    // 21L: in-order ROB retirement only ever produces prefix masks
+    // (`000, 001, 011, 111`), cutting the precomputed slice count in half
+    // (4 slices + 1 LUT6 final mux instead of 8 slices + MUXF7).
+    (* keep = "true" *) logic [LANES-1:0] ready_mask_by_cnt[RETIRE_LANES + 1];
+    always_comb begin : precompute_prefix_ready_masks
+        for (int c = 0; c <= RETIRE_LANES; c++) begin
+            logic [RETIRE_LANES-1:0] pmask;
+            pmask = '0;
+            for (int b = 0; b < RETIRE_LANES; b++)
+                if (b < c) pmask[b] = 1'b1;
+            ready_mask_by_cnt[c] = eval_ready_mask_for_rv(pmask);
         end
-    end else begin : full_ret_ready
-        (* keep = "true" *) logic [LANES-1:0] ready_mask_by_ret[1 << RETIRE_LANES];
-        // 21L: evaluate compact 1-bit `in_rob` release slices across `2^RETIRE_LANES`
-        // retirement-valid masks so late `retire_valid` selects `ready_mask` in one final mux.
-        always_comb begin : precompute_ready_masks
-            for (int rv = 0; rv < (1 << RETIRE_LANES); rv++)
-                ready_mask_by_ret[rv] = eval_ready_mask_for_rv(rv[RETIRE_LANES-1:0]);
-        end
-        assign ready_mask = ready_mask_by_ret[retire_valid];
+        ready_mask = ready_mask_by_cnt[0];
+        for (int c = 1; c <= RETIRE_LANES; c++)
+            if (retire_valid[c-1]) ready_mask = ready_mask_by_cnt[c];
     end
 `ifndef SYNTHESIS
     // Simulation check: precomputed `ready_mask` matches sequential `accepted_prefix`,
-    // and PREFIX_RETIRE mode only receives prefix `retire_valid` masks.
+    // and in-order ROB retirement only produces prefix `retire_valid` masks.
     always_ff @(posedge clk) if (reset_n && !clear) begin
         logic ref_blocked;
         logic [LANES-1:0] ref_ready_mask;
-        if (PREFIX_RETIRE) begin
-            assert ((retire_valid & (retire_valid + RETIRE_LANES'(1))) == '0)
-                else $fatal(1, "RAT PREFIX_RETIRE received non-prefix retire_valid=%b", retire_valid);
-        end
+        assert ((retire_valid & (retire_valid + RETIRE_LANES'(1))) == '0)
+            else $fatal(1, "RAT received non-prefix retire_valid=%b", retire_valid);
         if (USE_PREDEC) begin
             for (int l = 0; l < LANES; l++) begin
                 if (lane_valid[l])

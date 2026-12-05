@@ -10,8 +10,7 @@
 module store_forward_align
     import z86_pkg::*;
 #(
-    parameter int STORES = 8,
-    parameter bit PREALIGNED_DATA = 1'b0
+    parameter int STORES = 8
 ) (
     input  logic        a20_enable,
     input  logic [31:0] store_address[STORES],
@@ -25,7 +24,7 @@ module store_forward_align
 );
     // 40/41: align each store once into 8 physical addr[2:0] byte banks and
     // two aligned 8-byte physical QWORD tags (`q0`, `q0 + 1` from registered `next_qword`).
-    // When `PREALIGNED_DATA=1`, `store_data` is already mod-8 bank-aligned in `store_queue`.
+    // `store_data` arrives mod-8 bank-aligned from `store_queue`.
     always_comb begin : align_banks
         logic [3:0] store_bytes;
         logic [2:0] s_off;
@@ -39,9 +38,7 @@ module store_forward_align
             for (int bank = 0; bank < 8; bank++) begin
                 s_off = 3'(bank) - store_address[row][2:0];
                 store_bank_valid[row][bank] = {1'b0, s_off} < store_bytes;
-                store_bank_byte[row][bank] = PREALIGNED_DATA ?
-                    store_data[row][bank * 8 +: 8] :
-                    store_data[row][s_off * 8 +: 8];
+                store_bank_byte[row][bank]  = store_data[row][bank * 8 +: 8];
             end
         end
     end
@@ -54,7 +51,6 @@ module load_forward_prealigned
     import z86_pkg::*;
 #(
     parameter int STORES       = 8,
-    parameter bit USE_HEAD_AGE = 1'b0,
     parameter int IDX_BITS     = $clog2(STORES)
 ) (
     input  logic              a20_enable,
@@ -63,9 +59,7 @@ module load_forward_prealigned
     input  logic [31:0]       load_address,
     input  logic [28:0]       load_next_qword,
     input  logic              load_has_next_qword,
-    input  logic [63:0]       load_data,
     input  logic [1:0]        load_size,
-    input  logic [7:0]        load_have,
     input  logic [STORES-1:0] store_valid,
     input  logic [STORES-1:0] address_ready,
     input  logic [STORES-1:0] data_ready,
@@ -73,7 +67,6 @@ module load_forward_prealigned
     input  uop_tag_t          store_tag[STORES],
     input  logic [31:0]       store_address[STORES],
     input  logic [28:0]       store_next_qword[STORES],
-    input  logic [STORES-1:0] store_newer[STORES],
     input  logic [IDX_BITS-1:0] store_head,
     input  logic [28:0]       store_qword0[STORES],
     input  logic [28:0]       store_qword1[STORES],
@@ -84,10 +77,9 @@ module load_forward_prealigned
     output logic [63:0]       forwarded_data
 );
     logic unused_blocks;
-    assign unused_blocks = ^store_next_qword[0][0] ^ (^store_head) ^ (^store_newer[0]);
+    assign unused_blocks = ^store_next_qword[0][0];
     logic unknown_address;
-    logic [STORES-1:0] address_match[8], winners[8];
-    logic [STORES-1:0] missing_data[8];
+    logic [STORES-1:0] address_match[8];
     logic [STORES-1:0] store_elig, eq00, eq01, eq10, eq11;
     logic [7:0] bank_byte[8];
     logic [7:0] bank_hit;
@@ -120,7 +112,7 @@ module load_forward_prealigned
         for (int row = 0; row < STORES; row++) begin
             store_elig[row] = store_valid[row] && store_tag[row] < load_tag &&
                 address_ready[row] && !store_fence[row] &&
-                !(protect_uma && store_address[row][31:18] == 14'h0003);
+                !(protect_uma && is_uma_rom(store_address[row]));
             eq00[row] = eq29_no_carry(load_q0, store_qword0[row]);
             eq01[row] = eq29_no_carry(load_q0, store_qword1[row]);
             eq10[row] = eq29_no_carry(load_q1, store_qword0[row]);
@@ -129,10 +121,9 @@ module load_forward_prealigned
     end
 
     // 40/41: youngest-store selection per physical mod-8 bank, then rotate back to load lanes.
-    // When `USE_HEAD_AGE=1`, split circular SB indices into wrapped (`row < store_head`,
-    // strictly younger) and unwrapped (`row >= store_head`) segments and run a 3-level
-    // parallel 4-bit nibble MSB encoder (zero serial ripple chain) so byte selection
-    // maps to one MUXF8 per bit without an 8x12x12 age matrix.
+    // Split circular SB indices into wrapped (`row < store_head`, strictly younger) and
+    // unwrapped (`row >= store_head`) segments and run a 3-level parallel 4-bit nibble
+    // MSB encoder (zero serial ripple chain) so byte selection maps to one MUXF8 per bit.
     always_comb begin : forward_bytes
         logic [2:0] l_lane, m_bank;
         logic l_needed, l_wrap, s_wrap, q_match;
@@ -151,8 +142,14 @@ module load_forward_prealigned
         blocked = unknown_address;
         bank_hit = 8'd0;
         for (int bank = 0; bank < 8; bank++) begin
+            logic [15:0]     am_pad, wm_pad;
+            logic [3:0]      any_a, any_w, dr_a, dr_w;
+            logic [3:0][1:0] msb_a, msb_w;
+            logic [1:0]      win_nib, win_lsb;
+            logic            use_w, win_found, win_dr;
+            logic [IDX_BITS-1:0] win_idx;
             l_lane = 3'(bank) - load_address[2:0];
-            l_needed = ({1'b0, l_lane} < (4'd1 << load_size)) && !load_have[l_lane];
+            l_needed = {1'b0, l_lane} < (4'd1 << load_size);
             l_wrap = 3'(bank) < load_address[2:0];
             address_match[bank] = '0;
             for (int row = 0; row < STORES; row++) begin
@@ -161,81 +158,57 @@ module load_forward_prealigned
                 if (l_needed && store_elig[row] && store_bank_valid[row][bank] && q_match)
                     address_match[bank][row] = 1'b1;
             end
-            if (USE_HEAD_AGE) begin
-                logic [15:0]     am_pad, wm_pad;
-                logic [3:0]      any_a, any_w, dr_a, dr_w;
-                logic [3:0][1:0] msb_a, msb_w;
-                logic [1:0]      win_nib, win_lsb;
-                logic            use_w, win_found, win_dr;
-                logic [IDX_BITS-1:0] win_idx;
-                am_pad = 16'd0;
-                am_pad[STORES-1:0] = address_match[bank];
-                wm_pad = am_pad & wrap_mask;
-                // Level 1 (parallel across 4-bit nibbles): MSB index & data_ready per nibble.
-                for (int g = 0; g < 4; g++) begin
-                    logic [3:0] an, wn, dn;
-                    an = am_pad[g*4 +: 4];
-                    wn = wm_pad[g*4 +: 4];
-                    dn = dr_pad[g*4 +: 4];
-                    any_a[g] = |an;
-                    any_w[g] = |wn;
-                    msb_a[g] = an[3] ? 2'd3 : an[2] ? 2'd2 : an[1] ? 2'd1 : 2'd0;
-                    msb_w[g] = wn[3] ? 2'd3 : wn[2] ? 2'd2 : wn[1] ? 2'd1 : 2'd0;
-                    dr_a[g]  = an[3] ? dn[3] : an[2] ? dn[2] : an[1] ? dn[1] : dn[0];
-                    dr_w[g]  = wn[3] ? dn[3] : wn[2] ? dn[2] : wn[1] ? dn[1] : dn[0];
+            am_pad = 16'd0;
+            am_pad[STORES-1:0] = address_match[bank];
+            wm_pad = am_pad & wrap_mask;
+            // Level 1 (parallel across 4-bit nibbles): MSB index & data_ready per nibble.
+            for (int g = 0; g < 4; g++) begin
+                logic [3:0] an, wn, dn;
+                an = am_pad[g*4 +: 4];
+                wn = wm_pad[g*4 +: 4];
+                dn = dr_pad[g*4 +: 4];
+                any_a[g] = |an;
+                any_w[g] = |wn;
+                msb_a[g] = an[3] ? 2'd3 : an[2] ? 2'd2 : an[1] ? 2'd1 : 2'd0;
+                msb_w[g] = wn[3] ? 2'd3 : wn[2] ? 2'd2 : wn[1] ? 2'd1 : 2'd0;
+                dr_a[g]  = an[3] ? dn[3] : an[2] ? dn[2] : an[1] ? dn[1] : dn[0];
+                dr_w[g]  = wn[3] ? dn[3] : wn[2] ? dn[2] : wn[1] ? dn[1] : dn[0];
+            end
+            // Level 2: select highest matching wrapped nibble, else highest unwrapped nibble.
+            use_w     = |any_w;
+            win_found = |any_a;
+            if (use_w)
+                win_nib = any_w[3] ? 2'd3 : any_w[2] ? 2'd2 : any_w[1] ? 2'd1 : 2'd0;
+            else
+                win_nib = any_a[3] ? 2'd3 : any_a[2] ? 2'd2 : any_a[1] ? 2'd1 : 2'd0;
+            // Level 3: combine nibble index + local MSB and select winning data_ready.
+            case (win_nib)
+                2'd3: begin
+                    win_lsb = use_w ? msb_w[3] : msb_a[3];
+                    win_dr  = use_w ? dr_w[3]  : dr_a[3];
                 end
-                // Level 2: select highest matching wrapped nibble, else highest unwrapped nibble.
-                use_w     = |any_w;
-                win_found = |any_a;
-                if (use_w)
-                    win_nib = any_w[3] ? 2'd3 : any_w[2] ? 2'd2 : any_w[1] ? 2'd1 : 2'd0;
-                else
-                    win_nib = any_a[3] ? 2'd3 : any_a[2] ? 2'd2 : any_a[1] ? 2'd1 : 2'd0;
-                // Level 3: combine nibble index + local MSB and select winning data_ready.
-                case (win_nib)
-                    2'd3: begin
-                        win_lsb = use_w ? msb_w[3] : msb_a[3];
-                        win_dr  = use_w ? dr_w[3]  : dr_a[3];
-                    end
-                    2'd2: begin
-                        win_lsb = use_w ? msb_w[2] : msb_a[2];
-                        win_dr  = use_w ? dr_w[2]  : dr_a[2];
-                    end
-                    2'd1: begin
-                        win_lsb = use_w ? msb_w[1] : msb_a[1];
-                        win_dr  = use_w ? dr_w[1]  : dr_a[1];
-                    end
-                    default: begin
-                        win_lsb = use_w ? msb_w[0] : msb_a[0];
-                        win_dr  = use_w ? dr_w[0]  : dr_a[0];
-                    end
-                endcase
-                win_idx            = IDX_BITS'({win_nib, win_lsb});
-                winners[bank]      = '0;
-                missing_data[bank] = '0;
-                bank_byte[bank]    = store_bank_byte[win_idx][bank];
-                if (!unknown_address) begin
-                    blocked |= win_found && !win_dr;
-                    bank_hit[bank] = win_found && win_dr;
+                2'd2: begin
+                    win_lsb = use_w ? msb_w[2] : msb_a[2];
+                    win_dr  = use_w ? dr_w[2]  : dr_a[2];
                 end
-            end else begin
-                // Parallel age comparisons, rather than a serial selected-tag chain.
-                winners[bank] = address_match[bank];
-                for (int row = 0; row < STORES; row++)
-                    for (int newer = 0; newer < STORES; newer++)
-                        if (address_match[bank][newer] && store_newer[row][newer]) winners[bank][row] = 1'b0;
-                bank_byte[bank] = 8'd0;
-                missing_data[bank] = winners[bank] & ~data_ready;
-                for (int row = 0; row < STORES; row++)
-                    bank_byte[bank] |= {8{winners[bank][row] && data_ready[row]}} & store_bank_byte[row][bank];
-                if (!unknown_address) begin
-                    blocked |= |missing_data[bank];
-                    bank_hit[bank] = |(winners[bank] & data_ready);
+                2'd1: begin
+                    win_lsb = use_w ? msb_w[1] : msb_a[1];
+                    win_dr  = use_w ? dr_w[1]  : dr_a[1];
                 end
+                default: begin
+                    win_lsb = use_w ? msb_w[0] : msb_a[0];
+                    win_dr  = use_w ? dr_w[0]  : dr_a[0];
+                end
+            endcase
+            win_idx         = IDX_BITS'({win_nib, win_lsb});
+            bank_byte[bank] = store_bank_byte[win_idx][bank];
+            if (!unknown_address) begin
+                blocked |= win_found && !win_dr;
+                bank_hit[bank] = win_found && win_dr;
             end
         end
-        forwarded_have = load_have;
-        forwarded_data = load_data;
+        forwarded_have = 8'd0;
+        forwarded_data = 64'd0;
         if (!unknown_address) begin
             for (int lane = 0; lane < 8; lane++) begin
                 m_bank = load_address[2:0] + 3'(lane);
@@ -247,7 +220,7 @@ module load_forward_prealigned
         end
     end
 `ifndef SYNTHESIS
-    // Simulation check: SB position order agrees with store tag order and parallel
+    // Simulation check: SB head-relative order agrees with store tag order and parallel
     // nibble MSB encoder matches serial head-relative scan for every bank.
     always_comb begin
         int unsigned r_dist, o_dist, s_sum;
@@ -264,18 +237,13 @@ module load_forward_prealigned
             if (store_valid[row]) begin
                 for (int other = 0; other < STORES; other++)
                     if (store_valid[other] && other != row && (store_tag[other] != 0 || store_tag[row] != 0)) begin
-                        if (USE_HEAD_AGE) begin
-                            r_dist = (row >= int'(store_head)) ? (row - int'(store_head)) : (row + STORES - int'(store_head));
-                            o_dist = (other >= int'(store_head)) ? (other - int'(store_head)) : (other + STORES - int'(store_head));
-                            assert ((o_dist > r_dist) == (store_tag[other] > store_tag[row]))
-                                else $fatal(1, "SB head-relative order disagrees with store tag order");
-                        end else begin
-                            assert (store_newer[row][other] == (store_tag[other] > store_tag[row]))
-                                else $fatal(1, "SB position order disagrees with store tag order");
-                        end
+                        r_dist = (row >= int'(store_head)) ? (row - int'(store_head)) : (row + STORES - int'(store_head));
+                        o_dist = (other >= int'(store_head)) ? (other - int'(store_head)) : (other + STORES - int'(store_head));
+                        assert ((o_dist > r_dist) == (store_tag[other] > store_tag[row]))
+                            else $fatal(1, "SB head-relative order disagrees with store tag order");
                     end
             end
-        if (USE_HEAD_AGE && !unknown_address) begin
+        if (!unknown_address) begin
             for (int bank = 0; bank < 8; bank++) begin
                 ref_found = 1'b0;
                 ref_idx   = '0;
@@ -297,88 +265,4 @@ module load_forward_prealigned
         end
     end
 `endif
-endmodule
-
-module load_forward
-    import z86_pkg::*;
-#(
-    parameter int STORES = 8
-) (
-    input  logic              a20_enable,
-    input  logic              protect_uma,
-    input  uop_tag_t          load_tag,
-    input  logic [31:0]       load_address,
-    input  logic [63:0]       load_data,
-    input  logic [1:0]        load_size,
-    input  logic [7:0]        load_have,
-    input  logic [STORES-1:0] store_valid,
-    input  logic [STORES-1:0] address_ready,
-    input  logic [STORES-1:0] data_ready,
-    input  logic [STORES-1:0] store_fence,
-    input  uop_tag_t          store_tag[STORES],
-    input  logic [31:0]       store_address[STORES],
-    input  logic [29:0]       store_next_block[STORES],
-    input  logic [29:0]       store_third_block[STORES],
-    input  logic [STORES-1:0] store_newer[STORES],
-    input  logic [63:0]       store_data[STORES],
-    input  logic [1:0]        store_size[STORES],
-    output logic              blocked,
-    output logic [7:0]        forwarded_have,
-    output logic [63:0]       forwarded_data
-);
-    logic [28:0]      store_next_qword[STORES];
-    logic [28:0]      store_qword0[STORES];
-    logic [28:0]      store_qword1[STORES];
-    logic [7:0][7:0]  store_bank_byte[STORES];
-    logic [7:0]       store_bank_valid[STORES];
-    for (genvar r = 0; r < STORES; r++) begin : derive_next_qword
-        assign store_next_qword[r] = store_address[r][2] ?
-            store_next_block[r][29:1] : store_third_block[r][29:1];
-    end
-`ifndef SYNTHESIS
-    always_comb
-        for (int row = 0; row < STORES; row++)
-            if (store_valid[row] && address_ready[row] && !store_fence[row])
-                assert (store_next_block[row] == store_address[row][31:2] + 30'd1 &&
-                        store_third_block[row] == store_address[row][31:2] + 30'd2)
-                    else $fatal(1, "Store +1/+2 word blocks disagree with its address");
-`endif
-    store_forward_align #(.STORES(STORES)) aligner (
-        .a20_enable,
-        .store_address,
-        .store_next_qword,
-        .store_data,
-        .store_size,
-        .store_qword0,
-        .store_qword1,
-        .store_bank_byte,
-        .store_bank_valid
-    );
-    load_forward_prealigned #(.STORES(STORES)) checker_inst (
-        .a20_enable,
-        .protect_uma,
-        .load_tag,
-        .load_address,
-        .load_next_qword    (29'd0),
-        .load_has_next_qword(1'b0),
-        .load_data,
-        .load_size,
-        .load_have,
-        .store_valid,
-        .address_ready,
-        .data_ready,
-        .store_fence,
-        .store_tag,
-        .store_address,
-        .store_next_qword,
-        .store_newer,
-        .store_head         ('0),
-        .store_qword0,
-        .store_qword1,
-        .store_bank_byte,
-        .store_bank_valid,
-        .blocked,
-        .forwarded_have,
-        .forwarded_data
-    );
 endmodule

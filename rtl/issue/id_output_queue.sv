@@ -8,10 +8,10 @@
 // Rotate narrow selector controls, then select each bank's wide payload once.
 module id_output_queue
     import z86_pkg::*;
+    import z86_uop_pkg::*;
 #(
     parameter int LANES = 1,
-    parameter int DECODE_WIDTH = 3,
-    parameter bit USE_BAC_PRESENT = 1'b0
+    parameter int DECODE_WIDTH = 3
 ) (
     input  logic clk,
     input  logic reset_n,
@@ -140,7 +140,7 @@ module id_output_queue
         r.high8              = u.high8;
         r.dest_size_override = u.dest_size_override;
         r.dest_size          = u.dest_size;
-        r.mask               = u.mask;
+        r.mask               = uop_mask_is_eflags(u.kind) ? u.mask : u.aux.raw;
         r.flags_read         = u.flags_read;
         r.flags_local        = u.flags_local;
         r.required_flags     = u.required_flags;
@@ -173,7 +173,9 @@ module id_output_queue
             b: '{imm: r.b_imm, selector: {2'b00, r.b_selector}, size: r.b_size, high8: r.b_high8},
             dest: {2'b00, r.dest}, size: r.size,
             dest_size_override: r.dest_size_override, dest_size: r.dest_size, op: r.op,
-            mask: r.mask, flags_read: r.flags_read, high8: r.high8,
+            mask: uop_mask_is_eflags(r.kind) ? r.mask : 6'd0,
+            aux: uop_mask_is_eflags(r.kind) ? 6'd0 : r.mask,
+            flags_read: r.flags_read, high8: r.high8,
             flags_local: r.flags_local, required_flags: r.required_flags,
             seg: c.seg, address_enabled: c.address_enabled, addr32: c.addr32,
             address_counted: r.address_counted, flow_fl3: c.flow_fl3, alloc_line: c.alloc_line,
@@ -636,7 +638,7 @@ module id_output_queue
         // Each pending header names the BAC transaction it awaits, so several
         // branches may be in flight and two instances of one PC are distinct.
         assign header_complete_present[bank] = header_pending[bank] && !row_bad[bank] &&
-            (USE_BAC_PRESENT ? bac_result_present : bac_result_valid) &&
+            bac_result_present &&
             header_tag[bank] == {(bac_result_secondary ? (bac_result.lane2 ? 2'b10 : 2'b01) : 2'b00), bac_result.token};
         assign header_complete[bank] = header_pending[bank] && !row_bad[bank] && bac_result_valid &&
             header_tag[bank] == {(bac_result_secondary ? (bac_result.lane2 ? 2'b10 : 2'b01) : 2'b00), bac_result.token};

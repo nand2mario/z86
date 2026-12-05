@@ -91,7 +91,10 @@ module rrf
     output logic [31:0] prefix1_gpr[8],
     output logic [31:0] prefix1_flags
 );
-    logic [31:0] values_q[8], values_d[8], lane0_values[8], lane1_values[8], prefix_values[8];
+    logic [31:0] values_q[8], values_d[8];
+`ifndef SYNTHESIS
+    logic [31:0] lane0_values[8], lane1_values[8], prefix_values[8];
+`endif
     logic [7:0]  gpr_hi24_zero_q, gpr_hi16_zero_q;
     logic [3:0]  gpr_hi8_zero_q;
     // 21H: pre-registered upper-zero flags and working values of committed GPRs for partial-reg elision.
@@ -100,7 +103,10 @@ module rrf
     assign gpr_hi16_zero   = gpr_hi16_zero_q;
     assign gpr_hi8_zero    = gpr_hi8_zero_q;
     local_flags_t gpr_local_flags_q[8], gpr_local_flags_d[8];
-    logic [31:0] flags_q, flags_d, lane0_flags, lane1_flags, prefix_flags_d, published_flags_d;
+    logic [31:0] flags_q, flags_d, published_flags_d;
+`ifndef SYNTHESIS
+    logic [31:0] lane0_flags, lane1_flags, prefix_flags_d;
+`endif
     logic [15:0] event_uip_q;
     localparam int TEMP_COUNT = NLOG - 8;
     localparam int TEMP_INDEX_BITS = $clog2(TEMP_COUNT);
@@ -616,20 +622,26 @@ module rrf
                     2'd3:    values_d[row][octet*8 +: 8] = aligned_data[(WRITE_LANES > 2) ? 2 : 0][octet*8 +: 8];
                     default: values_d[row][octet*8 +: 8] = values_q[row][octet*8 +: 8];
                 endcase
+`ifndef SYNTHESIS
                 lane0_values[row][octet*8 +: 8] = w0 ? aligned_data[0][octet*8 +: 8] :
                                                        values_q[row][octet*8 +: 8];
                 lane1_values[row][octet*8 +: 8] = w1 ? aligned_data[(WRITE_LANES > 1) ? 1 : 0][octet*8 +: 8] :
                                                   w0 ? aligned_data[0][octet*8 +: 8] :
                                                        values_q[row][octet*8 +: 8];
+`endif
             end
+`ifndef SYNTHESIS
             prefix_values[row] = macro0_ends_at_lane1 ? lane1_values[row] : lane0_values[row];
+`endif
         end
     end
     // 93: merge only the flags owned by each accepted lane, oldest first.
     always_comb begin : retirement_flags
         flags_d = flags_q;
+`ifndef SYNTHESIS
         lane0_flags = flags_q;
         lane1_flags = flags_q;
+`endif
         rf_written_one_now = 1'b0;
         for (int lane = 0; lane < WRITE_LANES; lane++) begin
             if (flags_valid[lane]) begin
@@ -637,13 +649,25 @@ module rrf
                 if (flags_mask[lane][16])
                     rf_written_one_now = flags_data[lane][16];
             end
+`ifndef SYNTHESIS
             if (lane == 0) lane0_flags = flags_d;
             if (lane <= 1) lane1_flags = flags_d;
+`endif
         end
+`ifndef SYNTHESIS
         prefix_flags_d = (macro0_ends_at_lane1 ? lane1_flags : lane0_flags) & ~32'h0001_0000;
+`endif
         published_flags_d = (((macro_end || fl3_checkpoint) && !(rf_written_one_q || rf_written_one_now)) || task_commit_edge) ?
             (flags_d & ~32'h0001_0000) : flags_d;
     end
+`ifdef SYNTHESIS
+    assign prefix_gpr    = '{default: 32'd0};
+    assign prefix_flags  = 32'd0;
+    assign prefix1_gpr   = '{default: 32'd0};
+    assign prefix1_flags = 32'd0;
+    logic unused_prefix_ctrl;
+    assign unused_prefix_ctrl = ^{publish_older, publish_older1, macro0_ends_at_lane1};
+`endif
 
     // 93: private writes, publication and precise discard; reset/init wins.
     // Pre-register upper-zero predicates for committed GPRs alongside values_q so
@@ -661,10 +685,12 @@ module rrf
             rf_written_one_q <= 1'b0;
             for (int index = 0; index < 8; index++) architectural_gpr[index] <= init_valid ? init_gpr[index] : 32'b0;
             architectural_flags <= init_valid ? init_flags : 32'd2;
+`ifndef SYNTHESIS
             for (int index = 0; index < 8; index++) prefix_gpr[index] <= init_valid ? init_gpr[index] : 32'b0;
             prefix_flags <= init_valid ? init_flags : 32'd2;
             for (int index = 0; index < 8; index++) prefix1_gpr[index] <= init_valid ? init_gpr[index] : 32'b0;
             prefix1_flags <= init_valid ? init_flags : 32'd2;
+`endif
         end else if (discard) begin
             // A long microprogram may have privately retired several chunks.
             // Fault recovery restores its last architectural boundary.
@@ -708,15 +734,20 @@ module rrf
                 if (fl3_checkpoint && !macro_end) begin
                     for (int index = 0; index < 8; index++) begin
                         architectural_gpr[index] <= fl3_arch_gpr[index];
+`ifndef SYNTHESIS
                         prefix_gpr[index] <= fl3_arch_gpr[index];
                         prefix1_gpr[index] <= fl3_arch_gpr[index];
+`endif
                     end
                     architectural_flags <= fl3_arch_flags;
+`ifndef SYNTHESIS
                     prefix_flags <= fl3_arch_flags;
                     prefix1_flags <= fl3_arch_flags;
+`endif
                 end else begin
                     for (int index = 0; index < 8; index++) architectural_gpr[index] <= values_d[index];
                     architectural_flags <= published_flags_d;
+`ifndef SYNTHESIS
                     if (publish_older) begin
                         for (int index = 0; index < 8; index++) prefix_gpr[index] <= prefix_values[index];
                         prefix_flags <= prefix_flags_d;
@@ -731,6 +762,7 @@ module rrf
                         for (int index = 0; index < 8; index++) prefix1_gpr[index] <= values_d[index];
                         prefix1_flags <= published_flags_d;
                     end
+`endif
                 end
             end
         end

@@ -5,9 +5,12 @@
 // (Shen & Lipasti §7.3.4 and §7.5.1.1, US5627985 Fig. 2).
 module alias_mux
     import z86_pkg::*;
+    import z86_uop_pkg::*;
     import z86_microcode_image_pkg::*;
     import z86_uop_alias_pkg::*;
+`ifdef Z86_CHECK_NATIVE_DECODE
     import z86_uop_decode_pkg::*;
+`endif
     import z86_uop_predecode_pkg::*;
 #(
     parameter bit SIMPLE_ONLY = 0,
@@ -36,12 +39,10 @@ module alias_mux
     output logic [1:0]        uar_lane,
     output micro_alias_t      uar_donor
 );
-    logic unused_predecode;
-    assign unused_predecode = ^{word_predecode, PREDECODE_OPERATION};
-
     // Stage 16: expand native 72-bit 619 Cuop fields with MAR/UAR context.
-    // When PREDECODE_OPERATION=1 and !CHECK_FIELDS, consume the pure-word-content
-    // cuop_predecode_t BRAM output instead of synthesizing the 168-opcode family tree.
+    // Consume the pure-word-content cuop_predecode_t BRAM output instead of
+    // synthesizing the 168-opcode family tree (raw_expand is sim-only under Z86_CHECK_NATIVE_DECODE).
+`ifdef Z86_CHECK_NATIVE_DECODE
     if (PREDECODE_OPERATION && !CHECK_FIELDS) begin : predecoded_expand
         always_comb begin : expand_native619_pre
             cuop_expand_predecoded(word, word_predecode, SIMPLE_ONLY, XLAT_LANE3_ONLY,
@@ -59,4 +60,13 @@ module alias_mux
                 loop_command, uar_load, uar_lane, uar_donor);
         end
     end
+`else
+    always_comb begin : expand_native619_pre
+        cuop_expand_predecoded(word, word_predecode, SIMPLE_ONLY, XLAT_LANE3_ONLY,
+            aliases, micro_aliases,
+            row_error, row_first, row_last, row_continue,
+            fields_supported, supported, packet, sequencing,
+            loop_command, uar_load, uar_lane, uar_donor);
+    end
+`endif
 endmodule

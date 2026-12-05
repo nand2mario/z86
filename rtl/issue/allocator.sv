@@ -33,12 +33,13 @@ module allocator
     input  logic                  retirement_serial_release,
     input  logic [3:0]            commit_store_id_next,
     input  logic [3:0]            commit_store_id_out = 4'd0,
-    input  logic                  retirement_muldiv_release,
     input  logic                  retirement_flags_state_release,
-    input  logic                  rob_restart,
     input  logic                  tag_draining,
     input  logic                  replay_serialize = 1'b0,
     input  logic                  replay_exec_idle = 1'b1,
+    input  logic                  backend_restart_drained = 1'b0,
+    input  logic                  backend_restart_cancel  = 1'b0,
+    output logic                  rob_restart,
     // Registered capacity from the ROB, MOB and RS storage owners.
     input  logic [5:0]            rob_used,
     input  logic [5:0]            rob_tail,
@@ -56,11 +57,22 @@ module allocator
     input  logic                 stream_active,
     output logic                 backend_stream_clear,
     input  logic [LANES-1:0]     template_pending,
-    input  uop_t                 emitting_uop[LANES],
+    input  uop_t                 raw_uop[LANES],
     input  logic [31:0]          emitting_feedback_token[LANES],
-    input  macro_info_t          queue_info[LANES],
+    input  macro_info_t          raw_info[LANES],
     input  logic [LANES-1:0]     template_first,
-    input  logic [LANES-1:0]     template_last,
+    input  logic [LANES-1:0]     raw_last,
+    // Stage-21 hardware x87 #NM/#MF gate inputs (active CR0 + committed FCW/FSW).
+    input  logic [31:0]          active_cr0,
+    input  logic [15:0]          fp_fcw,
+    input  logic [15:0]          fp_fsw,
+    input  logic [LANES-1:0]     fp_stall,
+    output logic [LANES-1:0]     x87_wait_mf,
+    output logic                 x87_trap_any0,
+    output logic [LANES-1:0]     fxch_zero_exec,
+    output logic [LANES-1:0]     combined_rat_ready_mask,
+    output uop_t                 emitting_uop[LANES],
+    output logic [LANES-1:0]     template_last,
 
     // Macro admission/recovery state. First-uop grants reserve the descriptor;
     // continuation µops retain it without re-running macro admission.
@@ -69,7 +81,6 @@ module allocator
     output logic              rename_active_q,
     output logic              streaming_active,
     output logic              serial_active,
-    output logic              md_reserved,
     output logic              flags_state_busy,
     output uop_tag_t          flags_state_tag,
     output uop_tag_t          next_tag,
@@ -93,7 +104,21 @@ module allocator
     output logic [LANES-1:0]      rs_insert_valid,
     output logic [$clog2(NS)-1:0] rs_insert_index[LANES],
     output rs_entry_t             rs_insert_entry[LANES],
+    output source_names_t         rs_insert_sources[LANES],
+    output issue_immediate_t      rs_insert_immediate[LANES],
+    output logic [4:0]            macro_close_count[LANES],
     output retire_t               rob_install_metadata[LANES],
+    // Stage-21 MOB reservation ports (one load + one store per cycle).
+    output logic                  load_reserve,
+    output uop_tag_t              load_reserve_tag,
+    output logic [1:0]            load_reserve_rrf_merge_mode,
+    output logic [2:0]            load_reserve_rrf_merge_gpr,
+    output logic                  store_reserve,
+    output uop_tag_t              store_reserve_tag,
+    output uop_tag_t              store_reserve_macro,
+    output logic [1:0]            store_reserve_size,
+    output logic [4:0]            store_reserve_id,
+    output logic                  serial_admitted,
 
     // Stage-21 RAT is a separate physical map owner in core.sv (US5721855
     // Fig. 1: RAT 132 and ALLOC 134 are distinct units of issue cluster 114).
@@ -106,16 +131,146 @@ module allocator
     input  logic [1:0]       rat_merge_mode[LANES] = '{default: 2'd0},
     input  logic [LANES-1:0] rat_merge_from_b = '0,
     input  logic [LANES-1:0] rat_merge_b_addr = '0,
+    input  logic [1:0]       rat_load_rrf_merge_mode[LANES] = '{default: 2'd0},
+    input  logic [2:0]       rat_load_rrf_merge_gpr[LANES]  = '{default: 3'd0},
     input  logic [LANES-1:0] rat_ready_mask,
     input  read_source_t     renamed_a[LANES],
     input  read_source_t     renamed_b[LANES],
+    input  logic [LANES-1:0] renamed_flags_in_rob = '0,
+    input  logic [LANES-1:0] renamed_flags_local  = '0,
     input  uop_tag_t         renamed_flags_tag[LANES],
+    input  psrc_t            fp_a_psrc[LANES] = '{default: '0},
+    input  psrc_t            fp_b_psrc[LANES] = '{default: '0},
+    input  logic [LANES-1:0] fp_a_is_stack    = '0,
+    input  logic [LANES-1:0] fp_b_is_stack    = '0,
     input  logic [LANES-1:0] fp_dest_valid = '0,
     input  logic [2:0]       fp_dest_phys[LANES] = '{default: 3'd0},
     input  fp_retire_t       fp_retire_out[LANES] = '{default: '0},
     input  logic [2:0]       fp_spec_top[LANES] = '{default: 3'd0},
     input  logic [LANES-1:0] fp_st0_empty = '0
 );
+
+    // Stage 21: hardware x87 #NM/#MF gating (eliminates per-op X87_CHECK uops).
+    logic [LANES-1:0] x87_trap_nm, x87_trap_mf, x87_trap_any, fp_ready_mask;
+    logic x87_trap_hold_q;
+    macro_info_t queue_info[LANES];
+    logic [LANES-1:0] rat_eff_ready_mask;
+    logic [LANES-1:0] rat_eff_a_high8, rat_eff_b_high8, rat_eff_merge_from_b, rat_eff_merge_b_addr;
+    logic [1:0]       rat_eff_merge_mode[LANES];
+    logic [LANES-1:0] fp_dest_valid_eff;
+    read_source_t     effective_renamed_a[LANES], effective_renamed_b[LANES];
+    logic [LANES-1:0] effective_flags_in_rob;
+    uop_tag_t         effective_flags_tag[LANES];
+
+    for (genvar lane = 0; lane < LANES; lane++) begin : x87_stage21_gate
+        assign x87_wait_mf[lane]  = template_first[lane] && (raw_info[lane].x87_gate == 2'd2) &&
+            active_cr0[5] && (fp_fcw[5:0] != 6'h3f);
+        assign x87_trap_nm[lane]  = template_first[lane] && (raw_info[lane].x87_gate != 2'd0) &&
+            (active_cr0[2] || active_cr0[3]);
+        assign x87_trap_mf[lane]  = template_first[lane] && (raw_info[lane].x87_gate == 2'd2) &&
+            active_cr0[5] && fp_fsw[7] && !x87_trap_nm[lane];
+        assign x87_trap_any[lane] = x87_trap_nm[lane] || x87_trap_mf[lane];
+    end
+    assign x87_trap_any0 = x87_trap_any[0];
+    // Stage 21: after injecting a 1-uop #NM/#MF fault on lane 0, freeze IDQ
+    // dequeue until ROB retires the fault and flushes any remaining macro uops.
+    always_ff @(posedge clk) begin : x87_trap_hold_reg
+        if (!reset_n || init_valid || rat_clear || backend_stream_clear)
+            x87_trap_hold_q <= 1'b0;
+        else if (rs_insert_valid[0] && x87_trap_any[0])
+            x87_trap_hold_q <= 1'b1;
+    end
+    assign fp_ready_mask[0] = (!fp_stall[0] || x87_trap_any[0]) && !x87_trap_hold_q;
+    for (genvar lane = 1; lane < LANES; lane++) begin : gen_fp_ready_mask
+        if (lane == 1) begin : l1
+            assign fp_ready_mask[1] = fp_ready_mask[0] && !fp_stall[1] && !x87_trap_any[0] && !x87_trap_any[1];
+        end else begin : ln
+            assign fp_ready_mask[lane] = fp_ready_mask[lane - 1] && !fp_stall[lane] && !x87_trap_any[lane];
+        end
+    end
+    for (genvar lane = 0; lane < LANES; lane++) begin : decode_exit
+        if (lane == 0) begin : lane0_x87_trap
+            assign emitting_uop[0]  = x87_trap_any[0] ?
+                bad_uop(x87_trap_nm[0] ? BAD_X87_NM : BAD_X87_MF) : raw_uop[0];
+            assign template_last[0] = x87_trap_any[0] ? 1'b1 : raw_last[0];
+            // Stage 21: redirect trapping x87 macro BOM to a 1-uop serial #NM/#MF fault.
+            always_comb begin : x87_trap_info0
+                queue_info[0] = raw_info[0];
+                if (x87_trap_any[0]) begin
+                    queue_info[0].count           = 5'd1;
+                    queue_info[0].loads           = 5'd0;
+                    queue_info[0].stores          = 5'd0;
+                    queue_info[0].serial          = 1'b1;
+                    queue_info[0].md              = 1'b0;
+                    queue_info[0].flags_state     = 1'b0;
+                    queue_info[0].streaming       = 1'b0;
+                    queue_info[0].buffered_stores = 1'b0;
+                    queue_info[0].branch          = 1'b0;
+                    queue_info[0].conditional     = 1'b0;
+                    queue_info[0].fault_prefix    = 1'b0;
+                end
+            end
+        end else begin : lane_n_normal
+            assign emitting_uop[lane]  = raw_uop[lane];
+            assign template_last[lane] = raw_last[lane];
+            assign queue_info[lane]    = raw_info[lane];
+        end
+        // US5852726 / Ch.7 Fig. 7.12: FXCH and unconditional direct U_JMP
+        // complete at ROB allocation without consuming an RS slot.
+        assign fxch_zero_exec[lane]       = is_zero_exec_uop(emitting_uop[lane].kind,
+                                                             emitting_uop[lane].op);
+        assign rat_eff_ready_mask[lane]   = (lane == 0) ? (rat_ready_mask[0] || x87_trap_any[0]) : rat_ready_mask[lane];
+        assign rat_eff_a_high8[lane]      = (lane == 0 && x87_trap_any[0]) ? 1'b0 : rat_a_high8[lane];
+        assign rat_eff_b_high8[lane]      = (lane == 0 && x87_trap_any[0]) ? 1'b0 : rat_b_high8[lane];
+        assign rat_eff_merge_mode[lane]   = (lane == 0 && x87_trap_any[0]) ? 2'd0 : rat_merge_mode[lane];
+        assign rat_eff_merge_from_b[lane] = (lane == 0 && x87_trap_any[0]) ? 1'b0 : rat_merge_from_b[lane];
+        assign rat_eff_merge_b_addr[lane] = (lane == 0 && x87_trap_any[0]) ? 1'b0 : rat_merge_b_addr[lane];
+        // Stage 21: merge integer/FP RAT names and AIMM payload into RS source bundles.
+        wire trap_lane0 = (lane == 0) && x87_trap_any[0];
+        wire eff_fl_loc = !trap_lane0 && renamed_flags_local[lane];
+        assign effective_renamed_a[lane] = (trap_lane0 || (emitting_uop[lane].kind == U_FP && emitting_uop[lane].op == FP_OP_FXCH)) ?
+            '{imm: 1'b1, name: '0} :
+            (fp_a_is_stack[lane] ? '{imm: 1'b0, name: fp_a_psrc[lane]} : renamed_a[lane]);
+        assign effective_renamed_b[lane] = (trap_lane0 || (emitting_uop[lane].kind == U_FP && emitting_uop[lane].op == FP_OP_FXCH)) ?
+            '{imm: 1'b1, name: '0} :
+            (fp_b_is_stack[lane] ? '{imm: 1'b0, name: fp_b_psrc[lane]} : renamed_b[lane]);
+        assign effective_flags_in_rob[lane] = trap_lane0 ? 1'b0 : (eff_fl_loc ?
+            (!effective_renamed_a[lane].imm && !effective_renamed_a[lane].name.rrf) :
+            renamed_flags_in_rob[lane]);
+        assign effective_flags_tag[lane] = trap_lane0 ? uop_tag_t'(0) : (eff_fl_loc ?
+            (effective_flags_in_rob[lane] ? uop_tag_t'(effective_renamed_a[lane].name.address) : uop_tag_t'(0)) :
+            renamed_flags_tag[lane]);
+        assign rs_insert_sources[lane] = '{a: effective_renamed_a[lane], b: effective_renamed_b[lane],
+            flags_in_rob: effective_flags_in_rob[lane], flags_local: eff_fl_loc,
+            flags_tag: effective_flags_tag[lane]};
+        assign rs_insert_immediate[lane] = '{value: emitting_uop[lane].immediate,
+            rom: emitting_uop[lane].immediate_rom,
+            a_payload: emitting_uop[lane].a.selector == LITERAL_PAYLOAD,
+            b_payload: emitting_uop[lane].b.selector == LITERAL_PAYLOAD};
+        assign macro_close_count[lane] = template_index[lane] + 5'd1;
+    end
+    assign combined_rat_ready_mask = rat_eff_ready_mask & fp_ready_mask;
+    assign fp_dest_valid_eff = fp_dest_valid & ~LANES'(x87_trap_any[0]);
+
+    // 21 identity maintenance: register the all-owner drain before resetting
+    // allocation identities/bias. tag_draining already blocks new owners.
+    logic restart_eligible, restart_pending_q;
+    assign restart_eligible = reset_n && !init_valid && tag_draining && rob_used == 6'd0 &&
+        !stream_element_open && (!rename_active_q || streaming_active) && backend_restart_drained;
+    always_ff @(posedge clk) begin : identity_restart_reg
+        if (!reset_n || init_valid) restart_pending_q <= 1'b0;
+        else restart_pending_q <= restart_eligible && !restart_pending_q;
+    end
+    assign rob_restart = restart_pending_q && reset_n && !init_valid && tag_draining && !backend_restart_cancel;
+`ifndef SYNTHESIS
+    // 21: the observed drain must remain safe through the restart edge.
+    always_ff @(posedge clk) begin : identity_restart_assert
+        if (rob_restart)
+            assert (restart_eligible && !(|rs_insert_valid))
+                else $fatal(1, "Registered identity restart lost its drained ownership: rob_used=%0d seo=%0d ren=%0d str=%0d rs=%b",
+                    rob_used, stream_element_open, rename_active_q, streaming_active, rs_insert_valid);
+    end
+`endif
 
     logic [LANES-1:0] allocation_emit;
     logic [LANES-1:0] allocation_credits_available, emission_stop, is_load, is_store;
@@ -452,11 +607,10 @@ module allocator
         .store_ready       (sb_reserve_ready),
         .emission_stop,
         .rs_ready          (rs_free_valid),
-        .rename_ready      (rat_ready_mask),
+        .rename_ready      (combined_rat_ready_mask),
         .candidate         (allocation_candidate),
         .allowed_out       (allocation_allowed),
         .serial_release    (retirement_serial_release),
-        .muldiv_release    (retirement_muldiv_release),
         .flags_state_release(retirement_flags_state_release),
         .serial_active,
         .macro_accept      (decode_accept),
@@ -473,9 +627,7 @@ module allocator
         .writes_drained,
         .serializing       (decserial),
         .streaming         (decstream),
-        .uses_muldiv       ('0),
         .uses_flags_state  (decflags_state),
-        .muldiv_reserved   (md_reserved),
         .flags_state_busy,
         .flags_state_tag,
         .single_step,
@@ -493,9 +645,9 @@ module allocator
             rs_insert_entry[lane].tag = emitting_tag[lane];
             rs_insert_entry[lane].u = execution(emitting_uop[lane], emitting_feedback_token[lane]);
             if (emitting_uop[lane].kind == U_STD)
-                rs_insert_entry[lane].u.op = {emitting_uop[lane].op[4], lane_sb_std_id[lane]};
+                rs_insert_entry[lane].u.sb_idx = lane_sb_std_id[lane];
             else if (emitting_uop[lane].kind == U_STA)
-                rs_insert_entry[lane].u.op = {emitting_uop[lane].op[4], lane_sb_sta_id[lane]};
+                rs_insert_entry[lane].u.sb_idx = lane_sb_sta_id[lane];
             else if (emitting_uop[lane].kind == U_FP && emitting_uop[lane].op == FP_OP_MERGE)
                 rs_insert_entry[lane].u.address.displacement = {28'd0, fp_st0_empty[lane], fp_spec_top[lane]};
             else if ((emitting_uop[lane].kind == U_FP && (emitting_uop[lane].op inside {FP_OP_EXAMINE, FP_OP_CHK_SPEC})) ||
@@ -505,14 +657,14 @@ module allocator
                      (emitting_uop[lane].op inside {FP_PIPE_ADD, FP_PIPE_SUB, FP_PIPE_MUL,
                                                     FP_PIPE_DIV, FP_PIPE_SQRT, FP_PIPE_CMP_X87, FP_PIPE_CMP_EF}))
                 rs_insert_entry[lane].u.address.displacement[26] = fp_st0_empty[lane];
-            if (!emitting_uop[lane].a.imm) rs_insert_entry[lane].u.a.high8 = rat_a_high8[lane];
-            if (!emitting_uop[lane].b.imm) rs_insert_entry[lane].u.b.high8 = rat_b_high8[lane];
-            rs_insert_entry[lane].u.merge_mode   = rat_merge_mode[lane];
-            rs_insert_entry[lane].u.merge_from_b = rat_merge_from_b[lane];
-            rs_insert_entry[lane].u.merge_b_addr = rat_merge_b_addr[lane];
+            if (!emitting_uop[lane].a.imm) rs_insert_entry[lane].u.a.high8 = rat_eff_a_high8[lane];
+            if (!emitting_uop[lane].b.imm) rs_insert_entry[lane].u.b.high8 = rat_eff_b_high8[lane];
+            rs_insert_entry[lane].u.merge_mode   = rat_eff_merge_mode[lane];
+            rs_insert_entry[lane].u.merge_from_b = rat_eff_merge_from_b[lane];
+            rs_insert_entry[lane].u.merge_b_addr = rat_eff_merge_b_addr[lane];
             rob_install_metadata[lane] = retirement(emitting_uop[lane]);
-            if (rat_merge_mode[lane] != 2'd0) begin
-                if (rat_merge_from_b[lane])
+            if (rat_eff_merge_mode[lane] != 2'd0) begin
+                if (rat_eff_merge_from_b[lane])
                     rs_insert_entry[lane].u.b = '{size: 2'd2, high8: 1'b0};
                 else
                     rs_insert_entry[lane].u.a = '{size: 2'd2, high8: 1'b0};
@@ -520,16 +672,23 @@ module allocator
             end
             rob_install_metadata[lane].eom = template_last[lane];
             rob_install_metadata[lane].fp = fp_retire_out[lane];
-            if (fp_dest_valid[lane])
+            if (fp_dest_valid_eff[lane])
                 rob_install_metadata[lane].dest = REG_FST0 + {3'd0, fp_dest_phys[lane]};
-            rs_insert_entry[lane].a.tag = !renamed_a[lane].imm && !renamed_a[lane].name.rrf ?
-                uop_tag_t'(renamed_a[lane].name.address) : 0;
-            rs_insert_entry[lane].b.tag = !renamed_b[lane].imm && !renamed_b[lane].name.rrf ?
-                uop_tag_t'(renamed_b[lane].name.address) : 0;
-            rs_insert_entry[lane].f.tag = renamed_flags_tag[lane];
+            rs_insert_entry[lane].a.tag = !effective_renamed_a[lane].imm && !effective_renamed_a[lane].name.rrf ?
+                uop_tag_t'(effective_renamed_a[lane].name.address) : 0;
+            rs_insert_entry[lane].b.tag = !effective_renamed_b[lane].imm && !effective_renamed_b[lane].name.rrf ?
+                uop_tag_t'(effective_renamed_b[lane].name.address) : 0;
+            rs_insert_entry[lane].f.tag = effective_flags_tag[lane];
         end
 
         // Stage 21: macro descriptor for a first-operation admission.
+`ifndef SYNTHESIS
+        always_ff @(posedge clk) if (reset_n && !init_valid && !rat_clear && rs_insert_valid[lane]) begin
+            assert (uop_mask_is_eflags(emitting_uop[lane].kind) || emitting_uop[lane].mask == 6'd0)
+                else $fatal(1, "Non-EFLAGS uop kind=%0d carried non-zero eflags mask=%h",
+                            emitting_uop[lane].kind, emitting_uop[lane].mask);
+        end
+`endif
         always_comb begin : macro_admission
             macro_reservation[lane] = '0;
             macro_reservation[lane].tag = emitting_tag[lane];
@@ -568,10 +727,42 @@ module allocator
     end
 
     assign rs_insert_valid = allocation_emit;
+
+    // Stage 21: one reservation port per memory owner. Allocation truncates the
+    // prefix before a second load or STD; either lane may own the port.
+    always_comb begin : memory_reservations
+        load_reserve                = 1'b0;
+        load_reserve_rrf_merge_mode = 2'd0;
+        load_reserve_rrf_merge_gpr  = 3'd0;
+        store_reserve               = 1'b0;
+        load_reserve_tag            = '0;
+        store_reserve_tag           = '0;
+        store_reserve_macro         = '0;
+        store_reserve_size          = 2'd0;
+        store_reserve_id            = 5'd0;
+        serial_admitted             = 1'b0;
+        for (int lane = 0; lane < LANES; lane++) begin
+            serial_admitted |= decode_accept[lane] && macro_reservation[lane].serial;
+            if (rs_insert_valid[lane] && emitting_uop[lane].kind == U_LD) begin
+                load_reserve                = 1'b1;
+                load_reserve_tag            = emitting_tag[lane];
+                load_reserve_rrf_merge_mode = rat_load_rrf_merge_mode[lane];
+                load_reserve_rrf_merge_gpr  = rat_load_rrf_merge_gpr[lane];
+            end
+            if (rs_insert_valid[lane] && emitting_uop[lane].kind == U_STD) begin
+                store_reserve       = 1'b1;
+                store_reserve_tag   = emitting_tag[lane];
+                store_reserve_macro = template_macro_tag[lane];
+                store_reserve_size  = emitting_uop[lane].size;
+                store_reserve_id    = {1'b0, rs_insert_entry[lane].u.sb_idx};
+            end
+        end
+    end
+
     // 21L acceptance invariants; these do not create a separate pipeline stage.
     always_ff @(posedge clk) begin
         if (reset_n && !init_valid) begin
-            assert ((rs_insert_valid & ~rat_ready_mask) == 0 &&
+            assert ((rs_insert_valid & ~combined_rat_ready_mask) == 0 &&
                     (rs_insert_valid & ~template_pending) == 0)
                 else $fatal(1, "Allocation accepted an unavailable queue/RAT lane");
             for (int lane = 0; lane < LANES; lane++) begin

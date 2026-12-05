@@ -46,16 +46,13 @@ module allocator_credits_core
 
     input  logic [LANES-1:0] serializing,
     input  logic [LANES-1:0] streaming,
-    input  logic [LANES-1:0] uses_muldiv,
     input  logic [LANES-1:0] uses_flags_state,
     input  logic             serial_release,
-    input  logic             muldiv_release,
     input  logic             flags_state_release,
     input  logic             single_step,
     // Every store the store buffer has released has been performed in the
     // memory system (v16: the D-cache posts cacheable stores).
     input  logic             writes_drained,
-    output logic             muldiv_reserved,
     output logic             flags_state_busy,
     output uop_tag_t         flags_state_tag,
     output logic             serial_active
@@ -77,7 +74,7 @@ module allocator_credits_core
     logic [LANES-1:0] unstopped, allowed;
     always_comb begin : resource_prefix
         logic [5:0] free_loads, free_stores, loads, stores;
-        logic blocked, serial_busy, md_busy;
+        logic blocked, serial_busy;
         free_loads = 6'(LOAD_ENTRIES) - 6'(lb_used);
         free_stores = 6'(STORE_ENTRIES) - 6'(sb_used);
         loads = 6'd0;
@@ -91,7 +88,6 @@ module allocator_credits_core
         // the same function with the late inputs one gate from the register.
         blocked = 0;
         serial_busy = serial_active;
-        md_busy = muldiv_reserved;
         unstopped = '0;
         credits_available = '0;
         for (int lane = 0; lane < LANES; lane++) begin
@@ -102,7 +98,6 @@ module allocator_credits_core
                 6'(store_count[lane]) + stores <= free_stores &&
                 (!serializing[lane] || streaming[lane] ||
                  (rob_used == 0 && lane == 0 && sb_used == 0 && writes_drained)) &&
-                (!uses_muldiv[lane] || !md_busy) &&
                 (!single_step || (rob_used == 0 && lane == 0));
             blocked |= emission_stop[lane] || !rs_ready[lane] ||
                 (limit_one && lane != 0) || 7'(rob_used) + 7'(lane) >= 7'(ROB_ENTRIES) ||
@@ -116,7 +111,6 @@ module allocator_credits_core
                 stores = stores + 6'(is_store[lane]);
                 if (first[lane]) begin
                     serial_busy |= serializing[lane] && !streaming[lane];
-                    md_busy |= uses_muldiv[lane];
                 end
             end
         end
@@ -173,7 +167,6 @@ module allocator_credits_core
         if (!reset_n) begin
             next_tag <= 1;
             serial_active <= 0;
-            muldiv_reserved <= 0;
             flags_n <= 0;
             flags_q <= '{default: '0};
         end else begin
@@ -182,19 +175,16 @@ module allocator_credits_core
             assert (((emit_accept + 1'b1) & emit_accept) == '0)
                 else $fatal(1, "Allocation accepted a non-prefix group");
             if (serial_release) serial_active <= 0;
-            if (muldiv_release) muldiv_reserved <= 0;
             if (|emit_accept) next_tag <= next_tag + uop_tag_t'($countones(emit_accept));
             for (int lane = 0; lane < LANES; lane++) begin
                 if (macro_accept[lane]) begin
                     serial_active <= serializing[lane];
-                    if (uses_muldiv[lane]) muldiv_reserved <= 1;
                 end
             end
             flags_n <= flags_n_next;
             flags_q <= flags_q_next;
             if (clear) begin
                 serial_active <= 0;
-                muldiv_reserved <= 0;
                 flags_n <= 0;
                 flags_q <= '{default: '0};
             end
@@ -205,108 +195,4 @@ module allocator_credits_core
             end
         end
     end
-endmodule
-
-// Bitmask-input wrapper retained for standalone owner unit tests (`tb_allocator`, `tb_allocator_two`).
-module allocator_credits
-    import z86_pkg::*;
-#(
-    parameter int LANES         = 1,
-    parameter int ROB_ENTRIES   = NR,
-    parameter int LOAD_ENTRIES  = NL,
-    parameter int STORE_ENTRIES = NST
-) (
-    input  logic clk,
-    input  logic reset_n,
-    input  logic clear,
-    input  logic restart_identity,
-
-    input  logic [LANES-1:0] queue_valid,
-    input  logic [LANES-1:0] first,
-    input  logic [LANES-1:0] is_load,
-    input  logic [LANES-1:0] is_store,
-    input  logic             macro_stop,
-    input  logic             load_ready,
-    input  logic             store_ready,
-    input  logic [LANES-1:0] emission_stop,
-    input  logic [LANES-1:0] rs_ready,
-    input  logic [LANES-1:0] rename_ready,
-    output logic [LANES-1:0] candidate,
-    output logic [LANES-1:0] credits_available,
-    output logic [LANES-1:0] macro_accept,
-    output logic [LANES-1:0] emit_accept,
-
-    input  logic [LOAD_ENTRIES-1:0]  load_valid,
-    input  logic [STORE_ENTRIES-1:0] store_valid,
-    input  logic [5:0]               rob_used,
-    output uop_tag_t                 next_tag,
-    input  logic [31:0]              tag_limit,
-    input  logic                     tag_draining,
-    input  logic [4:0]               uop_count[LANES],
-    input  logic [4:0]               load_count[LANES],
-    input  logic [4:0]               store_count[LANES],
-
-    input  logic [LANES-1:0] serializing,
-    input  logic [LANES-1:0] streaming,
-    input  logic [LANES-1:0] uses_muldiv,
-    input  logic [LANES-1:0] uses_flags_state,
-    input  logic             serial_release,
-    input  logic             muldiv_release,
-    input  logic             flags_state_release,
-    input  logic             single_step,
-    input  logic             writes_drained,
-    output logic             muldiv_reserved,
-    output logic             flags_state_busy,
-    output uop_tag_t         flags_state_tag,
-    output logic             serial_active
-);
-    logic [LANES-1:0] unused_allowed;
-    allocator_credits_core #(
-        .LANES        (LANES),
-        .ROB_ENTRIES  (ROB_ENTRIES),
-        .LOAD_ENTRIES (LOAD_ENTRIES),
-        .STORE_ENTRIES(STORE_ENTRIES)
-    ) core_inst (
-        .clk,
-        .reset_n,
-        .clear,
-        .restart_identity,
-        .queue_valid,
-        .first,
-        .is_load,
-        .is_store,
-        .macro_stop,
-        .load_ready,
-        .store_ready,
-        .emission_stop,
-        .rs_ready,
-        .rename_ready,
-        .candidate,
-        .allowed_out (unused_allowed),
-        .credits_available,
-        .macro_accept,
-        .emit_accept,
-        .lb_used     (($clog2(LOAD_ENTRIES + 1))'($countones(load_valid))),
-        .sb_used     (($clog2(STORE_ENTRIES + 1))'($countones(store_valid))),
-        .rob_used,
-        .next_tag,
-        .tag_limit,
-        .tag_draining,
-        .uop_count,
-        .load_count,
-        .store_count,
-        .serializing,
-        .streaming,
-        .uses_muldiv,
-        .uses_flags_state,
-        .serial_release,
-        .muldiv_release,
-        .flags_state_release,
-        .single_step,
-        .writes_drained,
-        .muldiv_reserved,
-        .flags_state_busy,
-        .flags_state_tag,
-        .serial_active
-    );
 endmodule

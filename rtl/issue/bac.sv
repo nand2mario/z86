@@ -27,6 +27,7 @@ endmodule
 
 module bac
     import z86_pkg::*;
+    import z86_uop_pkg::*;
 #(
     parameter bit USE_FAST_SPEC_RSB = 1'b0
 ) (

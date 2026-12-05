@@ -21,13 +21,12 @@ package z86_memory_pkg;
         memory_owner_t owner;
         logic [$clog2(NL)-1:0] index;
     } memory_request_t;
-    // MOB selection captures the operand payload before dependence checks.
+    // MOB retry selection captures address/tag metadata before forwarding checks.
+    // Every load entering retry has `have == 8'h00`, so no 72-bit data/have state is stored.
     typedef struct packed {
         uop_tag_t tag;
         logic [31:0] address;
         logic [28:0] next_qword;
-        logic [63:0] data;
-        logic [7:0] have;
         logic [1:0] size;
         logic device, forward_checked;
     } load_dispatch_t;
@@ -57,6 +56,26 @@ package z86_memory_pkg;
         logic q0_cacheable, q1_cacheable;
         logic [2:0] fp_mode; // 0=int, 1=REAL32, 2=REAL64, 3=SINT16, 4=SEXPT16, 5=RAW32, 6=RAW64, 7=MANT64
     } load_entry_t;
+    typedef enum logic [2:0] {
+        FP_LD_NONE    = 3'd0,
+        FP_LD_REAL32  = 3'd1,
+        FP_LD_REAL64  = 3'd2,
+        FP_LD_SINT16  = 3'd3,
+        FP_LD_SEXPT16 = 3'd4,
+        FP_LD_RAW32   = 3'd5,
+        FP_LD_RAW64   = 3'd6,
+        FP_LD_MANT64  = 3'd7
+    } fp_ld_mode_e;
+
+    function automatic logic [7:0] size_to_byte_mask(input logic [1:0] size);
+        case (size)
+            2'd0:    return 8'h01;
+            2'd1:    return 8'h03;
+            2'd2:    return 8'h0f;
+            default: return 8'hff;
+        endcase
+    endfunction
+
     typedef struct packed {
         logic valid, ar, dr, senior, pending, fence, cache_maint, canceled, alloc_line, std_retired, sta_retired;
         logic smc_checked, smc_hit;
