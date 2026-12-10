@@ -137,8 +137,11 @@ module z86_top
     input             m_axi_rvalid,
     output            m_axi_rready
 );
-    wire [31:0] zero_gpr [8] = '{default:32'b0};
-    wire [15:0] zero_seg [6] = '{default:16'b0};
+    // Net-array initializers are not accepted by simulator 5.032; split them.
+    wire [31:0] zero_gpr [8];
+    wire [15:0] zero_seg [6];
+    assign zero_gpr = '{default:32'b0};
+    assign zero_seg = '{default:16'b0};
     wire        cpu_event_delivered;
     wire  [7:0] cpu_event_vector;
     wire  [7:0] cpu_fault_vector;

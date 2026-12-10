@@ -193,9 +193,9 @@
 ; CPUID (0F A2) — Intel AP-485 Pentium Pro stepping 0619h leaves 0, 1, >=2
 ; -----------------------------------------------------------------------------
 ms_cpuid:
-    [BOM] TMP0 := OR.DSZ32(EAX, EAX)
+    [BOM] TMP0 := OR.DSZ32(EAX, EAX, F_NONE)
     U_JCC_N.Z(TMP0, ms_cpuid_leaf0)
-    TMP1 := SUB.DSZ32(EAX, #1)
+    TMP1 := SUB.DSZ32(EAX, #1, F_NONE)
     U_JCC_T.Z(TMP1, ms_cpuid_leaf1)
     ; Leaf >= 2: cache/TLB descriptors (hardware profile via CR_CACHE_CONFIG)
     EAX := MOVE.DSZ32(CROM(CPUID_LEAF2_EAX))
@@ -214,9 +214,9 @@ ms_cpuid_leaf1:
     EBX := MOVE.DSZ32(#0)
     ECX := MOVE.DSZ32(#0)
     TMP2 := MOVEFROMCREG(CR_APIC_BASE_LO)
-    TMP2 := AND.DSZ32(TMP2, CROM(CPUID_APIC_EN))
-    TMP2 := SHR.DSZ32(TMP2, #2)
-    [EOM] EDX := OR.DSZ32(TMP2, CROM(CPUID_FEAT_EDX))
+    TMP2 := AND.DSZ32(TMP2, CROM(CPUID_APIC_EN), F_NONE)
+    TMP2 := SHR.DSZ32(TMP2, #2, F_NONE)
+    [EOM] EDX := OR.DSZ32(TMP2, CROM(CPUID_FEAT_EDX), F_NONE)
 
 ; -----------------------------------------------------------------------------
 ; RDTSC (0F 31) — Branchless CPL0 / CR4.TSD check, then snapshot CREG 180h -> 181h
@@ -225,7 +225,7 @@ ms_rdtsc:
     [BOM] TMP0 := PSELECT_CPL0(ZERO_VAL, #1)
     TMP1 := MOVEFROMCREG(CR_CR4)
     TMP1 := SHR.DSZ32(TMP1, #2)
-    TMP0 := AND.DSZ32(TMP0, TMP1)
+    TMP0 := AND.DSZ32(TMP0, TMP1, F_NONE)
     SIGEVENT(#13, TMP0)
     EAX := MOVEFROMCREG(CR_TSC_LO)
     [EOM] EDX := MOVEFROMCREG(CR_TSC_HI)
@@ -238,7 +238,7 @@ ms_rdpmc:
     TMP1 := MOVEFROMCREG(CR_CR4)
     TMP1 := SHR.DSZ32(TMP1, #8)
     TMP1 := XOR.DSZ32(TMP1, #1)
-    TMP0 := AND.DSZ32(TMP0, TMP1)
+    TMP0 := AND.DSZ32(TMP0, TMP1, F_NONE)
     SIGEVENT(#13, TMP0)
     TMP0 := OR.DSZ32(ECX, ECX)
     U_JCC_T.Z(TMP0, ms_rdpmc_0)

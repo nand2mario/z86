@@ -248,23 +248,21 @@ package z86_pkg;
         return {m5, tag[2:0]};
     endfunction
 
+    // The declare-then-assign locals below were rewritten inline: Verilator
+    // 5.032 crashes (V3Delayed, "Multiple Write refs on LHS of NBA") when
+    // such functions are inlined into NBA processes.
     function automatic logic [5:0] rob_add_wrap(input logic [5:0] idx, input logic [5:0] delta);
         if ((NR & (NR - 1)) == 0) begin
-            logic [ROB_IDX_BITS-1:0] s;
-            s = idx[ROB_IDX_BITS-1:0] + delta[ROB_IDX_BITS-1:0];
-            return 6'(s);
+            return 6'(idx[ROB_IDX_BITS-1:0] + delta[ROB_IDX_BITS-1:0]);
         end else begin
-            logic [6:0] sum;
-            sum = 7'(idx) + 7'(delta);
+            logic [6:0] sum = 7'(idx) + 7'(delta);
             return sum >= 7'(NR) ? 6'(sum - 7'(NR)) : 6'(sum);
         end
     endfunction
 
     function automatic logic [5:0] rob_sub_wrap(input logic [5:0] a, input logic [5:0] b);
         if ((NR & (NR - 1)) == 0) begin
-            logic [ROB_IDX_BITS-1:0] d;
-            d = a[ROB_IDX_BITS-1:0] - b[ROB_IDX_BITS-1:0];
-            return 6'(d);
+            return 6'(a[ROB_IDX_BITS-1:0] - b[ROB_IDX_BITS-1:0]);
         end else begin
             return a >= b ? (a - b) : 6'(7'(a) + 7'(NR) - 7'(b));
         end
@@ -272,9 +270,7 @@ package z86_pkg;
 
     function automatic logic [5:0] rob_slot(input uop_tag_t tag, input logic [5:0] bias);
         if ((NR & (NR - 1)) == 0) begin
-            logic [ROB_IDX_BITS-1:0] s;
-            s = tag[ROB_IDX_BITS-1:0] + bias[ROB_IDX_BITS-1:0];
-            return 6'(s);
+            return 6'(tag[ROB_IDX_BITS-1:0] + bias[ROB_IDX_BITS-1:0]);
         end else begin
             return rob_add_wrap(tag_mod40(tag), bias);
         end
